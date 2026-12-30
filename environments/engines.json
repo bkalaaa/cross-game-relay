@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0",
+  "environments": {
+    "linux": {
+      "runner": "ubuntu-latest",
+      "workflow": ".github/workflows/test-linux.yml",
+      "setup_script": "environments/linux/setup.sh",
+      "test_script": "environments/linux/run-tests.sh",
+      "render_provenance_ci": "[SW: Mesa llvmpipe + Xvfb]"
+    },
+    "windows": {
+      "runner": "windows-latest",
+      "workflow": ".github/workflows/test-windows.yml",
+      "setup_script": "environments/windows/setup.ps1",
+      "test_script": "environments/windows/run-tests.ps1",
+      "render_provenance_ci": "[SW: Windows CI]",
+      "render_provenance_local": "[HW: RTX 3060 Ti]"
+    }
+  },
+  "engines": [
+    {
+      "id": "godot",
+      "world": "Sol",
+      "version": "4.8-stable",
+      "platforms": ["linux", "windows"],
+      "status": "active",
+      "adapter_path": "sun",
+      "notes": "Cross-platform reference world (RH Y-up). Runs in both Linux and Windows test environments."
+    },
+    {
+      "id": "panda3d",
+      "world": "Lune",
+      "version": "1.10.16",
+      "platforms": ["linux", "windows"],
+      "status": "active",
+      "adapter_path": "moon.py",
+      "notes": "Cross-platform reference world (RH Z-up). Installed via pip requirements.txt on both OSes."
+    },
+    {
+      "id": "unity",
+      "world": "Vespera",
+      "version": "6000.0 LTS",
+      "platforms": ["linux", "windows"],
+      "status": "ready_phase_4",
+      "adapter_path": "adapters/unity",
+      "notes": "Third engine (LH Y-up) proving the universal adapter model. Runs on both Linux and Windows when adapters/unity/ and UNITY_LICENSE secret are configured."
+    },
+    {
+      "id": "windows_dxgi_d3d12",
+      "world": "Host GPU Interop & Supervision",
+      "version": "Win32 / DXGI / D3D12",
+      "platforms": ["windows"],
+      "status": "active_windows_only",
+      "adapter_path": "tests/windows",
+      "notes": "Windows-only tests for Win32 Job Objects, DXGI shared handles, and D3D12/Vulkan interop."
+    },
+    {
+      "id": "windows_native_game",
+      "world": "Moddable PC Game",
+      "version": "Phase 5",
+      "platforms": ["windows"],
+      "status": "ready_phase_5",
+      "adapter_path": "adapters/windows_game",
+      "notes": "Windows-only moddable PC game adapter with native camera/pose/input handoff."
+    }
+  ]
+}

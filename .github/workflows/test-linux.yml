@@ -1,0 +1,126 @@
+name: Linux Test Environment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: linux-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.8-stable"
+  PYTHONUTF8: "1"
+
+jobs:
+  linux-core-and-engines:
+    name: Linux — Core, Godot 4.8 (Sol) & Panda3D (Lune)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install Linux display & Mesa software GL dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            xvfb \
+            mesa-utils \
+            libgl1 \
+            libglx-mesa0 \
+            libegl1 \
+            libgles2 \
+            libx11-6 \
+            libxcursor1 \
+            libxinerama1 \
+            libxi6 \
+            libxrandr2 \
+            libfontconfig1 \
+            unzip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Cache Godot ${{ env.GODOT_VERSION }} (Linux x86_64)
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: .tools/linux
+          key: godot-linux-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot ${{ env.GODOT_VERSION }} (Linux x86_64)
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .tools/linux
+          ZIP="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          curl -fsSL -o ".tools/linux/${ZIP}" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${ZIP}"
+          unzip -oq ".tools/linux/${ZIP}" -d .tools/linux
+          chmod +x ".tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          rm -f ".tools/linux/${ZIP}"
+
+      - name: Verify Godot binary
+        run: |
+          ".tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64" --version
+
+      - name: Run core portal geometry tests
+        run: python test_geometry.py -v
+
+      - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          mkdir -p ci-artifacts/linux
+          GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          cd ci-artifacts/linux
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python "$GITHUB_WORKSPACE/relay.py" --godot "$GODOT_BIN" --check
+
+      - name: Upload Linux preview artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-preview-frames
+          path: ci-artifacts/linux/*.png
+          if-no-files-found: ignore
+
+  linux-unity-adapter:
+    name: Linux — Unity Engine (Vespera, Phase 4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Unity adapter readiness (Linux)
+        id: unity-check
+        env:
+          HAS_UNITY_LICENSE: ${{ secrets.UNITY_LICENSE != '' }}
+        run: |
+          if [ -f "adapters/unity/ProjectSettings/ProjectVersion.txt" ] && [ "$HAS_UNITY_LICENSE" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Unity Linux environment slot is ready. It will auto-run once adapters/unity/ exists and UNITY_LICENSE secret is configured."
+          fi
+
+      - name: Run Unity tests on Linux
+        if: steps.unity-check.outputs.ready == 'true'
+        uses: game-ci/unity-test-runner@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          projectPath: adapters/unity
+          testMode: all
+          githubToken: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,433 @@
+# Relay — Agent-Readable System Design Specification
+
+> **Document Class:** Normative Engineering Specification for AI Coding Agents  
+> **Authority:** Anchored to [`ROADMAP.md`](../ROADMAP.md) (rev `v1.1`, unanimously approved), [`docs/handoff-v0.1.md`](handoff-v0.1.md), and [`relay.py`](../relay.py) (`v0.1` baseline, commit `dd57c7f`).  
+> **Normative Keywords:** `MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY` follow RFC 2119.  
+> **Rule of Use:** Every coding agent MUST read this document before designing, implementing, or reviewing any PR. Any deviation requires an explicit ADR update in `ROADMAP.md` first.
+
+---
+
+## 1. Non-Negotiable Vision & Scope Invariants
+
+### 1.1 Hard Invariants (`MUST` / `MUST NOT`)
+
+| ID | Rule | Enforcement / Verification |
+| :--- | :--- | :--- |
+| **INV-01** | **Separate OS Processes, Live Worlds:** Every game engine MUST run in its own independent OS process and continue simulating whether active or observer. Agents MUST NOT merge games into a single process or pause inactive worlds. | Process list shows Host + `N` independent engine PIDs; animations keep advancing when viewed through a doorway. |
+| **INV-02** | **One Adapter Per Game, Zero Pair-Specific Host Edits:** Adding or swapping a game MUST require only one new adapter + config JSON. `relay/` host core MUST NOT branch on game/engine names (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`) and existing adapters MUST NOT be edited to support a new peer. | `git diff` zero-edit gate in Phase 4A; grep lint rejecting engine/world identifiers inside `relay/`. |
+| **INV-03** | **Local State Boundary:** Inventories, quests, combat, AI, and save files MUST remain strictly local to each game unless a specific pair explicitly opts into a pairwise translation contract. Relay core MUST NOT define a universal gameplay schema. | `frame_resp.hud_kv` is opaque key-value display data only; no RPG/inventory fields in core protocol. |
+| **INV-04** | **Playable Build Every Phase:** Every completed phase and every merged PR MUST leave a runnable, interactive demo launchable from the repository root (`python relay.py ...`). | Interactive launch smoke test + `--check` pass before merge. |
+| **INV-05** | **Permanent `--transport cpu` Golden Reference:** The packed `RGB8` CPU path (originating in `v0.1`) MUST remain functional forever as the deterministic correctness oracle, headless CI backend, and visual pixel-diff baseline. Agents MUST NOT delete or break `--transport cpu`. | PR-blocking Linux CI runs `--transport cpu` on every commit. |
+| **INV-06** | **Backward Traversal Preservation:** Running backward (`S` / velocity opposite camera forward) through any doorway MUST emerge still facing the original world at identical speed (`‖v_B‖ == ‖v_A‖`). Traversal and Phase 5 handoff MUST NOT require a `facing portal` guard. | Dedicated backward-crossing unit + live tests in Phases 3, 4A, 4B, and 5. |
+| **INV-07** | **Hardware vs. Software Provenance:** Every benchmark, FPS number, CSV, PR description, and CI report MUST explicitly tag its execution environment: `[HW: RTX 3060 Ti, Driver X, WxH]` vs `[SW: llvmpipe]` / `[SW: WARP]` and populate `renderer_kind` (`hardware` \| `software` \| `mixed`). Software frame counts validate correctness only — NEVER speed. | `validate_bench.py` rejects missing/ambiguous `renderer_kind`; PR review rejects untagged numbers. |
+| **INV-08** | **Windows RTX 3060 Ti Priority:** GPU interop, swapchain, and performance decisions MUST optimize first for Windows desktop on the target RTX 3060 Ti PC, while keeping Linux cross-platform builds and headless CI healthy via documented fallbacks. | Phase 1/2/3/4B/5 release gates require `[HW: RTX 3060 Ti]` verification; Linux CI remains PR-blocking. |
+| **INV-09** | **Prior Art Honesty & Scope Hygiene:** Docs and comments MUST NOT claim "first ever" invention (acknowledge **DryxioGTA's GTA trilogy multiverse demo** and **Minecraft × GTA V Passthrough**; Relay is completely independent of any earlier phone GPU experiment). Generated artifacts (`*.png`, `*.csv`, logs) MUST NOT be left in the repository root. | `--out-dir` flag enforced from Phase 1; `.gitignore` + `git status` clean check. |
+| **INV-10** | **Explicit Non-Goals (Permanent Unless Re-Scoped):** Relay MUST NOT implement recursive portal-inside-portal rendering (depth-1 only), MMO/multi-client authoritative sync, universal cross-engine physics solvers, or anti-cheat bypasses. | Architecture review gate. |
+
+### 1.2 Explicit Phase Boundaries
+
+Agents MUST stay strictly inside the active phase. Do **NOT** sneak future-phase features into an earlier PR.
+
+| Phase | Allowed Scope | Explicitly Forbidden Until Later Phase |
+| :--- | :--- | :--- |
+| **P0** *(Done)* | Fixed `z=0` doorway, 2 engines (`Sol`/`Lune`), `v0.1` NDJSON + raw RGB8 over TCP, 5 geometry tests. | — |
+| **P1** *(Next)* | Partial-write/short-read I/O hardening, dynamic `--width`/`--height`, `--out-dir`, process supervision (Job Object / `PR_SET_PDEATHSIG`, `proc.poll()` in `accept()`, log files), non-blocking `selectors` + `bytearray`, `v0.1+telemetry`, `--bench` + `analyze_bench.py` + `validate_bench.py`, RTX 3060 Ti baseline CSV, P2 decision memo. | GPU interop, framing `v0.2`, depth buffers, oblique clipping, 3rd engine. |
+| **P2** | Framing `v0.2` (`uint32_le + UTF-8 JSON`, `hello`/`hello_ack`, `RELAY_AUTH_TOKEN`), host-allocated 3-slot GPU texture ring + 1 VRAM-to-VRAM producer blit, GPU compositor (`FLIP_DISCARD`), Step 2A (1 engine) → Step 2B (2 engines), watchdog/quarantine, barcode test, same-backend CPU vs GPU parity. (`shm_staging` ONLY if Panda3D GL interop spike fails.) | Depth transport, oblique clip, non-`z=0` portals, 3rd engine, native handoff. |
+| **P3** | Portable `R32_SFLOAT` depth plane + planar `-z` occlusion, corrected Lengyel oblique near-plane clip + skybox/straddle guards, rigid `SE(3)` upright doorways (`s = 1.0`, arbitrary pos + yaw, 90° door), camera pitch, swept capsule crossing + `0.05 m` hysteresis, string-ID addressing (`world_id`, `portal_id`, `link_id`). | Scaled portals (`s != 1.0`) or tilted/rolled doors (**gated to P6.5**), 3rd engine, Protocol v1.0 freeze. |
+| **P4A** | Freeze Protocol `v1.0` + JSON Schemas, `sdk/adapter_template/`, `tools/relay_conformance.py` + LH-basis mock, Unity adapter (`Vespera`), pairwise swap matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) with zero host/peer edits, completed capability gap matrix. | Simultaneous 3-world runtime (P4B), native game control transfer (P5). |
+| **P4B** | Multi-world `N`-node portal graph (`relay/graph.py`), non-recursive depth-1 visibility culling (`skip_render`), config-driven per-world `hud_kv`, live 3-engine uninterrupted trip (`Godot ↔ Unity ↔ Panda3D`). | Recursive portals (non-goal), native game handoff (P5). |
+| **P5** | Moddable single-player PC game rubric (no anti-cheat bypass), authoritative 2PC handoff FSM with `handoff_freeze`, `input_epoch` + active native OS input polling suppression, key-state carry-over, rollback + `SEALED_FALLBACK` + `EMERGENCY_EXIT`, `test_handoff_faults.py`. | Phase 6 experiments. |
+| **P6** *(Gated)* | **Strictly gated until P4A + P4B + P5 ALL pass:** 6.1 single rigid-body 2PC, 6.2 spatial audio, 6.3 multi-actor, 6.4 LAN/mTLS + NVENC, 6.5 scaled (`s != 1.0`) & tilted/rolled portals. Every P6 item behind opt-in feature flag. | Merging unflagged P6 code or starting P6 before P4A+P4B+P5 exit criteria pass. |
+
+---
+
+## 2. Canonical Coordinate System & Basis Conversion Table
+
+### 2.1 Relay Canonical Frame
+
+- **Handedness:** Right-Handed (RH).
+- **Axes:** `+X` right, `+Y` up, `-Z` forward (at `yaw = 0, pitch = 0`).
+- **Units:** Meters (`m`), seconds (`s`), radians (`rad`) on the wire.
+- **Default Camera (v0.1):** Eye height `1.6 m`, vertical FOV `60°` (`F = (H / 2) / tan(pi / 6)`), `near_m` & `far_m` synchronized via config in Phase 3+.
+- **Yaw / Pitch Sign Convention (Verified against [`relay.py:179-184`](../relay.py#L179-L184), `sun/world.gd:82`, `moon.py:90`):**
+  - `+yaw` = turn **right** (clockwise looking down `-Y`, i.e., RH rotation `R_y(-yaw)`).
+  - `+pitch` = look **up** (RH rotation `R_x(+pitch)` around camera local `+X`, pitching `-Z` toward `+Y`).
+  - **Camera forward unit vector:**
+    ```text
+    forward = ( sin(yaw) * cos(pitch),  sin(pitch),  -cos(yaw) * cos(pitch) )
+    ```
+    *(At `pitch = 0`: `(sin(yaw), 0, -cos(yaw))`, exact match to `relay.py`.)*
+  - **Camera right unit vector (roll = 0):**
+    ```text
+    right   = ( cos(yaw),  0,  sin(yaw) )
+    ```
+  - **Camera rotation matrix (camera-to-world, roll = 0):** `R_cam = R_y(-yaw) · R_x(+pitch)`.
+  - **Quaternion wire layout:** `[qx, qy, qz, qw]` (unit quaternion, scalar last).
+
+### 2.2 Engine Basis Conversion Table
+
+Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz)`, unit quaternion `q = (qx, qy, qz, qw)`, and upright Euler angles `(yaw, pitch)` in radians (`deg(a) = a * 180 / pi`):
+
+| Engine / Space | Handedness | Up | Forward | Unit | Position Map `p_eng` | Velocity Map `v_eng` | Quaternion Map `q_eng` | Upright Euler `(yaw, pitch)` |
+| :--- | :---: | :---: | :---: | :---: | :--- | :--- | :--- | :--- |
+| **Relay Canonical** | RH | `+Y` | `-Z` | `m` | `(x, y, z)` | `(vx, vy, vz)` | `(qx, qy, qz, qw)` | `(yaw, pitch)` |
+| **Godot 4** | RH | `+Y` | `-Z` | `m` | `(x, y, z)` | `(vx, vy, vz)` | `(qx, qy, qz, qw)` | `rotation = Vector3(+pitch, -yaw, 0)` *(YXZ)* |
+| **Panda3D** | RH | `+Z` | `+Y` | `m` | `(x, -z, y)` | `(vx, -vz, vy)` | `q_basis · q · q_basis⁻¹` *(det `+1`, `+90°` X-rot: `(qx, -qz, qy, qw)`)* | `setHpr(-deg(yaw), +deg(pitch), 0)` |
+| **Unity** | LH | `+Y` | `+Z` | `m` | `(x, y, -z)` | `(vx, vy, -vz)` | `(-qx, -qy, qz, qw)` *(det `-1` Z-mirror)* | `Euler(-deg(pitch), +deg(yaw), 0)` *(YXZ)* |
+| **Unreal** *(future)* | LH | `+Z` | `+X` | `cm` | `(-z·100, x·100, y·100)` | `(-vz·100, vx·100, vy·100)` | `(-qz, qx, qy, qw)` *(verify via conformance axis test)* | `Rotator(Pitch=+deg(pitch), Yaw=+deg(yaw), Roll=0)` |
+
+> **Verification Requirement (Phase 4A):** Every adapter MUST pass the `tools/relay_conformance.py` **asymmetric RGB axis-marker test** (`+X` red, `+Y` green, `-Z` blue) proving zero sign flips or handedness inversions.
+
+---
+
+## 3. Wire Protocol & Framing Contract (`v0.1` → `v0.2` → `v1.0`)
+
+### 3.1 Evolution & Backward Compatibility
+
+| Version | Introduced | Framing | Auth Transport | Status |
+| :--- | :---: | :--- | :--- | :--- |
+| **`v0.1`** | Phase 0 | NDJSON (`\n`-delimited) + ASCII header `<id> <score> <byte_count>\n` + raw `RGB8` | `<port> <token>` in CLI `argv` | Legacy baseline; retained behind `--protocol v0.1` shim during P2 transition. |
+| **`v0.1+telemetry`** | Phase 1 | Opt-in via `"telemetry": true`; reply header accepts 3 tokens (legacy) or 7 tokens (`<id> <score> <bytes> <t_render_us> <t_readback_us> <t_convert_us> <t_ipc_send_us>\n`). Startup metadata written to `--out-dir/env_<id>.json`. | Same as `v0.1` | Phase 1 benchmark extension only. |
+| **`v0.2`** | Phase 2 | `uint32_le payload_len` + UTF-8 JSON body + optional `inline_planes[]` raw bytes | `RELAY_AUTH_TOKEN` env var (NEVER `argv`) | Active during Phases 2–3; adds `hello`/`hello_ack`, `surface_init`, `slot_release`. |
+| **`v1.0`** | Phase 4A | Same binary framing as `v0.2` (frozen) + formal JSON Schemas + semantic versioning (`MAJOR.MINOR.PATCH`) | `RELAY_AUTH_TOKEN` env var | Frozen adapter contract; Phase 5 adds `handoff_*` messages (`v1.1` / `v1.0` extension). |
+
+### 3.2 Exact Framing Rules (`v0.2` & `v1.0`)
+
+```text
++---------------------------+----------------------------------+-------------------------------------+
+| uint32_le  payload_len    | UTF-8 JSON bytes (payload_len B) | Optional raw inline_planes[] bytes  |
++---------------------------+----------------------------------+-------------------------------------+
+  4 bytes, little-endian      payload_len <= MAX_CONTROL_MSG     sum(byte_len) <= MAX_INLINE_BYTES
+```
+
+1. **`MAX_CONTROL_MSG = 1,048,576` (1 MiB):** Receivers MUST check `payload_len` BEFORE allocating buffers. If `payload_len == 0` or `payload_len > MAX_CONTROL_MSG`, emit `ERR_FRAME_TOO_LARGE` (`1003`) and close the connection.
+2. **`inline_planes[]` (`--transport cpu` only):** When `frame_resp` carries raw pixel/depth planes inline, the JSON body MUST include:
+   ```json
+   "inline_planes": [
+     {"plane": "color", "format": "RGB8", "byte_len": 691200},
+     {"plane": "depth", "format": "R32_SFLOAT", "byte_len": 921600}
+   ]
+   ```
+   The raw binary bytes MUST immediately follow the JSON body in the exact order listed in `inline_planes[]`, with zero padding between planes.
+3. **`MAX_INLINE_BYTES = 67,108,864` (64 MiB):** Total `sum(p.byte_len for p in inline_planes)` MUST NOT exceed `MAX_INLINE_BYTES`. Reject violations with `ERR_FRAME_TOO_LARGE`.
+4. **Single-Writer Lock:** Every sender (host and adapter) MUST serialize writes to its control socket under a single-writer lock so a JSON header and its trailing `inline_planes[]` bytes are NEVER interleaved with `heartbeat`, `error`, or other control frames.
+5. **Auth Secret Rule:** In `v0.2+`, the per-session random token (`secrets.token_hex(12)` or stronger) MUST be passed to child processes via the **`RELAY_AUTH_TOKEN`** environment variable. Agents MUST NOT pass auth tokens on the command line (`argv`) in `v0.2+`.
+6. **Loopback Binding:** In `v0.1–v1.0`, listeners MUST bind strictly to `127.0.0.1` (Windows) or a user-private `AF_UNIX` socket path (Linux). Non-loopback/LAN connections are forbidden until Phase 6.4 with mTLS.
+
+### 3.3 OS Handle Transfer Rules
+
+| Platform | Control / Handle Channel | Handle Transfer Mechanism | Mandatory Cleanup & Forbidden Patterns |
+| :--- | :--- | :--- | :--- |
+| **Windows** | TCP loopback `127.0.0.1:0` (or Named Pipe) | Host calls `OpenProcess(PROCESS_DUP_HANDLE, False, child_pid)` + `DuplicateHandle()` into child process (or restricted-DACL named NT handle), sending duplicated handle value (hex string) in `SharedSurfaceDesc`. | **BOTH** host and adapter MUST call `CloseHandle()` on their own NT handle copy **after** GPU API import completes. **MUST NOT** pass `DUPLICATE_CLOSE_SOURCE` (prematurely invalidates source handle). |
+| **Linux** | **`AF_UNIX` domain socket** (as control plane or dedicated handle-setup sideband) | Pass kernel FDs via `sendmsg`/`recvmsg` ancillary data (`SCM_RIGHTS`). `SharedSurfaceDesc.slots[i].fd_index` indexes into the received FD array. | **MUST NOT** attempt FD passing over TCP loopback (impossible on Linux). Receiver MUST `close()` every received FD after GPU import completes. |
+
+### 3.4 Message Catalog (`v0.2` / `v1.0`)
+
+| `type` | Direction | Required Fields | Semantics |
+| :--- | :--- | :--- | :--- |
+| `hello` | Adapter → Host | `protocol_version`, `adapter_id`, `token`, `pid`, `engine: {name, version}`, `capabilities`, `theme` | Auth + capability advertisement. Reject duplicate `adapter_id` (`ERR_DUPLICATE_ID`). |
+| `hello_ack` | Host → Adapter | `protocol_version`, `accepted`, `selected_transport`, `selected_features`, `error_code?` | Version check + negotiated common denominator. |
+| `surface_init` / `configure_portal` | Host → Adapter | `portal_id`, `local_transform`, `width_m`, `height_m`, `clip_mode`, `surfaces[]` (`SharedSurfaceDesc`) | Registers portal geometry + host-allocated GPU surface rings. |
+| `frame_req` | Host → Adapter | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera`, `oblique_clip_plane?`, `surface_slot?` | Tick simulation always; render view unless `skip_render == true`. |
+| `frame_resp` *(or `frame_commit`)* | Adapter → Host | `frame_id`, `status`, `surface_slot?`, `fence_value?`, `hud_kv`, `events[]`, `telemetry?`, `inline_planes?` | Commits GPU slot (ONLY after GPU submit + flush!) OR delivers inline CPU planes. |
+| `slot_release` | Host → Adapter | `surface_id`, `slot`, `release_fence_value` | Sent immediately after compositor GPU submit; permits GPU-side reuse of slot. |
+| `heartbeat` / `heartbeat_ack` | Bidirectional | `seq`, `monotonic_ms` | Liveness check while portal is hidden / `skip_render == true`. |
+| `shutdown` | Host → Adapter | `reason` | Clean teardown prior to EOF / Job Object termination. |
+| `error` | Bidirectional | `code`, `fatal`, `detail`, `frame_id?` | Structured error reporting. |
+
+#### Capability Object Schema (`hello.capabilities`)
+
+```json
+{
+  "transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],
+  "sync_kinds": ["d3d12_fence"],
+  "depth_plane": true,
+  "depth_formats": ["R32_SFLOAT"],
+  "oblique_clip": ["matrix", "clip_plane"],
+  "origin": "top_left",
+  "colorspace": "srgb_encoded_unorm",
+  "native_control_handoff": false,
+  "rigid_body_transfer": false,
+  "audio_stream": false,
+  "multi_portal": false,
+  "max_resolution": [1920, 1080]
+}
+```
+
+### 3.5 Error Code Ranges & Timeout Hierarchy
+
+| Range | Category | Defined Codes |
+| :--- | :--- | :--- |
+| `1000–1999` | Auth / Framing | `ERR_BAD_TOKEN`, `ERR_VERSION_MISMATCH`, `ERR_FRAME_TOO_LARGE`, `ERR_DUPLICATE_ID` |
+| `2000–2999` | Graphics / Interop | `ERR_ADAPTER_MISMATCH`, `ERR_HANDLE_IMPORT`, `ERR_GPU_DEVICE_LOST`, `ERR_FORMAT_UNSUPPORTED` |
+| `3000–3999` | Geometry | `ERR_INVALID_PORTAL`, `ERR_CLIP_DEGENERATE` |
+| `4000–4999` | Lifecycle | `ERR_CONNECT_TIMEOUT`, `ERR_FRAME_TIMEOUT`, `ERR_HEARTBEAT_LOST` |
+| `5000–5999` | Handoff (Phase 5) | `ERR_HANDOFF_NACK`, `ERR_RESERVATION_EXPIRED`, `ERR_INPUT_EPOCH_STALE` |
+
+**Mandatory Timeouts:**
+- `connect_timeout_ms = 25,000` (with `proc.poll()` fail-fast in `accept()` loop)
+- `handshake_timeout_ms = 5,000`
+- `frame_timeout_ms = 2,000` (interactive) / `10,000` (CI `--check`)
+- `heartbeat_interval_ms = 1,000`
+- `heartbeat_miss_limit = 3` (`3,000 ms` dead-peer detection)
+
+---
+
+## 4. GPU Shared-Surface & Sync Invariants
+
+### 4.1 Ownership & Adapter Matching
+
+1. **Host-Allocated Ring Buffer:** The Relay Host MUST allocate all shared texture rings (`SLOT_COUNT = 3`) and export handles/FDs to each producer. Producers MUST NOT allocate and export disparate native swapchains/viewports directly.
+2. **One Producer Copy/Blit:** Each producer renders into its own internal render target and performs **1 VRAM-to-VRAM GPU copy/blit** into the assigned host-owned ring slot on the render thread.
+3. **Strict Adapter LUID / UUID Match:** Host MUST verify `adapter_luid` (Windows DXGI) or `device_uuid` (Linux Vulkan) matches the compositor GPU. On mismatch, emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
+4. **Contingency Policy:** `shm_staging` (PBO async readback) MUST NOT be built unless the Phase 2 Panda3D Windows GL interop spike (`GL_EXT_memory_object_win32` / `WGL_NV_DX_interop2`) fails on RTX 3060 Ti, and MUST NEVER be labeled zero-copy.
+
+### 4.2 `SharedSurfaceDesc` Exact Schema
+
+```json
+{
+  "type": "surface_init",
+  "surface_id": "sun_color",
+  "plane": "color",
+  "transport": "gpu_win32_nt",
+  "adapter_luid": "0x00000000_0x00014a3c",
+  "device_uuid": null,
+  "width": 1920,
+  "height": 1080,
+  "format": "R8G8B8A8_UNORM",
+  "colorspace": "srgb_encoded_unorm",
+  "origin": "top_left",
+  "handoff_layout": "GENERAL",
+  "allocation_size_bytes": 8388608,
+  "dedicated_allocation": true,
+  "slot_count": 3,
+  "slots": [
+    {"slot": 0, "handle": "0x000003A4", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null},
+    {"slot": 1, "handle": "0x000003A8", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null},
+    {"slot": 2, "handle": "0x000003AC", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null}
+  ],
+  "sync_kind": "d3d12_fence",
+  "sync": {"fence_handle": "0x000003B0"}
+}
+```
+
+- **Required fields (all planes):** `allocation_size_bytes`, `dedicated_allocation`, `stride_bytes`, `offset_bytes`, `drm_modifier`, `sync_kind`, `handoff_layout`, `origin`, `colorspace`.
+- **Linux DMA-BUF / Vulkan FD variant:** `transport: "gpu_linux_dmabuf"`, `device_uuid` populated, `slots[i].handle` replaced by `slots[i].fd_index` referencing the `SCM_RIGHTS` FD array, `drm_modifier` populated from exporter.
+- **Additional required fields when `plane == "depth"` (Phase 3):**
+  ```json
+  "format": "R32_SFLOAT",
+  "depth_range": "zero_to_one",
+  "reversed_z": false,
+  "infinite_far": false,
+  "near_m": 0.025,
+  "far_m": 200.0
+  ```
+
+### 4.3 Supported `sync_kind` Modes
+
+| `sync_kind` | Platforms / APIs | Mechanism |
+| :--- | :--- | :--- |
+| **`d3d12_fence`** / **`timeline_fence`** | D3D12, Vulkan native; Windows OpenGL via `GL_HANDLE_TYPE_D3D12_FENCE_EXT` + `GL_D3D12_FENCE_VALUE_EXT` | Single monotonic `uint64` counter across the 3-slot ring (`write_done = F_write`, `release_fence_value = F_read`). |
+| **`binary_semaphore_pair`** | Linux OpenGL (`GL_EXT_semaphore_fd`) and any GL driver lacking D3D12 fence interop | Per-slot binary semaphore pair: `write_done[slot]` + `read_done[slot]`. *(Required because standard `GL_EXT_semaphore` CANNOT import Vulkan timeline semaphores.)* |
+
+*(Note: `IDXGIKeyedMutex` is permitted ONLY in a throwaway D3D11 spike with a bounded `100 ms` timeout; never in production rings.)*
+
+### 4.4 Strict Ordering, Queue Handoff & TDR-Safe Watchdog
+
+1. **Submit-Before-Commit Invariant:** The producer MUST execute `vkQueueSubmit` / `ExecuteCommandLists + Signal` / `glSignalSemaphoreEXT + glFlush` **BEFORE** sending `frame_resp`/`frame_commit` on the control socket.
+   - **Godot 4 Trap:** `RenderingServer.frame_post_draw` is **CPU post-submit, NOT GPU-complete**. Godot adapters MUST synchronize explicitly through `RenderingDevice` on the render thread.
+2. **Queue-Family & Layout Handoff:** Vulkan producers and consumers MUST execute explicit `VK_QUEUE_FAMILY_EXTERNAL` release/acquire barriers transitioning to/from the exact `handoff_layout` (`GENERAL` or `SHADER_READ_ONLY_OPTIMAL`) matched in OpenGL `dstLayouts`/`srcLayouts`.
+3. **Immediate Non-Stalling `slot_release`:** The host MUST signal `F_read` (or `read_done[N]`) and send `slot_release(surface_id, slot=N, release_fence_value=F_read)` **IMMEDIATELY after** submitting the compositor command buffer. Host MUST NOT CPU-wait for compositor completion before sending `slot_release`; producer waits GPU-side.
+4. **Bounded Host Watchdog & Slot Quarantine (Windows TDR Prevention):**
+   - Before queuing a compositor GPU wait on a producer's fence/semaphore, the host MUST verify readiness within a bounded watchdog (`frame_timeout_ms`).
+   - Host MUST **NEVER** submit an unbounded GPU wait on a potentially dead producer (prevents Windows TDR / `DXGI_ERROR_DEVICE_REMOVED`).
+   - On timeout or producer disconnect: host MUST **NEVER** reuse the in-flight slot. Transition slot to `QUARANTINED`, transition peer to `FAULTED` / `SEALED_FALLBACK`, drop any late replies where `frame_id < current_frame_id`, and tear down the peer's ring cleanly.
+
+#### Ring Slot State Transition Table
+
+| From State | Event / Trigger | Action | Next State |
+| :--- | :--- | :--- | :--- |
+| `FREE` | Host dispatches `frame_req(frame_id, slot=N)` | Mark slot `N` owned by producer for `frame_id` | `WRITING` |
+| `WRITING` | Producer sends `frame_resp` after GPU submit + flush | Watchdog verifies bounded fence readiness | `READY` |
+| `READY` | Watchdog passes | Acquire `VK_QUEUE_FAMILY_EXTERNAL` / layout; submit compositor read | `READING` |
+| `READING` | Compositor command buffer submitted | Signal `F_read` / `read_done[N]`; immediately send `slot_release` | `FREE` |
+| `WRITING` | `frame_timeout_ms` exceeded or socket EOF/error | Do NOT queue GPU wait; do NOT reuse slot `N` | `QUARANTINED` |
+| `QUARANTINED` | Cleanup handler runs | Tear down peer ring; transition peer to `SEALED_FALLBACK` | `FAULTED` |
+
+### 4.5 Locked Color Contract & Same-Backend Parity Gate
+
+- **Locked Color Contract:** Post-tonemap, sRGB-encoded `u8` stored in **`R8G8B8A8_UNORM`** (`colorspace: "srgb_encoded_unorm"`).
+- **Orientation:** Compositor shader handles vertical flip (`v = 1.0 - v` when `origin == "bottom_left"`), eliminating CPU `data[::-1]`.
+- **Same-Backend Pixel-Diff Parity Gate (`tests/diff_frames.py`):** Comparing `--transport gpu` vs `--transport cpu` MUST be executed on the **exact same engine rendering backend** (e.g., Godot `forward_plus` vs `forward_plus`; Panda3D `pandagl` vs `pandagl`) and MUST satisfy:
+  - **MAE ≤ `1.5 / 255`**
+  - **p99 ≤ `6.0 / 255`**
+  - **SSIM ≥ `0.995`**
+  *(Any visual delta between Godot `gl_compatibility` and `forward_plus` MUST be documented separately, never conflated with interop bugs.)*
+
+---
+
+## 5. Portal Math, Depth Occlusion & Oblique Clipping Exact Formulas
+
+### 5.1 Rigid `SE(3)` Upright Doorway Transform (`s = 1.0` in Phase 3)
+
+- **Scope:** Phase 3 implements **rigid `SE(3)` upright doorways** (`scale_factor = 1.0`, arbitrary world position + yaw rotation, camera pitch supported, roll locked `0°` on upright links). Scaled (`s != 1.0`) and tilted/rolled portals are **strictly gated to Phase 6.5** (where velocity, `near_m`, `far_m`, and `clip_bias` MUST all scale by `s_{A→B}`).
+- **String-ID Addressing:** From Phase 3 onward, integer `side` (`0`/`1`) is retired in favor of string IDs (`world_id`, `portal_id`, `link_id`).
+- **Portal Local Frame (`T_{W → P}`):** Right-handed frame with origin at aperture bottom-center, `+X` right, `+Y` up, `+Z` outward normal pointing into the room where the player stands.
+- **Pair Transform (`A → B`):**
+  ```text
+  R_y(pi) = diag(-1, 1, -1, 1)
+  T_AtoB  = T_{P_B -> W_B} * R_y(pi) * T_{W_A -> P_A}
+  ```
+  - **Camera / Player Pose:** `T_{W_B -> cam_B} = T_AtoB * T_{W_A -> cam_A}`
+  - **Linear Velocity:** `v_B = R_{AtoB} * v_A`
+  - **Angular Velocity:** `omega_B = R_{AtoB} * omega_A`
+- **Swept Crossing & Hysteresis:**
+  - Test 3D swept segment / capsule (`player_radius_m`) in portal-local space for strict sign change `d_prev > 0 && d_next <= 0` inside aperture width/height; slide smoothly along jambs/lintel when outside aperture.
+  - Apply `0.05 m` exit hysteresis after crossing to prevent seam bounce / double-crossing.
+  - Unify `mask()` and `facade()` into a single `PortalProjector` sharing exact aperture vertices.
+
+### 5.2 Exact Lengyel Oblique Near-Plane Clipping Formulas
+
+Let `C = (nx, ny, nz, d)` be the **view-space** exit portal plane facing *into* the destination world (`C · P_view >= 0` is visible), biased by `clip_bias = -0.005 m` into destination space to prevent seam z-fighting.
+
+Compute clip-space plane `C' = (M^{-1})^T · C`. Let `M_3 = (0, 0, -1, 0)` (fourth row of RH `-Z`-forward perspective projection `M`).
+
+> **CRITICAL INVARIANT:** The numerator of `M_2'` MUST use **view-space `C`** (NOT clip-space `C'`!), because `M_2'` multiplies view-space `P_view`. The denominator uses `C' · Q_clip` (`== C · Q_view`).
+
+| API / Depth Convention | Far Corner `Q_clip` | Replacement Third Row `M_2'` | Verification (`C·P=0` / `Q_view`) |
+| :--- | :--- | :--- | :--- |
+| **OpenGL `[-1, 1]`** | `(sgn(C'_x), sgn(C'_y), +1, 1)` | **`C * (2 / (C' · Q_clip)) - M_3`** | `z_ndc = -1` / `+1` |
+| **Vulkan / D3D `[0, 1]` standard** | `(sgn(C'_x), sgn(C'_y), +1, 1)` | **`C * (1 / (C' · Q_clip))`** | `z_ndc = 0` / `+1` |
+| **Vulkan / D3D `[1, 0]` reversed-Z** | `(sgn(C'_x), sgn(C'_y),  0, 1)` | **`M_3 - C * (1 / (C' · Q_clip))`** | `z_ndc = +1` / `0` |
+
+- **Per-Engine Fallback Modes:** Support `oblique_clip` capability in `["matrix", "clip_plane", "shader_discard"]` (e.g., Panda3D `ClipPlaneAttrib`, Godot shader `discard` / dedicated portal camera) when modifying `M[2]` degrades reversed-Z precision, SSAO/SSR, or shadows.
+
+### 5.3 Frustum-Corner Straddle Guard & Skybox Rule
+
+1. **Exact Frustum-Corner Straddle Guard:** Disable oblique clipping on the crossing frame (and rely on recessed/extruded portal-frame lip geometry) whenever `|C' · Q_clip| < 1e-4` **OR**:
+   ```text
+   |distance(cam, portal_plane)| < near_m * sqrt(1 + tan^2(fov_x / 2) + tan^2(fov_y / 2))
+   ```
+   Agents MUST NOT substitute a naive scalar `near_m * 1.5`, which misses frustum corners piercing the portal plane during oblique approaches.
+2. **Skybox Unclipped Rule:** The remote world's skybox MUST be rendered **without** the oblique clip plane (or with hardware depth clamping enabled) so the tilted far plane never clips out the sky.
+
+### 5.4 Portable Depth Transport, Linearization & Planar `-z` Occlusion
+
+1. **Portable Depth Surface:** Default cross-API depth transport MUST use a host-allocated **`R32_SFLOAT` color surface** (copied/resolved from each engine's depth buffer). Raw `D32_SFLOAT`/`R32_TYPELESS` is an optional same-API optimization only. Synchronize `near_m` and `far_m` across all adapters via portal config (fixes `v0.1` L7 mismatch).
+2. **No OpenGL `[0, 1]` Remap Bug:** Sampled depth texture value `d` is **already in `[0, 1]`** across OpenGL (`gl_FragCoord.z`), Vulkan, and D3D. Agents MUST NOT apply `d * 0.5 + 0.5` for OpenGL!
+3. **Exact Linearization Formulas (returning positive planar camera-space `-z` in meters):**
+   ```glsl
+   // Standard forward-Z [0, 1] (OpenGL sampled depth, D3D/VK standard):
+   float z_view_std(float d, float near_m, float far_m) {
+       return (near_m * far_m) / (far_m - d * (far_m - near_m));
+   }
+
+   // Reversed-Z [1, 0], finite far (reversed_z == true && infinite_far == false):
+   float z_view_rev_finite(float d, float near_m, float far_m) {
+       return (near_m * far_m) / (near_m + d * (far_m - near_m));
+   }
+
+   // Reversed-Z [1, 0], infinite far (reversed_z == true && infinite_far == true):
+   float z_view_rev_inf(float d, float near_m) {
+       return near_m / max(d, 1e-7);
+   }
+   ```
+4. **Mandatory Planar Camera-Space `-z` Comparison:**
+   - Foreground occlusion MUST compare the **local** camera's unmodified depth buffer (`z_local_m`) against the analytical portal-quad hit depth (`z_portal_hit_m`) — NEVER the remote camera's oblique-clipped depth buffer.
+   - `z_portal_hit_m` MUST be **planar camera-space `-z`**, NEVER Euclidean ray length `length(hit - cam_pos)`:
+     ```glsl
+     float z_portal_hit_m = dot(portal_hit_world - cam_pos_world, cam_forward_unit);
+     bool occluded = (z_local_m + depth_epsilon_m) < z_portal_hit_m;
+     ```
+
+---
+
+## 6. Process Supervision & Crash Recovery Contract
+
+1. **OS-Level Child Process Cleanup (Zero Orphans):**
+   - **Windows:** Host MUST create a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assign every spawned adapter process to it immediately upon creation.
+   - **Linux:** Host MUST spawn children with `start_new_session=True` and/or `PR_SET_PDEATHSIG(SIGTERM)` via `preexec_fn` (or C helper) and tear down via bounded `terminate(timeout=2) → kill() → wait()` on the process group.
+2. **No Undrained Pipes:** Host MUST redirect child `stdout`/`stderr` to files under `--out-dir/logs/<id>.log` (or `DEVNULL`). Agents MUST NOT attach `subprocess.PIPE` without a continuously draining reader thread (prevents OS pipe buffer deadlocks).
+3. **Fail-Fast Startup `accept()` Loop:** Inside the connection `accept()` loop, Host MUST use short accept poll intervals and call `proc.poll()` on all spawned children so an early adapter crash fails immediately (`< 2 s`) instead of hanging for the full `25 s` connect timeout.
+4. **Non-Blocking Socket I/O (`selectors` + Raw `recv()`/`bytearray`):**
+   - Host MUST use `selectors` + raw non-blocking `socket.recv()` + per-socket `bytearray` accumulation buffers (or one dedicated reader thread per adapter with explicit `recv_exact()`).
+   - **FORBIDDEN:** Agents MUST **NEVER** mix `selectors` with `conn.makefile("rb")`. Python's `BufferedReader` reads ahead into userspace buffers, starving OS readiness notifications and causing deadlocks.
+   - **Partial Write / Short Read Safety:** Every sender MUST loop until all bytes are written (Godot MUST use a `put_partial_data()` retry loop; never fire-and-forget `put_data()`). Every receiver MUST loop until exact `payload_len` + `inline_planes` byte counts are accumulated.
+5. **Cross-Process Timing Discipline:** Agents MUST compute stage durations strictly inside each process (`time.perf_counter_ns()` in Python/Panda3D, `Time.get_ticks_usec()` in Godot). NEVER subtract raw wall-clock or monotonic timestamps across different OS processes.
+6. **Runtime Crash Containment:** If an adapter disconnects, times out, or reports `ERR_GPU_DEVICE_LOST`: quarantine in-flight GPU slots (Section 4.4), mark peer `FAULTED` / `SEALED_FALLBACK`, reject stale frames, and keep the host responsive.
+
+---
+
+## 7. Phase 5 Two-Phase Handoff FSM Transition Table
+
+### 7.1 Hard Handoff Invariants
+
+1. **NO `facing portal` Guard:** `APPROACHING` MUST trigger on proximity (`dist <= prepare_radius_m`, e.g., `3.0 m`) **OR** inward velocity toward the portal plane — **regardless of camera facing**. Backward crossings MUST traverse identically to forward crossings. If a sprint/teleport crosses without prior approach frames, clamp safely at threshold while executing prepare + freeze.
+2. **Strict `ready == true` Gate:** `APPROACHING → FREEZING` MUST NOT fire unless `dest.ready == true`. If the player reaches the threshold while `ready == false`, clamp safely at the threshold (or enter `SEALED_FALLBACK` on timeout/NACK).
+3. **Mandatory `handoff_freeze` Before `handoff_commit`:** Host MUST send `handoff_freeze` and receive `handoff_freeze_ack` (containing exact `frozen_pose`, `frozen_vel`, `ang_vel`, `held_actions[]`) BEFORE sending `handoff_commit`, guaranteeing exact zero-drift rollback if `handoff_commit` fails.
+4. **Single-Owner Input & Active OS Polling Suppression:**
+   - At zero instants may both source and destination consume the same keyboard/mouse event for locomotion.
+   - Monotonic `input_epoch: uint64` MUST increment on every state transition; adapters MUST drop packets with stale `input_epoch`.
+   - Real-game adapters MUST **actively suppress native OS input polling** (DirectInput / RawInput / `GetAsyncKeyState` / SDL event pump) whenever `role == "observer"` or `input_epoch` mismatches — NOT merely ignore Relay-forwarded packets.
+   - On Windows, Relay Host owns the single top-level foreground window + RawInput capture (eliminating `SetForegroundWindow` races) and forwards normalized input exclusively to the active `input_epoch` owner.
+5. **Key-State Carry-Over:** Snapshot `held_actions` (`W/A/S/D`, `Shift`, `Space`, crouch) at `FREEZING`; synthesize clean `key_up` on source at `handoff_finalize` and `key_down` on destination so holding `W` or `S` crosses with zero stuck keys or hitching.
+
+### 7.2 Exact State Transition Table
+
+| From State | Event / Trigger | Guard Condition | Host Actions / Wire Messages | Next State |
+| :--- | :--- | :--- | :--- | :--- |
+| `ACTIVE_SOURCE` | Player approaches portal | `dist <= prepare_radius_m` **OR** `dot(vel, -portal_normal) > 0` *(NO facing guard!)* | Send `handoff_prepare(reservation_id, portal_id, predicted_pose, predicted_vel, ttl_ms)` to dest | `APPROACHING` |
+| `APPROACHING` | Player moves away / TTL expires | Outside prepare volume OR `ttl_ms` elapsed | Send `handoff_abort(reservation_id)` to dest | `ACTIVE_SOURCE` |
+| `APPROACHING` | Dest disconnect / NACK / timeout | `handoff_ready(ready=false)` or peer fault | Seal doorway; show HUD notice; keep source active | `SEALED_FALLBACK` |
+| `APPROACHING` | Swept crossing occurs | `dest.ready == true` *(if `false`: clamp player at threshold)* | Send `handoff_freeze(crossing_seq)` to source; pause locomotion dispatch | `FREEZING` |
+| `FREEZING` | Source replies `handoff_freeze_ack` | Valid `crossing_seq`; exact `frozen_pose`, `frozen_vel`, `held_actions` saved | Increment `input_epoch += 1`; send `handoff_commit(reservation_id, crossing_seq, input_epoch, exact_pose, exact_vel, ang_vel, held_actions)` to dest | `COMMITTING` |
+| `FREEZING` | Freeze timeout / source error | `timeout` or socket error | Abort crossing; restore/unfreeze or escalate if source dead | `ROLLBACK` |
+| `COMMITTING` | `handoff_commit` flushed on wire | Wire write succeeded | Start bounded ACK timer | `AWAITING_ACK` |
+| `AWAITING_ACK` | Dest replies `handoff_ack` | `accepted == true` AND matching `crossing_seq` & `input_epoch` | Flip active owner to dest; send `handoff_finalize(new_role="observer")` to source (suppress OS polling, release `held_actions`); apply `held_actions` on dest | `ACTIVE_DEST` |
+| `AWAITING_ACK` | Dest NACK / timeout / crash | `accepted == false` (e.g., `SPAWN_BLOCKED`) OR timeout OR peer disconnect | Send `handoff_abort` to dest | `ROLLBACK` |
+| `ROLLBACK` | Entered from `FREEZING` / `AWAITING_ACK` | Source peer still healthy | Increment `input_epoch += 1`; send `handoff_abort` to source with exact `frozen_pose`/`frozen_vel` to unfreeze; seal doorway | `ACTIVE_SOURCE` *(door sealed)* |
+| `ACTIVE_DEST` | Reverse crossing (forward or backward) | Symmetric trigger on return portal | Roles swap (`dest` becomes `source`) | `ACTIVE_SOURCE` |
+| `ACTIVE_DEST` | Inactive peer crashes | Active world still healthy | Seal return doorway; keep player uninterrupted in `ACTIVE_DEST` | `ACTIVE_DEST` *(door sealed)* |
+| `ACTIVE_DEST` / `ACTIVE_SOURCE` | **Active** world crashes / disconnects | Surviving healthy peer exists (else clean exit) | If surviving peer healthy: transfer player to surviving peer's **last safe portal exit pose**, seal dead world's doorway, display HUD recovery notice; else clean session exit + diagnostic dump | `EMERGENCY_EXIT` |
+| `SEALED_FALLBACK` | Player safe in source | Peer later reconnects & passes `hello_ack` | Unseal doorway when peer healthy | `ACTIVE_SOURCE` |
+
+### 7.3 Handoff Message Summary (`Protocol v1.1` / `v1.0` Extension)
+
+| Message `type` | Key Fields | Semantics |
+| :--- | :--- | :--- |
+| `handoff_prepare` | `reservation_id`, `portal_id`, `predicted_pose`, `predicted_vel`, `ttl_ms` | Warm destination chunks/physics/render target; DO NOT transfer control. |
+| `handoff_ready` | `reservation_id`, `ready: bool`, `reason?` | Destination signals readiness for instant commit. |
+| `handoff_freeze` / `handoff_freeze_ack` | `crossing_seq`, `frozen_pose`, `frozen_vel`, `ang_vel`, `held_actions[]` | Source locks input and reports exact rollback snapshot before commit. |
+| `handoff_commit` | `reservation_id`, `crossing_seq`, `input_epoch`, `exact_pose`, `exact_vel`, `ang_vel`, `held_actions[]` | Destination places player, runs capsule overlap check, suppresses observer input. |
+| `handoff_ack` | `reservation_id`, `crossing_seq`, `input_epoch`, `accepted: bool`, `actual_pose?`, `reason?` | Atomic acceptance point; host flips active owner on `accepted == true`. |
+| `handoff_finalize` | `crossing_seq`, `input_epoch`, `new_role: "observer" \| "active"` | Source switches to observer, suppresses native OS polling, releases held keys. |
+| `handoff_abort` | `reservation_id`, `crossing_seq`, `input_epoch`, `reason` | Unfreezes source at exact `frozen_pose` / cancels reservation. |
+
+---
+
+## 8. Phase Gate & Pre-Merge Verification Checklist
+
+### 8.1 Universal Pre-Merge Gate (Every PR)
+
+An agent MUST verify every item below before opening or merging a PR:
+
+- [ ] **Unit tests pass:** `python test_geometry.py` exits `0` (all tests green).
+- [ ] **CPU golden reference intact:** `--transport cpu` passes `--check` (`PASS 78 paired frames ... [3, 3]` for v0.1 Sol/Lune config).
+- [ ] **Playable build intact:** `python relay.py --godot <path>` launches and runs interactively.
+- [ ] **Zero pair-specific coupling:** No game/engine name branches (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`) inside `relay/` core.
+- [ ] **Clean repo root:** `git status` shows zero stray `*.png`, `*.csv`, or log files in repository root.
+- [ ] **Provenance tagging:** Every reported metric is prefixed `[HW: RTX 3060 Ti, ...]` or `[SW: llvmpipe / WARP, ...]`.
+- [ ] **Safety invariants audited:** No `DUPLICATE_CLOSE_SOURCE`, no `SCM_RIGHTS` over TCP, no `selectors` + `makefile("rb")`, no unbounded GPU fence waits, no undrained child pipes, no secrets in `argv` (`v0.2+`), no `d * 0.5 + 0.5` on OpenGL sampled depth, view-space `C` in Lengyel numerator, planar `-z` occlusion comparison, frustum-corner straddle guard, no `facing portal` guard in handoff.
+- [ ] **Documentation integrity:** All unrelated existing comments and docstrings preserved.
+
+### 8.2 Phase-Specific Commands & Assertions (Linux CI `[SW]` vs. Windows Local `[HW: RTX 3060 Ti]`)
+
+| Phase | Linux CI (`[SW: llvmpipe / lavapipe]` via `Xvfb` — PR-Blocking) | Windows Local (`[HW: RTX 3060 Ti]` — Release Gate) |
+| :--- | :--- | :--- |
+| **P0** | `python test_geometry.py` (5/5 pass). | `python test_geometry.py` + `python relay.py --check --godot <path>` (`PASS 78 paired frames ... [3, 3]`). |
+| **P1** | `python test_geometry.py`; `xvfb-run python relay.py --bench --smoke --out-dir artifacts/ci` (10 frames, `renderer_kind=software`, dynamic `--width 1280 --height 720`, child kill fail-fast `< 2 s`, 0 orphans); `python validate_bench.py artifacts/ci/bench_frames.csv`. **Never enforce ms thresholds on `[SW]`.** | `python relay.py --check --out-dir artifacts/phase1 --godot <path>`; full 3-run × 3-regime (`hidden`, `partial`, `fullscreen`) benchmark (`640×360` + `720p`/`1080p` probe, 60 warmup frames discarded); `validate_bench.py` + `analyze_bench.py` (`renderer_kind=hardware`, `aperture_px == 0` on `hidden`, `host_wait_ms ~ max(adapter_total_ms)`); Phase 2 decision memo committed. |
+| **P2** | `v0.2` framing fuzz tests (coalesced, split UTF-8, `> MAX_CONTROL_MSG`, `> MAX_INLINE_BYTES`, `inline_planes[]` lock); compositor shader vs CPU `mask()`/`facade()` pixel-diff; ring slot FSM + timeout quarantine unit tests. | Step 2A (1 engine) → Step 2B (2 engines) `--transport gpu`; `tests/diff_frames.py` same-backend parity (**MAE ≤ `1.5/255`**, **p99 ≤ `6/255`**, **SSIM ≥ `0.995`**); `--debug-frame-barcode` 500-frame yaw sweep (`tearing_frames == 0`, `stale_frames == 0`); 10k-frame soak (flat OS handle count, VRAM delta `< 16 MB`); mid-frame kill test (0 TDRs, clean `SEALED_FALLBACK`); P1 benchmark rerun (`gpu` vs `cpu`). |
+| **P3** | Expanded `test_geometry.py`: rigid `SE(3)` round-trip `A→B→A` (`pos < 1e-5 m`, `rot < 1e-5 rad`, `vel < 1e-5 m/s`), 90° doorway, backward crossing, swept jamb rejection, frustum-corner straddle guard, algebraic check of all 3 Lengyel matrices + all 3 depth linearizers + planar `-z`; synthetic `R32_SFLOAT` occlusion & exit-clip tests under `--transport cpu`. | Live Sol ↔ Lune with foreground pillar (silhouette match `≤ 1 px`), magenta wall at `z = -0.8 m` (`0` magenta pixels in aperture, unclipped skybox), 90°-rotated doorway with `+35°` pitch + diagonal strafe + backward crossing; v0.1 `z=0` 78-frame regression pass. |
+| **P4A** | Protocol `v1.0` JSON Schema + fuzz tests; `tools/relay_conformance.py` against `sdk/adapter_template/` (copied to clean temp dir), Godot, Panda3D, and **LH-basis mock adapter** (`--transport cpu`); grep lint verifying zero engine names in `relay/`. | Full GPU zero-copy pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) using identical Unity binary + zero edits to `relay/`, `sun/`, `moon.py` (`git diff` verified); same-backend pixel-diff parity; completed capability gap matrix (zero TBDs). |
+| **P4B** | Automated 3-world CPU graph test (`Sol ↔ Vespera-mock ↔ Lune`) verifying depth-1 routing, `skip_render` culling, and independent `[3, 3, 3]` state persistence. | Uncut live 3-engine trip (`Godot → Unity → Panda3D → Unity → Godot`) with zero loading screens, backward crossing, `skip_render` verified on non-adjacent world, VRAM & p50/p95 logged `[HW: RTX 3060 Ti]`. |
+| **P5** | `pytest tests/test_handoff_faults.py`: inject kills/timeouts/NACKs in `APPROACHING`, `FREEZING`, `COMMITTING`, `AWAITING_ACK`, post-ACK pre-finalize, inactive crash, and **active-world crash**; verify backward crossing without facing, `ready == false` clamping, stale `input_epoch` drop, 0 dual-owner timestamps. | Uncut recorded round trip (Moddable PC Game ↔ Relay world) with native controls on both sides (forward + backward crossings), 20-crossing trace (`0` dual-owner timestamps, `0` stuck keys, verified observer OS input suppression), live kill recovery tests, independent save states intact. |

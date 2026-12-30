@@ -1,0 +1,916 @@
+# Relay — Engineering Roadmap (`v0.1` → `v1.0+`)
+
+> **Status:** Living engineering roadmap anchored to [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) and commit `dd57c7f` (v0.1 baseline).  
+> **Revision:** v1.1 (incorporates Vision/Scope, Protocol/Architecture, and Systems/Graphics audit fixes).  
+> **Current Phase:** Phase 0 **Complete** → Phase 1 **Next**  
+> **Target Platform:** **Windows (RTX 3060 Ti priority)**; **Linux** supported for cross-platform engines and CI.
+
+---
+
+## 1. Vision, Non-Negotiable Invariants & Prior Art
+
+### Core Vision
+
+Relay is a reusable portal runtime connecting **separately running game engines** so distinct games feel like neighboring places. Walk up to a doorway in a sunlit courtyard and see a midnight observatory from the correct perspective. Step sideways and see behind a pillar on the far side. Start a rotating mechanism in the observatory, walk back into the courtyard, and watch it keep turning through the doorway. Run backward through the opening and emerge still facing the courtyard at the same speed. Cross without a loading screen, then turn around and see the original world still running.
+
+The **long-term demo** is a single uninterrupted trip through **three independently running games**, each preserving its own visual style, rules, and save state (illustrative: stylized forest cabin → realistic survival game → submerged gateway into an underwater world). Sol (Godot) and Lune (Panda3D) are the current test bed, not the final destination.
+
+The **first useful release** lets a developer download an adapter template, connect a new scene, pass automated conformance checks, and demonstrate a seamless round trip.
+
+### Non-Negotiable Invariants
+
+Every PR, architecture decision, and phase transition MUST uphold these invariants:
+
+1. **Separate processes, live worlds:** Engines run in independent OS processes and continue simulating whether active or viewed through a doorway. No merging games into a single engine process.
+2. **One adapter per game, zero pair-specific host edits:** Adding a third game requires **one new adapter** that can pair with either existing world via configuration—no host branching by game name, no edits to existing adapters.
+3. **Local state boundary:** Inventories, quests, combat, AI, and save files remain strictly local to each game until a specific pair explicitly agrees on a translation contract. Relay does not prescribe a universal gameplay schema.
+4. **Playable build at every phase:** Every completed phase leaves a runnable, interactive demo from the repository root.
+5. **CPU RGB golden reference preserved:** The packed RGB8 CPU path (`--transport cpu`, originating in v0.1) MUST remain working forever as the correctness oracle and visual pixel-diff baseline for GPU, depth, and protocol changes.
+6. **Hardware vs. software provenance:** Every benchmark, FPS claim, and CI report MUST declare whether it ran on real GPU hardware (e.g., `[HW: RTX 3060 Ti]`) or software rendering (e.g., `[SW: llvmpipe]`, `[SW: WARP]`). Software frame counts validate correctness, never speed.
+7. **Windows RTX 3060 Ti priority:** Architecture decisions optimize first for Windows desktop GPU interop on the target RTX 3060 Ti PC, while keeping Linux cross-platform builds and CI healthy via documented fallbacks.
+8. **Prior art honesty:** No claim of first invention. Relay builds on the context demonstrated by **DryxioGTA's GTA trilogy multiverse demo** (traversable portals inside a shared process) and **Minecraft × GTA V Passthrough** (cross-game compositing). Relay's research question is how much portal runtime infrastructure can be cleanly reused across unrelated engines. Relay is completely independent of any earlier phone GPU experiment.
+
+---
+
+## 2. Roadmap Overview
+
+```mermaid
+flowchart LR
+    P0["Phase 0: Prove the Illusion (COMPLETE)"]
+    P1["Phase 1: Windows Perf Baseline (NEXT)"]
+    P2["Phase 2: GPU Frames & Framing v0.2"]
+    P3["Phase 3: Convincing Rigid Doorway"]
+    P4A["Phase 4A: Protocol v1.0 & Pair Matrix"]
+    P4B["Phase 4B: 3-World Live Trip"]
+    P5["Phase 5: Native Control Transfer"]
+    P6["Phase 6: Optional Experiments (GATED)"]
+
+    P0 --> P1 --> P2 --> P3 --> P4A --> P4B --> P5 --> P6
+```
+
+| Phase | Name | Status | Primary Proof | Key Deliverable |
+| :--- | :--- | :--- | :--- | :--- |
+| **0** | Prove the illusion | **Complete** | Two separate engines, live doorway, round-trip crossing & persistent scores | `relay.py`, `moon.py`, `sun/`, `adapters.json`, `test_geometry.py` |
+| **1** | Windows performance baseline | **Next** | Empirical bottleneck breakdown on RTX 3060 Ti + hardened I/O & process cleanup | Dynamic resolution args, non-blocking recv, CSVs, median/p95, P2 decision memo |
+| **2** | Keep frames on the GPU | Planned *(stack provisional)* | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, GPU compositor, 1→2 engines, sync ring, barcode test |
+| **3** | Make the doorway convincing | Planned | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
+| **4A** | Prove the adapter model (pairs) | Planned | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
+| **4B** | Three-world uninterrupted trip | Planned | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
+| **5** | Transfer control between actual games | Planned | Native controls on both sides, backward crossing, single input owner, crash rollback | Game rubric, `freeze`+2PC handoff FSM, `input_epoch` + OS input suppression, fault tests |
+| **6** | Optional experiments | Gated *(see note)* | Deferred until Phases 4A, 4B & 5 exit criteria pass | Rigid-body 2PC, spatial audio, multi-actor, LAN, scaled/tilted portals |
+
+> **Intentional tightening note:** [`docs/handoff-v0.1.md:69`](docs/handoff-v0.1.md#L69) suggested Phase 6 experiments could wait until the three-engine adapter test passed. This roadmap **tightens** the gate to require **Phase 4A, Phase 4B, and Phase 5** completion before starting Phase 6, keeping core focus on the seamless three-game trip and native control handoff first.
+>
+> **Companion documentation (referenced from [`README.md`](README.md)):** [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) holds the immutable v0.1 handoff archive; `docs/SYSTEM_DESIGN.md`, `docs/SYSTEM_DESIGN_AGENTS.md`, and `environments/README.md` capture visual design, agent contracts, and host setup guides as they are authored.
+
+---
+
+## 3. Phase 0 — Prove the Illusion *(Complete)*
+
+### Goal
+
+Prove the core illusion end-to-end with two unrelated engines running in separate OS processes, connected by a minimal host that owns motion, portal projection, input, and compositing.
+
+### Verified Baseline & Source Inventory
+
+| File | Role | Key Facts (Verified Against Current Repo) |
+| :--- | :--- | :--- |
+| [`relay.py`](relay.py) | Host, traversal, TCP broker, CPU RGB compositor | `640×360`, 60° vFOV (`F = 311.77 px`), `HALF = 1.65 m`, height `3.5 m`, eye `1.6 m`; pygame-ce `1152×648` window @ 60 Hz cap; `Player` swept crossing on `z = 0` |
+| [`sun/project.godot`](sun/project.godot) | Godot 4 project config (`Sol`) | `config_version=5`, `640×360`, `vsync_mode=0`, `resizable=false`, `renderer/rendering_method="gl_compatibility"` |
+| [`sun/world.gd`](sun/world.gd) | Godot 4 adapter (`Sol`) | `SceneTree` script; amber courtyard, 4 spinning rings, 3 cyan gems at `z = 7 + |x|`; `camera.near = 0.025`, default `far = 4000.0`; `StreamPeerTCP` |
+| [`moon.py`](moon.py) | Panda3D adapter (`Lune`) | Offscreen `ShowBase`, `framebuffer-srgb false`, `RTMCopyRam` color readback; blue observatory, 3 orbital rings, 3 amber gems at `z = 6 + |x|`; `setNearFar(0.025, 200)` |
+| [`adapters.json`](adapters.json) | Static 2-entry manifest | `sun` (`bottom_up: false`, `--audio-driver Dummy`, `--position 0,0`), `moon` (`bottom_up: true`) |
+| [`test_geometry.py`](test_geometry.py) | Unit tests (5 tests) | `test_blocked`, `test_sweep`, `test_velocity`, `test_back`, `test_off_axis` |
+| [`requirements.txt`](requirements.txt) | Python dependencies | `pygame-ce>=2.5,<3`, `numpy>=1.26,<3`, `panda3d>=1.10.15,<1.11` |
+
+#### Coordinate & Wire Contract (`v0.1`)
+
+- **Canonical space:** Meters, right-handed Y-up (`+X` right, `+Y` up, `-Z` forward at `yaw = 0`), eye height `1.6 m`, vertical FOV `60°`, forward vector `(sin(yaw), 0, -cos(yaw))`.
+- **Walkable half-space:** Each scene occupies `z > 0` and keeps `z < 0` clear so the opposite virtual camera at `(-x, 1.6, -z)` looking inward is unobstructed.
+- **Startup auth:** Host binds `127.0.0.1:0` (25 s listen timeout), generates 24-hex token (`secrets.token_hex(12)` at [`relay.py:96`](relay.py#L96)), appends `<port> <token>` to each command (`--` delimiter for Godot). Adapter sends `<id> <token>\n` (ASCII, ≤ 80 bytes).
+- **Per-tick request (host → adapter, NDJSON):** `{"id": int, "t": float, "x": float, "z": float, "yaw": float, "active": bool}\n`.
+- **Per-tick reply (adapter → host):** `<id> <score> <byte_count>\n` + exact `691,200` bytes packed `RGB8` (`640 × 360 × 3`).
+- **Verification provenance:**
+  - Reported in [`docs/handoff-v0.1.md:27,85`](docs/handoff-v0.1.md#L27): `[SW: Linux software rendering]` — Godot 4.8, Panda3D 1.10.16, pygame-ce 2.5.9; 5 geometry tests passed; `relay.py --check` rendered **78 paired frames** (8 interactive + 4 spawn + 1 angled + 26 forward + 33 return + 6 pickup checks), crossed twice, and finished with scores `[3, 3]`.
+  - Re-verified directly in this environment: `[SW/Headless: Linux Python 3.12.16, numpy 2.6.0, panda3d 1.10.16, pygame-ce 2.5.9, SDL 2.32.10]` — `test_geometry.py` passed **5/5 in 0.034 s**. (`relay.py --check` was not re-run in this headless roadmap pass; Windows, NVIDIA hardware, 1080p, and 60 FPS remain **unverified**.)
+
+### Known Limitations & Technical Debt in `v0.1`
+
+| # | Limitation / Subtle Bug | Exact Location | Addressed In |
+| :--- | :--- | :--- | :--- |
+| L1 | Synchronous GPU→RAM readback on every frame (`RTMCopyRam` + `getRamImageAs("RGB")`; `get_texture().get_image()` + `convert(FORMAT_RGB8)` + `get_data()`). | [`moon.py:29,104`](moon.py#L29), [`sun/world.gd:97-99`](sun/world.gd#L97-L99) | Phase 2 |
+| L2 | Bulk raw pixels sent over TCP loopback (`1.38 MB/pair` @ 360p; `746.5 MB/s` @ 1080p60 before copies) plus ≥ 4 CPU buffer copies on host (`copy()`, `tobytes()`, `frombuffer()`, `convert()` + `scale()`). | [`relay.py:141-148,187`](relay.py#L141-L148) | Phase 2 |
+| L3 | Hardcoded 2-world assumptions: `while len(self.links) < 2`, `images[1 - p.side]`, 2-tuple facade palette, HUD `SHARDS {score} / 6`, window caption `"RELAY / Sol + Lune"`. | [`relay.py:77-80,108,145,147,164,198`](relay.py#L108) | Phase 3 (string IDs) / 4A–4B |
+| L4 | Hardcoded `z = 0` plane, 180° Y half-turn, `pitch = 0`, `roll = 0`, `eye_y = 1.6`, and `x ∈ [-3, 3], z ∈ [0.001, 11]` clamp. | [`relay.py:27-46,49-85`](relay.py#L27-L46) | Phase 3 |
+| L5 | No depth buffer transport → foreground pillars cannot occlude the doorway. | [`relay.py:143-147`](relay.py#L143-L147) | Phase 3 |
+| L6 | No oblique near-plane clipping → geometry in `z < 0` blocks the virtual exit camera. | [`docs/handoff-v0.1.md:110`](docs/handoff-v0.1.md#L110) | Phase 3 |
+| L7 | Camera far-plane mismatch: Panda3D `far = 200` vs Godot default `far = 4000`. | [`moon.py:27`](moon.py#L27), [`sun/world.gd:26-27`](sun/world.gd#L26-L27) | Phase 3 |
+| L8 | Fragile TCP framing: Godot `put_data()` ignores partial writes; `relay.py` assumes `stream.read(size)` returns full frame; Godot `buffer += get_utf8_string(...)` breaks on coalesced JSON or split UTF-8. | [`sun/world.gd:75-78,100-101`](sun/world.gd#L75-L78), [`relay.py:141`](relay.py#L141) | **P1** (partial/short I/O) & **P2** (len-prefix) |
+| L9 | Always renders both engines even when 0 aperture pixels are visible. | [`relay.py:129-131`](relay.py#L129-L131) | Phase 1 (measure) / P2–P4B (`skip_render`) |
+| L10 | Godot uses `gl_compatibility` (OpenGL 3.3 / ANGLE), not Vulkan/D3D12, and opens a visible `640×360` desktop window (`--position 0,0`). | [`sun/project.godot:10`](sun/project.godot#L10), [`adapters.json:3`](adapters.json#L3) | Phase 2 |
+| L11 | Panda3D 1.10.16 defaults to OpenGL (`pandagl`) and has no native D3D11/D3D12 or production Vulkan display module (only legacy `pandadx9`). | [`moon.py:12-20`](moon.py#L12-L20) | Phase 2 |
+| L12 | Vertical flip handled on CPU (`data[::-1]`) via `bottom_up` manifest flag. | [`adapters.json:2,4`](adapters.json#L2-L4), [`relay.py:142`](relay.py#L142) | Phase 2 |
+| L13 | `mask()` and `facade()` duplicate ray-plane intersection math instead of sharing a single `PortalProjector`. | [`relay.py:49-85`](relay.py#L49-L85) | Phase 3 |
+| L14 | No protocol version, capability negotiation, heartbeat, or child process supervision (`terminate` waits 1 s, no Job Object / `PR_SET_PDEATHSIG`, no `proc.poll()` during accept). | [`relay.py:108-125,150-159`](relay.py#L108-L125) | **P1** (supervision) / **P2–P4A** (protocol) |
+| L15 | `check()` writes `sol.png`, `angle.png`, `lune.png` directly into the current working directory. | [`relay.py:212,215,228`](relay.py#L212) | Phase 1 |
+| L16 | No engine-native player or input ownership transfer; host owns all movement and blits into a separate pygame window. | [`relay.py:162-204`](relay.py#L162-L204) | Phase 5 |
+| L17 | `Player.move()` checks `abs(at) < HALF - 0.14` against segment intersection only (no capsule collision against jambs; post-crossing clamp runs on `nx, nz` even for huge `dt`). | [`relay.py:34-46`](relay.py#L34-L46) | Phase 3 |
+| L18 | Undocumented negated-yaw basis mapping duplicated across adapters (`-req.yaw` in Godot, `-degrees(yaw)` in Panda3D). | [`sun/world.gd:82`](sun/world.gd#L82), [`moon.py:90`](moon.py#L90) | Phase 3 / Phase 4A |
+| L19 | Sequential `stream.readline` / `read` loop waits on adapter 0 then adapter 1 (renders overlap, but host cannot tell which adapter actually finished first). | [`relay.py:129-142`](relay.py#L129-L142) | Phase 1 |
+| L20 | Audio is disabled in both adapters (`--audio-driver Dummy`, `audio-library-name null`). | [`adapters.json:3`](adapters.json#L3), [`moon.py:16`](moon.py#L16) | Phase 6 |
+| L21 | Hardcoded `640×360` resolution in `relay.py`, `moon.py`, and `sun/project.godot` prevents `720p`/`1080p` probing without code edits. | [`relay.py:11`](relay.py#L11), [`moon.py:15`](moon.py#L15), [`sun/project.godot:5-6`](sun/project.godot#L5-L6) | Phase 1 |
+| L22 | Auth token passed on CLI (`sys.argv[2]` / cmdline user args), potentially visible in OS process listings; `adapters.json` has no per-platform command map. | [`relay.py:101-107`](relay.py#L101-L107), [`adapters.json`](adapters.json) | Phase 2 / Phase 4A |
+
+---
+
+## 4. Phase 1 — Establish a Windows Performance Baseline *(Next)*
+
+> **Priority rule:** The **minimum viable baseline** (W1.1–W1.4 yielding a valid RTX 3060 Ti `bench_frames.csv` across 3 runs × 3 regimes + Phase 2 decision memo) takes strict priority over benchmark tooling polish or fancy charts.
+
+### Goal
+
+Quantify exactly where frame time goes on the target **Windows RTX 3060 Ti** PC across the existing v0.1 pipeline *before* committing to Phase 2's GPU interop stack. Distinguish overlapping per-adapter render/readback time from true end-to-end host frame time.
+
+### Prerequisites
+
+- Phase 0 complete.
+- Access to the target Windows PC (RTX 3060 Ti, 64-bit Python 3.12, Godot 4.x executable, `.venv` from [`requirements.txt`](requirements.txt)).
+- Graphical desktop session active (do not minimize the Godot window).
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W1.1 — Transport I/O hardening, dynamic resolution & process supervision** *(fixes L8 partial/short I/O, L14 supervision, L15, L21)*
+   - Harden `sun/world.gd` writes with a `put_partial_data()` retry loop until all bytes are sent (or error/disconnect) so `720p`/`1080p` frames never silently truncate.
+   - Harden `relay.py` reads with explicit `recv_exact()` / `bytearray` accumulation loops (never assuming a single `read(size)` returns the full frame).
+   - Add `--width` and `--height` CLI flags to `relay.py`, `moon.py` (`loadPrcFileData` `win-size`), and `sun/world.gd` (viewport/window size resize, recalculating `F` dynamically in `relay.py`).
+   - Add `--out-dir` flag to `relay.py --check` so preview images do not clutter the repository root.
+   - **Process supervision & cleanup (baseline):**
+     - Redirect child `stdout`/`stderr` to files under `--out-dir/logs/<id>.log` (never undrained OS pipes that can deadlock).
+     - Poll `proc.poll()` inside the `accept()` loop so an early child crash fails immediately instead of stalling 25 s.
+     - On **Windows**, attach child processes to a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. On **Linux**, spawn with `start_new_session=True` and/or `PR_SET_PDEATHSIG(SIGTERM)` and tear down via bounded `terminate(timeout=2) → kill() → wait()`.
+2. **W1.2 — Windows bring-up & renderer identity capture**
+   - Run `test_geometry.py` and `relay.py --check --out-dir artifacts/phase1` on Windows RTX 3060 Ti.
+   - Capture system metadata JSON once per run: OS version/build, CPU model, GPU name & VRAM, NVIDIA driver version, active display refresh rate, Python / numpy / Panda3D / pygame-ce / Godot versions, power mode.
+   - Query the **actual active graphics API and GPU renderer string** inside each adapter (Godot `RenderingServer.get_video_adapter_name()` + `get_video_adapter_api_version()`; Panda3D `gsg.getDriverRenderer()` + `gsg.getDriverVendor()` + display pipe name) and probe available interop extensions (`GL_EXT_memory_object_win32`, `GL_EXT_semaphore_win32`, `WGL_NV_DX_interop2`, Godot Vulkan/D3D12 availability) to inform Phase 2's stack choice.
+3. **W1.3 — High-resolution instrumentation (non-blocking socket I/O)** *(fixes L19)*
+   - Replace sequential `makefile("rb")` reads with **raw non-blocking `socket.recv()` + per-socket `bytearray` buffers driven by `selectors`**, OR **one dedicated reader thread per adapter** pushing timestamped frames onto a queue. *(Do **NOT** mix `selectors` with `conn.makefile("rb")`, because Python's `BufferedReader` buffers ahead and breaks OS readiness notifications.)*
+   - Instrument host stages with `time.perf_counter_ns()`. Record adapter-side *durations* (never raw cross-process timestamps) via optional opt-in telemetry header tokens.
+4. **W1.4 — Deterministic benchmark camera path (`relay.py --bench`)**
+   - Fixed simulation clock (`t = frame_idx / 60.0`), `--uncapped` flag (skips `clock.tick(60)` and excludes VSync/swapchain-acquire stalls from pipeline timing!).
+   - Three coverage regimes (120 logged frames each after warm-up):
+     - **`hidden` (`0%` aperture pixels):** Spawn at `(0, 4.3, side=0)`, yaw `= π` (facing away), strafe `x ∈ [-1.5, 1.5]`.
+     - **`partial` (`~15%–40%` aperture pixels):** Oblique approach `(-2.2, 6.0) → (-0.4, 2.2)` with yaw sweep `-0.45 → +0.25 rad` + brief threshold pause `(0.0, 0.35)`.
+     - **`fullscreen` (`~90%–100%` aperture pixels):** Centered `(0.0, 0.15, yaw=0.0)`, cross forward `(vz = -3.8)`, turn `180°`, pause, return.
+5. **W1.5 — Warm-up, multi-run protocol & analyzer (`analyze_bench.py`)**
+   - Discard first `60` frames (shader compilation, boost clocks, working-set warm-up).
+   - **3 independent runs** (fresh subprocess launch each run) × **3 coverage regimes** at `640×360` baseline, plus 1 diagnostic probe each at `1280×720` and `1920×1080` if stable.
+   - Sample background GPU/CPU utilization out-of-band (`nvidia-smi` 1 Hz polling).
+   - Compute **median (p50), p95, p99, max, IQR** per stage and end-to-end; verify `host_wait_ms` tracks `max(adapter_total_ms)` — **never** `sum(adapter_total_ms)`.
+6. **W1.6 — Phase 2 decision gate memo**
+   - Select Phase 2's compositor API, Godot driver, Panda3D interop path, and first prototype producer directly from Phase 1's RTX 3060 Ti CSV + API probe.
+
+### Technical Architecture & Telemetry Schema
+
+#### Optional Opt-In Telemetry Reply Extension (`v0.1+telemetry`)
+
+Preserve v0.1 defaults; enable only when `--bench` or `--telemetry` is passed:
+
+- **Request field added:** `"telemetry": true` (ignored by unmodified v0.1 adapters).
+- **Reply header (extended when adapter supports telemetry):**
+  ```text
+  <id> <score> <byte_count> [t_render_us t_readback_us t_convert_us t_ipc_send_us]\n
+  <raw RGB8 bytes...>
+  ```
+  Host accepts either 3 tokens (legacy v0.1) or 7 tokens (instrumented).
+- **Startup metadata:** written to `--out-dir/env_<id>.json` so the 80-byte v0.1 hello contract stays unchanged.
+
+#### Per-Frame CSV Schema (`bench_frames.csv`)
+
+| Column | Type | Unit | Definition |
+| :--- | :--- | :--- | :--- |
+| `run_id` | int | — | Run index (`1..3`) |
+| `segment` | string | — | `hidden` \| `partial` \| `fullscreen` |
+| `resolution` | string | px | e.g. `640x360`, `1280x720`, `1920x1080` |
+| `renderer_kind` | string | — | `hardware` \| `software` \| `mixed` (MUST be explicitly set) |
+| `frame_id` | int | — | Host `Session.serial` |
+| `is_warmup` | int | 0/1 | `1` during first 60 discarded frames |
+| `side` | int | 0/1 | Active world index |
+| `aperture_px` | int | px | Exact count of `True` pixels in `mask(p)[0]` |
+| `aperture_frac` | float | 0..1 | `aperture_px / (W * H)` |
+| `dispatch_ms` | float | ms | Host time to serialize & send JSON requests to both adapters |
+| `sun_render_ms` | float | ms | Godot scene update + render submit/draw duration (adapter-reported) |
+| `sun_readback_ms` | float | ms | Godot `get_texture().get_image()` duration |
+| `sun_convert_ms` | float | ms | Godot `convert(RGB8) + get_data()` duration |
+| `sun_ipc_send_ms` | float | ms | Godot `put_partial_data()` loop duration (adapter-side write) |
+| `moon_render_ms` | float | ms | Panda3D `renderFrame()` duration (adapter-reported) |
+| `moon_readback_ms` | float | ms | Panda3D `getRamImageAs("RGB")` duration |
+| `moon_convert_ms` | float | ms | Panda3D `tobytes()` copy duration |
+| `moon_ipc_send_ms` | float | ms | Panda3D `sendall()` duration (adapter-side write) |
+| `host_wait_first_ms` | float | ms | Dispatch end → first adapter completes full frame receipt |
+| `host_wait_second_ms` | float | ms | First done → second (straggler) completes full frame receipt |
+| `ipc_overhead_ms` | float | ms | `(host_wait_first_ms + host_wait_second_ms) - max(adapter_total_ms)` (queue/OS/loopback delta) |
+| `straggler_id` | string | — | `sun` \| `moon` |
+| `bytes_rx_total` | int | B | Total payload bytes received (`1,382,400` @ 360p) |
+| `flip_ms` | float | ms | `data[::-1]` orientation normalization cost |
+| `mask_ms` | float | ms | `mask(p)` ray-plane calculation |
+| `copy_blend_ms` | float | ms | `images[side].copy()` + `np.copyto()` |
+| `facade_trim_ms` | float | ms | `facade(out, p)` + trim coloring |
+| `upload_scale_ms` | float | ms | `tobytes()` + `frombuffer()` + `convert()` + `scale()` |
+| `present_ms` | float | ms | HUD blit + `pg.display.flip()` (note VSync state separately) |
+| `e2e_frame_ms` | float | ms | Tick start → `pg.display.flip()` end (excluding idle `clock.tick` sleep) |
+| `notes` | string | — | Anomalies (window occluded, GC pause, frame spike) |
+
+#### Overlapping Renderer Timeline
+
+```text
+Host tick: [dispatch]----[wait_first]---[wait_second]--[flip+mask+blend+facade+upload+present]
+Sun:                 [render][readback][conv][ipc_send]
+Moon:                  [render  ][readback][conv][ipc_send]  <-- straggler sets critical path
+E2E critical path = dispatch + max(sun_pipeline, moon_pipeline) + ipc_overhead + host_composite + present
+```
+
+#### Phase 2 Decision Gates (Driven by Phase 1 CSV)
+
+| Observed Phase 1 Signal (p50 / p95) | Interpretation | Primary Engineering Action |
+| :--- | :--- | :--- |
+| `readback_ms + convert_ms + ipc_send_ms + ipc_overhead_ms` ≥ 45% of `e2e_frame_ms` (or > 8 ms @ 1080p) | Readback & CPU transport dominate | **Prioritize Phase 2 zero-copy GPU textures immediately.** |
+| `sun_render_ms` >> `moon_render_ms` (or vice versa) by > 2× | Asymmetric engine bottleneck | Profile straggler engine first; prototype Phase 2A with the straggler producer. |
+| `hidden` `e2e_frame_ms` ≈ `fullscreen` `e2e_frame_ms` | Paying full cost for invisible portal | Add `skip_render` optimization for `aperture_px == 0` in Phase 2 (keep sim ticking!). |
+| `mask_ms + facade_trim_ms + copy_blend_ms + upload_scale_ms` ≥ 30% of `e2e_frame_ms` | Host CPU compositing dominates | Move mask/facade/blend/upscale into Phase 2 GPU shader pass first. |
+| `sun_render_ms` > 10 ms @ 360p on RTX 3060 Ti | Wrong GPU / GL driver overhead / VSync active | Verify renderer string (`env_sun.json`), power plan, and `vsync_mode=0`. |
+| `p95 / p50 > 2.0` despite low median | GC / TCP buffering / OS scheduling jitter | Investigate chunking, Python GC pauses, and Windows timer resolution. |
+
+### Key Risks & Mitigations
+
+- **Hybrid GPU laptop picks iGPU or software renderer:** Log & inspect adapter vendor/name in `env_*.json`; document NVIDIA high-performance GPU override.
+- **`clock.tick(60)` or VSync hides real throughput:** Add `--uncapped` for benchmarks and log `vsync_mode` explicitly.
+- **Clock skew across Windows processes:** Compute durations strictly inside each process using `Time.get_ticks_usec()` (Godot) and `time.perf_counter_ns()` (Python/Panda3D).
+- **Large frames stall/truncate in Godot `put_data()`:** Fixed upfront in W1.1 via `put_partial_data()` loop.
+
+### Windows vs. Linux Test Strategy
+
+| Check | Linux CI (Software) | Windows Local (`[HW: RTX 3060 Ti]`) |
+| :--- | :--- | :--- |
+| `test_geometry.py` | Runs every PR (headless) | Run once at baseline |
+| `relay.py --bench --smoke` (10 frames, verifies CSV schema, dynamic `--width`/`--height`, child cleanup) | Runs under `Xvfb` + `[SW: llvmpipe]`; tags `renderer_kind=software`; **never** enforces ms thresholds | Smoke sanity check |
+| Full 3-run × 3-regime benchmark (`640×360` + `720p`/`1080p` probe) | Optional sanity only | **Authoritative Phase 1 dataset** (`renderer_kind=hardware`) |
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] `test_geometry.py` passes (5/5) and `relay.py --check --out-dir artifacts/phase1` prints `PASS 78 paired frames ... [3, 3]` on Windows RTX 3060 Ti.
+- [ ] Partial-write / short-read / dynamic `--width 1280 --height 720` smoke tests pass; killing a child during startup fails fast (< 2 s) and leaves **0 orphaned processes**.
+- [ ] `bench_frames.csv` + `env_*.json` produced across **3 runs × 3 regimes** (`hidden`, `partial`, `fullscreen`) after discarding 60 warm-up frames.
+- [ ] Report lists **median, p95, p99, max** for individual overlapping stages AND `e2e_frame_ms`, explicitly tagged `[HW: RTX 3060 Ti]` with driver/API/extension probe strings.
+- [ ] Automated CSV validator (`validate_bench.py`) confirms valid schema, `renderer_kind`, `aperture_px == 0` on `hidden`, non-zero `aperture_px` on `partial`/`fullscreen`, monotonic `frame_id`.
+- [ ] Written **Phase 2 Priority Decision Memo** selecting the concrete GPU stack and first producer for Step 2A.
+- [ ] **Playable build preserved:** `python relay.py --godot <path>` still runs interactively.
+
+---
+
+## 5. Phase 2 — Keep Frames on the GPU *(+ Control Framing v0.2)*
+
+> **Provisional stack notice:** The graphics API and compositor choices below (Vulkan 1.3 vs. D3D12, Godot `d3d12` vs. `vulkan`, Panda3D `GL_EXT_memory_object_win32` vs. `WGL_NV_DX_interop2`) are **provisional** pending Phase 1's RTX 3060 Ti API probe and decision memo.
+
+### Goal
+
+Eliminate CPU frame readbacks, CPU orientation flips, and TCP bulk pixel copies by sharing **host-allocated** GPU textures between engine processes and a GPU compositor on the same physical GPU adapter. Upgrade the control plane early to **length-prefixed JSON framing (`v0.2`)** with minimal `hello`/`hello_ack` negotiation (retaining a `--protocol v0.1` shim), and preserve `--transport cpu` as the golden reference.
+
+**Discipline from handoff:** Implement and verify **Step 2A (one producer → GPU compositor)** before extending to **Step 2B (both engines)**.
+
+### Prerequisites
+
+- Phase 1 complete with RTX 3060 Ti baseline CSV, extension probe, and decision memo.
+
+### Provisional Graphics API Inventory & Interop Strategy
+
+| Process | Current `v0.1` API | Provisional Windows (`RTX 3060 Ti`) Strategy | Provisional Linux Strategy | Key Caveat |
+| :--- | :--- | :--- | :--- | :--- |
+| **Relay Host Compositor** | `pygame-ce` (SDL2 CPU blit) | Thin native module (`relay_compositor`, **Vulkan 1.3** or **D3D12** — finalized in P1 memo); **DXGI Flip Model** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) swapchain; C ABI / control pipe keeps Python GIL off the render/present path | **Vulkan 1.3** (`VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` / DMA-BUF) | Exclude VSync/acquire stalls when running `--uncapped`. |
+| **Godot 4 (`Sol`)** | `gl_compatibility` (OpenGL 3.3 / ANGLE) | Upgrade to `forward_plus` (`d3d12` or `vulkan`). Render into a `1080p` `SubViewport` paired with a tiny `WINDOW_FLAG_NO_FOCUS` dummy window. **Host-allocated** shared texture imported via GDExtension + **1 VRAM-to-VRAM GPU copy/blit** on the render thread (`RenderingDevice`). Keep `gl_compatibility` profile intact for `--transport cpu` CI. | `vulkan` driver + `VK_KHR_external_memory_fd` import via same GDExtension | Godot viewport textures cannot be exported directly with external-mem flags, and `RenderingServer.frame_post_draw` is **CPU post-submit, NOT GPU-complete**—synchronize explicitly via `RenderingDevice`! |
+| **Panda3D 1.10 (`Lune`)** | `pandagl` (OpenGL) | **No native D3D11/D3D12 or Vulkan backend in Panda3D 1.10.x** (only legacy `pandadx9`). Import host-allocated shared ring into `pandagl` via thin C++ shim: **Primary:** `GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32` (`GL_HANDLE_TYPE_D3D12_FENCE_EXT`). **Alt:** `WGL_NV_DX_interop2`. Perform 1 GPU-side blit from Panda3D's render target into the active ring slot. | `GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd` (`binary_semaphore_pair`, NOT timeline!) or EGL/DMA-BUF | Verify Windows GL extensions in a 100-line spike first. **Contingency only:** `shm_staging` (PBO async readback) is built **only if** the Panda3D GL interop spike fails on RTX 3060 Ti (never labeled zero-copy). |
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W2.1 — Control framing `v0.2` & minimal handshake** *(moved forward from Phase 4; fixes L8, L22)*
+   - Switch control plane framing to **`uint32_le payload_len` + UTF-8 JSON body** (`MAX_CONTROL_MSG = 1 MiB`) with a separate `MAX_INLINE_BYTES` limit (`64 MiB` default) when raw inline frames travel on `--transport cpu`.
+   - Retain `--protocol v0.1` compatibility shim during transition.
+   - Pass session auth token via `RELAY_AUTH_TOKEN` env var (fallback CLI flag for v0.1 shim) and support per-platform `command: {"windows": [...], "linux": [...]}` in manifest.
+   - Add minimal **`hello` / `hello_ack`** exchanging `protocol_version: "0.2.0"`, `pid`, GPU `adapter_luid` / `device_uuid`, `origin`, `colorspace`, and supported `transports` / `sync_kinds`.
+   - **OS-specific handle-transfer transport:**
+     - **Windows:** TCP loopback (`127.0.0.1`) control plane (or Named Pipes) + `DuplicateHandle()` using `OpenProcess(PROCESS_DUP_HANDLE, False, child_pid)` (or restricted-DACL named NT handles). **Both** host and adapter MUST call `CloseHandle()` on their own NT handle copy **after** GPU import completes (do **NOT** use `DUPLICATE_CLOSE_SOURCE`, which can prematurely invalidate the source handle).
+     - **Linux:** **`AF_UNIX` domain socket** (either as the control plane itself or a dedicated handle-setup sideband) using `SCM_RIGHTS` FD passing. *(Passing kernel FDs over TCP loopback is impossible on Linux.)*
+2. **W2.2 — API probe, GPU adapter LUID matching & host-allocated ring**
+   - Standardize on **host-allocated** triple-buffered texture rings (`SLOT_COUNT = 3`) imported into each producer, guaranteeing uniform format, usage flags, lifetime, and DACL security across engines.
+   - Producer performs **1 VRAM-to-VRAM GPU copy/blit** from its internal render target into the assigned host-owned slot.
+   - Enforce **strict `AdapterLuid` / `deviceUUID` match**; on mismatch emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
+   - Lock **color surface format & colorspace contract**: **post-tonemap, sRGB-encoded `u8` stored in `R8G8B8A8_UNORM`** (`colorspace: "srgb_encoded_unorm"`), sampled and blended with explicit sRGB rules matching the compositor swapchain.
+3. **W2.3 — Host GPU compositor (`compositor/`)**
+   - Single fullscreen shader/compute pass performing analytic ray-plane portal mask, inset facade ribs, trim glow, UV vertical flip (`v = 1.0 - v` when `origin == "bottom_left"`, zero CPU cost!), and direct swapchain present (DXGI `FLIP_DISCARD` on Windows).
+   - Expose `--dump-frame <id> <path.png>` test hook (never used during normal gameplay).
+   - Add `skip_render: true` hint when `aperture_px == 0` (if confirmed worthwhile by Phase 1 CSV; destination simulation still ticks!).
+4. **W2.4 — Step 2A: First producer zero-copy prototype → Step 2B: Both engines**
+   - Complete the 100-line Panda3D GL interop spike first (if Panda3D is selected) or Godot `RenderingDevice` spike.
+   - Prove Step 2A end-to-end (sync, barcode, pixel-diff, handle lifetime) on one engine before connecting the second in Step 2B.
+   - Transport CLI flags: `--transport auto|gpu|cpu` (**contingency only:** add `shm_staging` only if Panda3D GL interop spike fails on RTX 3060 Ti).
+5. **W2.5 — GPU watchdog, timeout recovery & tearing/stale-frame barcode suite**
+   - Implement host-side bounded fence-readiness polling / watchdog *before* queuing compositor GPU waits (prevents a crashed adapter from triggering Windows TDR / `DXGI_ERROR_DEVICE_REMOVED`!).
+   - Add `--debug-frame-barcode` mode rendering a high-contrast 16-bit binary `frame_id` stripe inside each scene; drive rapid sinusoidal yaw sweeps (`±1.2 rad @ 3 Hz`, 500+ frames) and verify 0 tearing & 0 stale frames.
+6. **W2.6 — Re-run Phase 1 benchmark**
+   - Compare `cpu` vs `gpu` CSVs on RTX 3060 Ti at `640×360`, `1280×720`, and `1920×1080`.
+
+### Technical Architecture & Synchronization Protocol
+
+#### `SharedSurfaceDesc` (Host → Adapter over Control Plane)
+
+```json
+{
+  "type": "surface_init",
+  "surface_id": "sun_color",
+  "plane": "color",
+  "transport": "gpu_win32_nt",
+  "adapter_luid": "0x00000000_0x00014a3c",
+  "device_uuid": null,
+  "width": 1920,
+  "height": 1080,
+  "format": "R8G8B8A8_UNORM",
+  "colorspace": "srgb_encoded_unorm",
+  "origin": "top_left",
+  "handoff_layout": "GENERAL",
+  "allocation_size_bytes": 8388608,
+  "dedicated_allocation": true,
+  "slot_count": 3,
+  "slots": [
+    {"slot": 0, "handle": "0x000003A4", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null},
+    {"slot": 1, "handle": "0x000003A8", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null},
+    {"slot": 2, "handle": "0x000003AC", "stride_bytes": 7680, "offset_bytes": 0, "drm_modifier": null}
+  ],
+  "sync_kind": "d3d12_fence",
+  "sync": {"fence_handle": "0x000003B0"}
+}
+```
+
+*Linux DMA-BUF / Vulkan FD fields:* `transport: "gpu_linux_dmabuf"`, `device_uuid` populated, `handle` replaced by `fd_index` referencing `SCM_RIGHTS` ancillary array over `AF_UNIX`, and `drm_modifier` populated from exporter.  
+*When `plane == "depth"` (Phase 3):* add `depth_range`, `reversed_z`, `infinite_far`, `near_m`, `far_m` (see Section 6).
+
+#### Supported Synchronization Modes (`sync_kind`)
+
+| `sync_kind` | Where Used | Why Required |
+| :--- | :--- | :--- |
+| **`d3d12_fence` / `timeline_fence`** | D3D12/Vulkan native; Windows OpenGL via `GL_HANDLE_TYPE_D3D12_FENCE_EXT` + `GL_D3D12_FENCE_VALUE_EXT` | Single monotonic counter across triple-buffered ring; non-blocking pipelining |
+| **`binary_semaphore_pair`** | Linux OpenGL `GL_EXT_semaphore_fd` and any GL driver lacking D3D12 fence interop | Standard `GL_EXT_semaphore` **cannot** import Vulkan timeline semaphores; uses per-slot `write_done[slot]` + `read_done[slot]` binary semaphores |
+
+*(Note: `IDXGIKeyedMutex` is permitted only as a throwaway D3D11 prototype with bounded `100 ms` timeout.)*
+
+#### Strict GPU Sync Ordering & Crash-Safe Slot Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> FREE
+    FREE --> WRITING: Host sends frame_req(frame_id, slot=N)
+    WRITING --> READY: Producer submits GPU blit + VK_QUEUE_FAMILY_EXTERNAL release + fence/sem signal + flushes BEFORE frame_commit
+    READY --> READING: Host watchdog sees ready (bounded), acquires layout/queue, submits compositor read
+    READING --> FREE: Host signals release_fence=F_read (or read_done[N]) & sends slot_release IMMEDIATELY after submit
+    WRITING --> QUARANTINED: frame_timeout_ms exceeded (never reuse in-flight slot)
+    QUARANTINED --> FAULTED: Tear down ring, transition peer to SEALED_FALLBACK
+```
+
+1. **Submit-before-commit invariant:** Producer MUST call `vkQueueSubmit` / `ExecuteCommandLists + Signal` / `glSignalSemaphoreEXT + glFlush` **before** sending `frame_commit` over control socket.
+2. **Queue-family & layout handoff:** Vulkan producers/consumers perform explicit `VK_QUEUE_FAMILY_EXTERNAL` release/acquire barriers and use the exact `handoff_layout` (`GENERAL` or `SHADER_READ_ONLY_OPTIMAL`) matched in OpenGL `dstLayouts` / `srcLayouts`.
+3. **Non-stalling release:** Host sends `slot_release(surface_id, slot=N, release_fence_value=F_read)` **immediately after** submitting the compositor command buffer (producer waits GPU-side on `F_read` / `read_done[N]`; host does not CPU-stall).
+4. **Timeout / crash safety:** If an adapter misses `frame_timeout_ms`, the host **never** waits unconditionally on the GPU fence (preventing Windows TDR) and **never** reuses the in-flight slot. It quarantines the slot, transitions the peer to `FAULTED` / `SEALED_FALLBACK`, drops stale replies where `frame_id < current_frame_id`, and tears down the peer's ring cleanly.
+
+#### Inline Binary Payload Rule (CPU Fallback Plane Only)
+
+When using `--transport cpu` with length-prefixed framing (`v0.2+`), raw bytes immediately follow the JSON header under a **single-writer lock** (no interleaved control frames):
+
+```json
+"inline_planes": [
+  {"plane": "color", "format": "RGB8", "byte_len": 691200}
+]
+```
+
+#### Bandwidth & 1080p60 (`16.67 ms`) Budget Analysis
+
+*All figures below are **theoretical calculations / target budgets**, NOT measured results.*
+
+| Resolution | Format | Bytes / View | Bytes / Pair (2 Views) | Raw Bandwidth @ 60 FPS | 1 GbE Ratio (P6 context) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `640×360` | `RGB8` (v0.1 ref) | `691,200 B` | `1.38 MB` | `82.9 MB/s` | `0.66×` (fits) |
+| `1280×720` | `RGB8` | `2,764,800 B` | `5.53 MB` | `331.8 MB/s` | `2.65×` |
+| `1920×1080` | `RGB8` | `6,220,800 B` | `12.44 MB` | **`746.5 MB/s`** | `5.97×` |
+| `1920×1080` | `RGBA8` | `8,294,400 B` | `16.59 MB` | **`995.3 MB/s`** | `7.96×` |
+| `1920×1080` | `RGBA8 + R32F` (Phase 3) | `16,588,800 B` | `33.18 MB` | **`1,990.7 MB/s`** | `15.93×` |
+
+On RTX 3060 Ti (`~448 GB/s` spec-sheet VRAM bandwidth), sampling `33.18 MB` in VRAM takes `< 0.5 ms` theoretically, avoiding multi-GB/s CPU/PCIe copy amplification.
+
+| `16.67 ms` Frame Budget Slot (`1080p60` Target) | Budget (ms) | Notes |
+| :--- | :---: | :--- |
+| Host input, pose step, control dispatch | `0.5` | Python/host CPU |
+| `max(Sun GPU render+blit, Moon GPU render+blit)` *(overlapped)* | `11.0` | Includes 1 VRAM-to-VRAM copy + fence signal |
+| Cross-process GPU fence/barrier handoff | `0.5` | Timeline fence or binary semaphore wait on GPU |
+| GPU portal composite + facade + depth compare (P3) | `1.2` | Single fullscreen pass @ 1080p |
+| Swapchain present (`FLIP_DISCARD`) + HUD | `1.0` | No CPU scaling |
+| **Unallocated safety headroom** | **`2.47`** | Absorbs p95 frame spikes |
+| **Total** | **`16.67`** | Target, to be verified on RTX 3060 Ti |
+
+### Key Risks & Mitigations
+
+- **Panda3D Windows GL interop spike fails:** Try `WGL_NV_DX_interop2` second; only if both fail invoke the `shm_staging` contingency (clearly tagged non-zero-copy).
+- **Godot `gl_compatibility` → `forward_plus` visual drift:** Compare GPU vs. CPU **on the same engine backend** (`forward_plus` vs. `forward_plus`) for interop parity; document `gl_compatibility` delta separately.
+- **NT handle / FD leaks or premature close:** Call `CloseHandle()` on each side *after* import (no `DUPLICATE_CLOSE_SOURCE`); assert flat handle count across 10k-frame soak.
+- **Crashed producer stalls compositor into TDR:** Mandatory bounded host-side fence check / watchdog before submitting compositor wait; slot quarantine on timeout.
+
+### Windows vs. Linux Test Strategy
+
+| Suite | Linux CI (`[SW: llvmpipe / lavapipe]`) | Windows Local (`[HW: RTX 3060 Ti]`) |
+| :--- | :--- | :--- |
+| `v0.2` length-prefixed framing fuzz (coalesced, split UTF-8, oversized `MAX_CONTROL_MSG` / `MAX_INLINE_BYTES`, `inline_planes` ordering) | **PR-blocking CI** | Runs in CI |
+| Compositor shader vs CPU `mask()`/`facade()` pixel-diff + ring slot FSM / timeout quarantine tests | **PR-blocking CI** (software GL/VK) | Runs against live engines |
+| Step 2A/2B zero-copy interop, `CloseHandle` soak, TDR-safe kill test | Optional on Linux GPU (`AF_UNIX` + DMA-BUF) | **Mandatory gate** (`--transport gpu`) |
+| Barcode tearing & stale-frame rapid-yaw test (500+ frames) | Synthetic check | **Mandatory gate** |
+| Phase 1 benchmark re-run (`cpu` vs `gpu` @ 360p/720p/1080p) | N/A (software only) | **Mandatory gate** (`bench_phase2.csv`) |
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] **Framing v0.2 & handle safety:** Length-prefixed JSON + `inline_planes[]` + minimal `hello`/`hello_ack` pass fuzzing; `--protocol v0.1` shim still runs; `RELAY_AUTH_TOKEN` env var used.
+- [ ] **Same-backend pixel-diff parity (`tests/diff_frames.py`):** Matching frames (`sol`, `angle`, `lune`, crossing mid-frame) comparing `--transport gpu` vs `--transport cpu` **on the exact same engine backend** (e.g., Godot `forward_plus` vs `forward_plus`, Panda3D `pandagl` vs `pandagl`) achieve **MAE ≤ 1.5/255**, **p99 ≤ 6/255**, **SSIM ≥ 0.995**. Any `gl_compatibility` vs `forward_plus` delta is documented separately.
+- [ ] **Zero tearing / stale frames:** Barcode reader over 500 rapid sinusoidal yaw-sweep frames reports `tearing_frames == 0` and `stale_frames == 0`.
+- [ ] **Zero handle/VRAM leaks & crash safety:** 10,000-frame soak shows flat OS handle count and VRAM delta `< 16 MB`; killing one adapter mid-frame triggers `FAULTED` / `SEALED_FALLBACK` with **0 TDR / GPU hangs** and 0 stale frame acceptance.
+- [ ] **Benchmark comparison:** Phase 1 benchmark rerun completed on RTX 3060 Ti comparing `gpu` vs `cpu` (p50/p95/p99) at `640×360`, `1280×720`, and `1920×1080`.
+- [ ] **Playable build preserved** in both `--transport gpu` and `--transport cpu`.
+
+---
+
+## 6. Phase 3 — Make the Doorway Convincing
+
+### Goal
+
+Turn the flat rectangular window into a physically convincing 3D **rigid** doorway: local foreground objects occlude the portal correctly, geometry behind the destination exit plane never leaks into the view, upright doorways sit at arbitrary rigid `SE(3)` positions and yaw orientations (including `90°` rotated doors), and camera pitch, oblique entrances, and **backward crossings** work seamlessly. *(Scaled portals `s ≠ 1` and tilted/rolled non-Euclidean portals are explicitly demoted to Phase 6.5 stretch goals.)*
+
+### Prerequisites
+
+- Phase 2 complete (host-allocated GPU ring, framing `v0.2`, compositor shader, CPU golden reference).
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W3.1 — Portable depth buffer transport & foreground occlusion**
+   - Add a second host-allocated shared plane (`plane: "depth"`) using a portable **`R32_SFLOAT` color surface** (copied/resolved from each engine's depth buffer) as the default cross-API format. *(Raw `D32_SFLOAT` / `R32_TYPELESS` is an optional same-API optimization only.)* Support CPU `R32_SFLOAT` depth in `--transport cpu` for CI tests.
+   - Include exact projection metadata on depth `SharedSurfaceDesc`: `depth_range: "zero_to_one"`, `reversed_z: bool`, `infinite_far: bool`, `near_m: float`, `far_m: float`.
+   - **Fix L7:** Synchronize `near_m` and `far_m` across all adapters via portal config.
+   - Compare **planar camera-space `-z`** (`dot(hit - cam_pos, cam_forward)`) — **never Euclidean ray distance** — between linearized local depth `z_local_m` and analytical portal-quad hit depth `z_portal_hit_m`.
+   - Add a foreground **occluding pillar** in Sol & Lune test variants to verify partial occlusion while strafing.
+2. **W3.2 — Corrected Lengyel oblique near-plane clipping & skybox guard**
+   - Implement **Lengyel oblique near-plane clipping** using view-space plane `C` in the numerator (see exact math below) across GL `[-1, 1]`, Vulkan/D3D standard `[0, 1]`, and Vulkan/D3D reversed-Z `[1, 0]`.
+   - Offset exit clip plane by `clip_bias = -0.005 m` into destination space to prevent seam z-fighting.
+   - Provide per-engine fallback when modifying `M[2]` degrades reversed-Z precision, SSAO/SSR, or shadows: **Panda3D** `ClipPlaneAttrib`; **Godot** shader/global clip-plane `discard` option or dedicated portal camera.
+   - **Occlusion independence note:** Foreground occlusion compares the **local** camera's unmodified depth buffer against the portal quad plane — **not** the remote camera's oblique-clipped depth buffer.
+   - **Skybox handling:** Render the remote skybox *without* the oblique clip plane (or enable hardware depth clamping) so the tilted far plane never clips out the sky!
+   - **Frustum-corner straddle guard:** Disable oblique clipping on the crossing frame (and apply recessed/extruded portal-frame lip geometry) whenever distance from camera to portal plane satisfies:
+     ```text
+     |distance(cam, portal_plane)| < near_m * sqrt(1 + tan²(fov_x / 2) + tan²(fov_y / 2))
+     ```
+     *(Replaces naive scalar `near_m * 1.5`, which misses frustum corners piercing the portal plane!)*
+   - Place a solid bright-magenta blocking wall behind `z = -0.8 m` in Sol & Lune test variants to prove the `z < 0` empty-room requirement is gone.
+3. **W3.3 — Rigid `SE(3)` paired doorway transforms & string-ID addressing** *(fixes L3 ID foundation, L4, L13, L17)*
+   - Replace integer `side` (`0`/`1`) with **string-ID addressing** (`world_id`, `portal_id`, `link_id`) across host state and wire messages (`PortalDef`, `PortalLink`), paving the way for Phase 4A/4B.
+   - Unify `mask()` and `facade()` math into a single `PortalProjector` sharing exact portal vertices, aperture bounds, and frame trim dimensions.
+   - Upgrade collision/crossing to **3D swept segment / capsule test in portal-local space** with jamb/lintel sliding collision (`player_radius_m`) and strict sign-change crossing (`d_prev > 0 && d_next <= 0`) + `0.05 m` exit hysteresis to stop double-crossing bounce.
+4. **W3.4 — Camera pitch, upright horizon lock & basis conventions** *(fixes L18)*
+   - Upgrade camera state from `(x, z, yaw)` to 3D pose `(pos[3], rot_quat[4], vel[3], ang_vel[3], fov_v_deg, near_m, far_m)`.
+   - Phase 3 requires **upright doorways** (arbitrary position + yaw rotation; pitch/oblique camera view supported; roll stays `0°` on upright links).
+5. **W3.5 — Config test scene: `90°`-rotated doorway**
+   - Declarative config placing Sol's doorway at `(+2.0, 0.0, 1.5)` rotated `90°` around `+Y` (facing `-X`) paired with Lune's doorway at `(-1.0, 0.0, 2.0)` facing `+Z`.
+
+### Technical Architecture & Mathematical Specification
+
+#### Rigid `SE(3)` Portal Transform Math (`s = 1.0` in Phase 3)
+
+Each `PortalDef` defines a local right-handed portal frame `T_{W → P}` (origin at aperture bottom-center, `+X` right, `+Y` up, `+Z` outward normal facing into the room where the player stands):
+
+```text
+T_AtoB = T_{P_B → W_B} · R_y(π) · T_{W_A → P_A}
+```
+
+where `R_y(π) = diag(-1, 1, -1, 1)` turns inward motion (`-Z_A`) into outward motion (`+Z_B`).
+
+- **Camera / player pose:** `T_{W_B → cam_B} = T_AtoB · T_{W_A → cam_A}`
+- **Linear velocity:** `v_B = R_{AtoB} · v_A`
+- **Angular velocity:** `ω_B = R_{AtoB} · ω_A`
+- **Backward crossing check:** Walking backward (`v_A = +forward_A` inverted, i.e., `v_A` along `-Z_A` while `cam_forward_A` points `+Z_A`) transforms both `cam_forward` and `v` by `R_y(π)` → camera emerges facing `-Z_B` (straight back at the doorway into World A!) moving backward along `+Z_B` at identical speed `‖v_B‖ = ‖v_A‖`.
+
+#### Corrected Lengyel Oblique Near-Plane Clipping Variants
+
+Given view-space exit plane `C = (nx, ny, nz, d)` facing *into* the destination world (`C · P_view >= 0` visible; biased by `clip_bias = -0.005 m`), compute clip-space plane `C' = (M^{-1})^T · C`. The denominator uses `C' · Q_clip` (`= C · Q_view`), and the **numerator uses view-space `C`** (because `M_2'` multiplies view-space `P_view`!):
+
+| API / Depth Convention | Far Corner `Q_clip` | Replacement Third Row `M_2'` (`M_3 = (0, 0, -1, 0)`, RH `-Z` forward) |
+| :--- | :--- | :--- |
+| **OpenGL `[-1, 1]`** | `(sgn(C'_x), sgn(C'_y), +1, 1)` | **`C · (2 / (C' · Q_clip)) - M_3`** |
+| **Vulkan / D3D `[0, 1]` standard** | `(sgn(C'_x), sgn(C'_y), +1, 1)` | **`C · (1 / (C' · Q_clip))`** |
+| **Vulkan / D3D `[1, 0]` reversed-Z** | `(sgn(C'_x), sgn(C'_y),  0, 1)` | **`M_3 - C · (1 / (C' · Q_clip))`** |
+
+*Check:* On clip plane `C · P_view = 0`, `M_2' · P_view` yields `z_ndc = -1` (GL), `0` (VK/D3D std), and `1` (reversed-Z). At `Q_view`, `M_2' · Q_view` yields `+1` (GL), `+1` (VK/D3D std), and `0` (reversed-Z). When `|C' · Q_clip| < 1e-4` or camera fails the frustum-corner distance check, trigger the **straddle guard**.
+
+#### Sampled Depth Linearization (Planar Camera-Space `-z`)
+
+Sampled depth textures `d` are in **`[0, 1]` for OpenGL, Vulkan, and D3D** (OpenGL `gl_FragCoord.z` / sampled depth texture is **already `[0, 1]`** — do **NOT** apply `d * 0.5 + 0.5`!):
+
+```glsl
+// Standard forward-Z [0, 1] (OpenGL texture, D3D/VK standard):
+float z_view_std(float d, float near_m, float far_m) {
+    return (near_m * far_m) / (far_m - d * (far_m - near_m));
+}
+
+// Reversed-Z [1, 0], finite far:
+float z_view_rev_finite(float d, float near_m, float far_m) {
+    return (near_m * far_m) / (near_m + d * (far_m - near_m));
+}
+
+// Reversed-Z [1, 0], infinite far (infinite_far == true):
+float z_view_rev_inf(float d, float near_m) {
+    return near_m / max(d, 1e-7);
+}
+
+// Portal quad hit distance MUST also be planar camera-space -z (NOT Euclidean length!):
+float z_portal_hit_m = dot(portal_hit_world - cam_pos_world, cam_forward_unit);
+bool occluded = (z_local_m + depth_epsilon_m) < z_portal_hit_m;
+```
+
+#### Canonical Coordinate Basis Conversion Table
+
+| Engine / Space | Handedness | Up | Forward | Unit | Position Map from Relay `(x, y, z)` | Rotation Conjugation |
+| :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| **Relay Canonical** | RH | `+Y` | `-Z` | m | `(x, y, z)` | Identity |
+| **Godot 4** | RH | `+Y` | `-Z` | m | `(x, y, z)` | Identity (`yaw` negated for Euler Y!) |
+| **Panda3D** | RH | `+Z` | `+Y` | m | `(x, -z, y)` | `det=+1` (`+90°` X-rot) |
+| **Unity** | LH | `+Y` | `+Z` | m | `(x, y, -z)` | `det=-1`; quat `(-qx, -qy, qz, qw)` |
+| **Unreal** *(future)* | LH | `+Z` | `+X` | cm | `(-z·100, x·100, y·100)` | `det=-1`; swap basis + scale `100` |
+
+### Key Risks & Mitigations
+
+- **Z-fighting / edge shimmer around foreground pillars:** `R32_SFLOAT` depth, matched `near`/`far`, tunable `depth_epsilon_m`.
+- **Oblique clip breaks reversed-Z precision, skybox, or post-FX:** Separate unclipped skybox pass (or depth clamp), plus per-adapter `oblique_clip` mode (`matrix | clip_plane | shader_discard`).
+- **Frustum corner clips into portal during oblique approach:** Exact frustum-corner straddle guard + recessed/extruded portal frame lip.
+- **Double-crossing / bounce at seam:** Strict signed-plane crossing + `0.05 m` hysteresis.
+
+### Windows vs. Linux Test Strategy
+
+- **Linux CI (`[SW]` — PR-blocking):** Expanded `test_geometry.py` (rigid `SE(3)` transforms, 90° doorway, round-trip `A → B → A`, velocity conservation, **backward crossing**, swept jamb rejection, frustum-corner straddle guard, algebraic verification of all 3 **corrected** Lengyel matrices + all 3 depth linearization formulas including finite-far reversed-Z & planar `-z`!). Synthetic `R32_SFLOAT` occlusion & exit-clip tests under `--transport cpu`.
+- **Windows Local (`[HW: RTX 3060 Ti]`):** Live Sol ↔ Lune scenes with foreground pillar, magenta wall at `z = -0.8 m`, skybox verification, and 90°-rotated doorway config.
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] **Round-trip rigid geometry tolerance:** Automated unit tests confirm `A → B → A` position error **`< 1e-5 m`**, orientation error **`< 1e-5 rad`**, linear velocity error **`< 1e-5 m/s`** across identity and 90°-rotated upright portals.
+- [ ] **Backward-traversal test (unit + scripted live):** Running **backward** (`S` / velocity opposite camera forward) through both the `z = 0` and `90°`-rotated doorways emerges **still facing the original world** at the **same speed** (direction and magnitude within `< 1e-5` math / `< 0.05 m` quantized interactive).
+- [ ] **Foreground occlusion test:** Sideways strafe behind pillar shows clean occlusion; pixel mask matches analytical planar-depth silhouette within **≤ 1 px** boundary tolerance.
+- [ ] **Exit-plane & skybox test:** Solid magenta wall at `z = -0.8 m` behind exit portal yields **0 magenta pixels** inside aperture across straight-on and oblique views, while remote skybox renders unclipped.
+- [ ] **Interactive 90°-rotated doorway test:** Look up (`pitch +35°`), strafe diagonally across 90°-rotated doorway, return to spawn cleanly.
+- [ ] **Backward compatibility:** v0.1 Sol/Lune `z = 0` config passes all 78 check frames.
+- [ ] **Playable build preserved.**
+
+---
+
+## 7. Phase 4A — Prove the Adapter Model *(Protocol v1.0 & Pair Matrix)*
+
+### Goal
+
+Freeze and publish **Adapter Protocol v1.0** (building on Phase 2's framing `v0.2` and Phase 3's string-ID portals), ship a minimal developer adapter template/SDK and conformance suite, integrate **Unity as the third engine** (Windows + Linux), and prove **Godot ↔ Unity** and **Panda3D ↔ Unity** using the **exact same Unity adapter** with **zero host edits and zero pair-specific code**.
+
+### Prerequisites
+
+- Phase 3 complete (depth, corrected oblique clip, rigid `SE(3)` portals, string-ID addressing).
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W4A.1 — Freeze Protocol v1.0 (`docs/protocol-v1.0.md` + JSON Schemas)**
+   - Freeze the length-prefixed UTF-8 JSON framing (`uint32_le + UTF-8`, `MAX_CONTROL_MSG = 1 MiB`) and `inline_planes[]` (`MAX_INLINE_BYTES = 64 MiB`) introduced in Phase 2.
+   - Publish full capability negotiation, error codes, heartbeat/timeout hierarchy, and semantic versioning (`MAJOR.MINOR.PATCH`).
+   - Finalize v1.0 **world & portal graph manifest** (`worlds[]` moving `theme` palette colors out of `relay.py`, `portals[]`, `links[]`, per-platform `command: {"windows": [...], "linux": [...]}`), eliminating L3 permanently.
+2. **W4A.2 — Minimal Reference Adapter Template / SDK (`sdk/adapter_template/`) & Conformance Suite**
+   - ~150-line documented reference template + canonical coordinate basis helper library + native interop C header.
+   - `tools/relay_conformance.py`: automated validator testing handshake/token/version rejection, capability fallback, **asymmetric RGB axis-marker basis check** (+X red, +Y green, -Z blue), depth ordering (`R32_SFLOAT`), oblique clip, skybox, heartbeat, shutdown, and disconnect handling — plus an **LH-basis mock adapter** verifying left-handed math inside PR-blocking CI even when Unity is unavailable!
+3. **W4A.3 — Unity third engine adapter (`adapters/unity/`)**
+   - Scene *Vespera* (distinct twilight monolith aesthetic, 3 collectibles, rotating mechanism, foreground pillar, magenta wall behind `z < 0`).
+   - LH Y-up `+Z` forward conversion (`z → -z`, quat `(-qx, -qy, qz, qw)`).
+   - Dual transport:
+     - **CPU reference (`--transport cpu`):** `AsyncGPUReadback` / `Texture2D.ReadPixels` + **depth blit to `RFloat` (`R32_SFLOAT`)** for CI parity.
+     - **GPU zero-copy (`--transport gpu`):** Native plugin (`IUnityGraphicsD3D11`/`D3D12` Windows; `IUnityGraphicsVulkan` Linux) importing host-allocated ring + `Graphics.CopyTexture` / native blit.
+   - Document Unity standalone build flags (`-batchmode` vs `-nographics`).
+4. **W4A.4 — Config-driven world swapping & pairwise matrix**
+   - Three configs using the **identical** host binary and **identical** adapter executables:
+     - `configs/pair_sol_lune.json` (Godot ↔ Panda3D)
+     - `configs/pair_sol_vespera.json` (Godot ↔ Unity)
+     - `configs/pair_lune_vespera.json` (Panda3D ↔ Unity)
+   - **Zero-edit gate:** Adding Unity touches only `adapters/unity/`, `configs/`, and docs — **zero lines changed** in `relay/` host core, `sun/`, or `moon.py` (`git diff` + grep lint rejecting adapter names in `relay/`).
+5. **W4A.5 — Completed engine capability gap matrix**
+   - Record every honest gap across Godot 4, Panda3D 1.10, and Unity.
+
+### Adapter Protocol v1.0 Specification Summary
+
+#### Message Catalog
+
+| Message `type` | Direction | Required Fields | Purpose |
+| :--- | :--- | :--- | :--- |
+| `hello` | Adapter → Host | `protocol_version`, `adapter_id`, `token` (or `RELAY_AUTH_TOKEN` proof), `pid`, `engine: {name, version}`, `capabilities`, `theme` | Auth + capability advertisement |
+| `hello_ack` | Host → Adapter | `protocol_version`, `accepted`, `selected_transport`, `selected_features`, `error_code?` | Version check + negotiated common denominator |
+| `configure_portal` | Host → Adapter | `portal_id`, `local_transform`, `width_m`, `height_m`, `clip_mode`, `surfaces[]` | Registers portal geometry + `SharedSurfaceDesc` |
+| `frame_req` | Host → Adapter | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera`, `oblique_clip_plane?`, `surface_slot?` | Tick sim; render view unless `skip_render=true` |
+| `frame_resp` | Adapter → Host | `frame_id`, `status`, `surface_slot?`, `fence_value?`, `hud_kv`, `events[]`, `telemetry?`, `inline_planes?` | Commit GPU frame OR inline raw planes in order |
+| `slot_release` | Host → Adapter | `surface_id`, `slot`, `release_fence_value` | Permits GPU-side reuse of ring slot |
+| `heartbeat` / `heartbeat_ack` | Bidirectional | `seq`, `monotonic_ms` | Liveness while portal hidden / skipped |
+| `shutdown` | Host → Adapter | `reason` | Clean teardown prior to EOF / job termination |
+| `error` | Bidirectional | `code`, `fatal`, `detail`, `frame_id?` | Structured error reporting |
+
+#### Capability Object, Error Ranges & Timeouts
+
+```json
+{
+  "transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],
+  "sync_kinds": ["d3d12_fence"],
+  "depth_plane": true,
+  "depth_formats": ["R32_SFLOAT"],
+  "oblique_clip": ["matrix", "clip_plane"],
+  "origin": "top_left",
+  "colorspace": "srgb_encoded_unorm",
+  "native_control_handoff": false,
+  "rigid_body_transfer": false,
+  "audio_stream": false,
+  "multi_portal": false,
+  "max_resolution": [1920, 1080]
+}
+```
+
+- **Error codes:** `1000–1999` Auth/Framing (`ERR_BAD_TOKEN`, `ERR_VERSION_MISMATCH`, `ERR_FRAME_TOO_LARGE`, `ERR_DUPLICATE_ID`) · `2000–2999` Graphics/Interop (`ERR_ADAPTER_MISMATCH`, `ERR_HANDLE_IMPORT`, `ERR_GPU_DEVICE_LOST`, `ERR_FORMAT_UNSUPPORTED`) · `3000–3999` Geometry (`ERR_INVALID_PORTAL`, `ERR_CLIP_DEGENERATE`) · `4000–4999` Lifecycle (`ERR_CONNECT_TIMEOUT`, `ERR_FRAME_TIMEOUT`, `ERR_HEARTBEAT_LOST`) · `5000–5999` Handoff (`ERR_HANDOFF_NACK`, `ERR_RESERVATION_EXPIRED`, `ERR_INPUT_EPOCH_STALE`).
+- **Timeouts:** `connect = 25,000 ms` (with `proc.poll()` fail-fast), `handshake = 5,000 ms`, `frame = 2,000 ms` (interactive) / `10,000 ms` (CI check), `heartbeat_interval = 1,000 ms`, `heartbeat_miss_limit = 3` (`3 s` dead-peer detection).
+
+#### Engine Capability Gap Matrix (Populated & Verified in Phase 4A)
+
+| Capability | Godot 4 (`Forward+` / `gl_compat`) | Panda3D 1.10 (`pandagl`) | Unity (`D3D12` / `Vulkan`) |
+| :--- | :--- | :--- | :--- |
+| Windows zero-copy interop | Host-allocated ring → D3D12/VK GDExtension blit | Host-allocated ring → GL ext / `WGL_NV_DX_interop2` (verify P1/P2) | Native plugin (`IUnityGraphics*`) + `CopyTexture` |
+| Linux zero-copy interop | Vulkan `AF_UNIX` `SCM_RIGHTS` FD / DMA-BUF | GL FD (`binary_semaphore_pair`) / EGL DMA-BUF | Vulkan FD |
+| Hardware oblique clip | Custom proj / shader discard | Native `ClipPlaneAttrib` | Oblique proj matrix (verify URP/HDRP) |
+| Reversed-Z default | Yes (`Forward+`) / No (`gl_compat`) | No (standard `[0, 1]` tex) | Yes (D3D/Vulkan) |
+| Offscreen without big OS window | `SubViewport` + tiny `WINDOW_FLAG_NO_FOCUS` | Yes (`window-type offscreen`) | Needs virtual display / `-batchmode` |
+| CPU depth readback | `RenderingDevice` / `R32_SFLOAT` | `RTPDepth` → `R32_SFLOAT` | Depth blit to `RFloat` |
+
+### Key Risks & Mitigations
+
+- **Unity license/CI automation friction:** Split CI cleanly (see below) so PRs never block on Unity licensing.
+- **Hidden host coupling (`if world_id == "unity"`):** Automated grep lint rejecting engine/game names inside `relay/` core.
+- **LH/RH basis flip bugs:** Mandatory `relay_conformance.py` axis-marker centroid test.
+
+### Windows vs. Linux Test Strategy
+
+- **PR-blocking Linux CI (`[SW]`):** Protocol v1.0 JSON Schema & framing fuzz tests, `relay_conformance.py` against **`sdk/adapter_template`**, **Godot**, **Panda3D**, and an **LH-basis mock adapter** (`--transport cpu`).
+- **Optional / licensed Unity CI:** Runs automatically when Unity license & standalone build runner are configured.
+- **Windows Local (`[HW: RTX 3060 Ti]` — Mandatory Phase 4A Exit):** Full GPU zero-copy pairwise matrix (`Sol ↔ Lune`, `Sol ↔ Vespera`, `Lune ↔ Vespera`), pixel-diff vs same-backend CPU ref, interactive walkthroughs.
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] `docs/protocol-v1.0.md` + JSON Schemas frozen and published; fuzz suite passes.
+- [ ] `sdk/adapter_template/` copied to a clean temp dir passes `relay_conformance.py` and completes a round trip.
+- [ ] **Zero-edit swap proof:** `Sol ↔ Unity` and `Panda3D ↔ Unity` pass round-trip, depth occlusion, oblique clip, backward crossing, and persistent score tests using the **exact same Unity adapter** with **zero edits** to `relay/`, `sun/`, or `moon.py` (`git diff` verified).
+- [ ] Engine Capability Gap matrix completed with verified entries (zero TBDs).
+- [ ] **Playable build preserved** for all three pairwise configs.
+
+---
+
+## 8. Phase 4B — Three-World Uninterrupted Live Trip
+
+### Goal
+
+Deliver the roadmap's **long-term vision milestone** using the controlled test-bed engines: a **single uninterrupted trip through three independently running games simultaneously** (**Godot `Sol` ↔ Unity `Vespera` ↔ Panda3D `Lune`**), each maintaining its own visual style, rules, animations, and save state, using **non-recursive depth-1 portal visibility culling**.
+
+### Prerequisites
+
+- Phase 4A complete (all 3 pairwise matrices green, zero host edits verified).
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W4B.1 — Multi-world portal graph router (`relay/graph.py`)**
+   - Load arbitrary `N`-world `worlds[]` / `portals[]` / `links[]` graph from config (`configs/triple_sol_vespera_lune.json`: e.g., `Sol` has 1 portal to `Vespera`; `Vespera` has 2 portals — one back to `Sol`, one forward to `Lune`; `Lune` has 1 portal back to `Vespera`).
+   - Support **non-recursive depth-1 rendering**: render the active world + *only* directly linked neighboring worlds whose doorway has `aperture_px > 0` in the current frame (`skip_render: true` for hidden/non-adjacent worlds; **keep all 3 world simulations ticking**!).
+   - Recursive portal-inside-portal views remain **explicitly out of scope** (show neutral matte/seal inside secondary doorway seen through a primary doorway).
+2. **W4B.2 — N-world HUD & independent state isolation**
+   - Replace `SHARDS {score} / 6` with config-driven per-world `hud_kv` aggregation (each game reports opaque local progress independently).
+   - Multi-portal support in host compositor (renders up to `K` visible portal masks in active world with depth occlusion per doorway).
+3. **W4B.3 — Uninterrupted 3-engine trip & persistence verification**
+   - Automated + recorded walkthrough: start in `Sol` (start animation/collect shard #1) → cross to `Vespera` (collect shard, trigger mechanism) → cross to `Lune` (collect shard, turn around, verify `Vespera` still animated) → cross back (including one backward crossing!) → `Vespera` → `Sol`, confirming all 3 worlds preserved state independently with zero loading screens.
+
+### Key Risks & Mitigations
+
+- **3 simultaneous 1080p renderers exceed GPU/VRAM budget:** Strict non-recursive depth-1 visibility culling guarantees **at most 2–3 rendered views** even in a 3-world chain (typically 2 views in `Sol` or `Lune`, 2–3 in `Vespera` only when both doors face camera!). Benchmark and log `[HW: RTX 3060 Ti]` frame times honestly.
+- **Secondary doorway recursion artifact:** Render clean non-recursive matte/emissive frame inside depth-2 apertures rather than stale/garbage pixels.
+
+### Windows vs. Linux Test Strategy
+
+- **PR-blocking Linux CI (`[SW]`):** Automated 3-world graph test (`Sol ↔ Vespera-mock ↔ Lune` under `--transport cpu`) verifying routing, `skip_render` culling, and independent `[3, 3, 3]` state persistence.
+- **Windows Local (`[HW: RTX 3060 Ti]`):** Uncut live 3-engine trip (`Godot ↔ Unity ↔ Panda3D`), recording VRAM usage and p50/p95 frame times.
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] **Single uninterrupted 3-world trip** (`Godot → Unity → Panda3D → Unity → Godot`) recorded uncut with zero loading screens, distinct visual styles, independent animations ticking throughout, and all per-world state/scores intact.
+- [ ] **Culling verified:** When standing in `Sol` facing `Vespera`, `Lune` receives `skip_render: true` while continuing simulation ticks; VRAM & p50/p95 frame times logged tagged `[HW: RTX 3060 Ti]`.
+- [ ] **Playable build preserved** (`configs/triple_sol_vespera_lune.json`).
+
+---
+
+## 9. Phase 5 — Transfer Control Between Actual Games
+
+### Goal
+
+Move beyond host-owned locomotion: pair **one real moddable PC game** with an original Relay world, prepare the destination on approach (**forward OR backward**), freeze and hand off pose/velocity and **exclusive native input ownership** at crossing, and cleanly roll back into the source world if the destination fails or disconnects mid-crossing.
+
+### Prerequisites
+
+- Phase 4A and Phase 4B complete.
+
+### Concrete Workstreams & Sub-Tasks
+
+1. **W5.1 — Moddable PC game selection rubric (evaluate before committing)**
+   Score candidate single-player games/runtimes (offline only; **no anti-cheat bypass**) on `0–3`; minimum `2/3` required in every mandatory row:
+   - **Mandatory:** Camera pose read/write & custom FOV/oblique clip hook; player entity pose + linear/angular velocity read/write; reliable native OS input suppression / cursor-lock control; direct GPU render target capture (D3D11/D3D12/Vulkan); offline single-player mod stability & clear EULA/modding policy.
+   - **Preferred:** Open-source/source-available or mature modding API (candidates to evaluate: open-source engines like Luanti/Minetest, or documented single-player mod ecosystems like Minecraft Fabric/Forge, Skyrim SKSE, GTA V ScriptHook).
+   - **Explicit non-goal:** Translating inventories, quests, stats, or combat between games.
+2. **W5.2 — Two-phase crossing FSM with explicit `handoff_freeze` (`relay/handoff.py`)**
+   - Authoritative coordinator inside Relay Host.
+   - `APPROACHING` triggers on **proximity** (`dist <= prepare_radius_m`, e.g., `3.0 m`) **OR** inward velocity toward portal plane — **NEVER** requiring `facing portal`, so **backward crossings** work identically! Also handle a fast-path if a teleport/sprint crosses without prior approach frames (clamp safely at threshold while running prepare + freeze).
+   - Gate `APPROACHING → COMMITTING` strictly on **`ready == true`**; if destination is not yet ready at the threshold, clamp player safely at threshold or enter `SEALED_FALLBACK`.
+   - Insert **`handoff_freeze` / `handoff_freeze_ack`** *before* `handoff_commit` so rollback restores an exact frozen pose with zero input drift during the ACK window!
+3. **W5.3 — Single-owner input guarantee (`input_epoch` + native OS input suppression)**
+   - **Hard invariant:** At zero instants may both source and destination consume the same keyboard/mouse event for locomotion.
+   - Monotonic `input_epoch: uint64` incremented on every transition; adapters drop stale-epoch packets.
+   - **Active native OS input suppression:** Real-game adapters MUST actively disable/suppress their own native OS input polling (DirectInput / RawInput / `GetAsyncKeyState` / SDL pump) whenever `role == "observer"` or `input_epoch` mismatches — not merely ignoring Relay-forwarded packets.
+   - **Windows focus/input architecture:** Relay Host owns the single top-level visible window + RawInput capture (avoiding `SetForegroundWindow` races), forwarding normalized input exclusively to the active `input_epoch` owner.
+   - **Key-state carry-over:** Snapshot `held_actions` (`W/A/S/D`, `Shift`, `Space`, crouch) at `FREEZE`; synthesize clean `key_up` on source at `finalize` and `key_down` on destination so holding `W` or `S` crosses smoothly without leaving the source avatar running off a cliff!
+4. **W5.4 — Transactional rollback, active-world crash & doorway sealing**
+   - On `handoff_nack`, timeout, disconnect, or `DXGI_ERROR_DEVICE_REMOVED` during `APPROACHING` / `FREEZING` / `COMMITTING` / `AWAITING_ACK`: unfreeze source at the exact frozen pose/velocity under `input_epoch + 1`, seal doorway (`SEALED_FALLBACK`).
+   - If the *inactive* peer crashes during `ACTIVE_DEST`: keep player uninterrupted in `ACTIVE_DEST` and seal the return doorway.
+   - **Active-world crash transition:** If the *currently active* world crashes/disconnects, immediately transition to the surviving peer's **last safe portal exit pose** (if healthy, showing clear HUD recovery notice and sealing the dead world's doorway) — or perform clean session termination with diagnostic dump if no healthy peer survives.
+5. **W5.5 — Automated fault-injection harness (`tests/test_handoff_faults.py`)**
+   - Inject kills/timeouts/NACKs at **every state** (`APPROACHING`, `FREEZING`, `COMMITTING`, `AWAITING_ACK`, post-ACK pre-finalize, inactive-peer crash, **and active-world crash**).
+
+### Two-Phase Crossing State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE_SOURCE
+    ACTIVE_SOURCE --> APPROACHING: dist <= prepare_radius OR inward vel toward portal (any facing!)
+    APPROACHING --> ACTIVE_SOURCE: leaves volume / TTL expires
+    APPROACHING --> SEALED_FALLBACK: dest disconnect / NACK / timeout
+    APPROACHING --> FREEZING: swept crossing AND dest ready==true (else clamp at threshold)
+    FREEZING --> COMMITTING: handoff_freeze_ack (exact frozen pose saved)
+    FREEZING --> ROLLBACK: freeze timeout / error
+    COMMITTING --> AWAITING_ACK: handoff_commit sent (input_epoch+1, held_actions)
+    AWAITING_ACK --> ACTIVE_DEST: handoff_ack(accepted=true)
+    AWAITING_ACK --> ROLLBACK: NACK / timeout / dest crash
+    ROLLBACK --> ACTIVE_SOURCE: restore exact frozen pose & unfreeze (epoch+2), seal door
+    ACTIVE_DEST --> ACTIVE_SOURCE: reverse crossing (symmetric, forward or backward)
+    ACTIVE_DEST --> EMERGENCY_EXIT: active world crashes -> surviving peer safe exit (or clean exit)
+    SEALED_FALLBACK --> ACTIVE_SOURCE: player safe; retry when peer reconnects
+```
+
+#### Handoff Message Schemas (`Protocol v1.1` / `v1.0` extension)
+
+| Message | Key Fields | Semantics |
+| :--- | :--- | :--- |
+| `handoff_prepare` | `reservation_id`, `portal_id`, `predicted_pose`, `predicted_vel`, `ttl_ms` | Warm destination chunks/physics/render target; DO NOT transfer control |
+| `handoff_ready` | `reservation_id`, `ready: bool`, `reason?` | Destination ready for instant commit |
+| `handoff_freeze` / `handoff_freeze_ack` | `crossing_seq`, `frozen_pose`, `frozen_vel`, `ang_vel`, `held_actions[]` | Source locks input & reports exact rollback snapshot before commit |
+| `handoff_commit` | `reservation_id`, `crossing_seq`, `input_epoch`, `exact_pose`, `exact_vel`, `ang_vel`, `held_actions[]` | Destination places player, validates non-colliding spawn, suppresses observer input |
+| `handoff_ack` | `reservation_id`, `crossing_seq`, `input_epoch`, `accepted: bool`, `actual_pose?`, `reason?` | Atomic acceptance point — host flips active owner |
+| `handoff_finalize` | `crossing_seq`, `input_epoch`, `new_role: "observer" \| "active"` | Source switches to observer, suppresses native OS polling, clears held keys |
+| `handoff_abort` | `reservation_id`, `crossing_seq`, `input_epoch`, `reason` | Unfreezes source at exact `frozen_pose` / cancels reservation |
+
+### Key Risks & Mitigations
+
+- **Observer game still reads OS keyboard/mouse directly:** W5.3 mandates active native OS polling suppression inside real-game adapters when `role == "observer"`.
+- **Win32 focus fighting / cursor pop:** Relay Host owns single foreground window.
+- **Destination spawn blocked by dynamic obstacle:** Quick capsule overlap check returns `accepted=false, reason="SPAWN_BLOCKED"` → exact frozen-pose rollback.
+- **Real game crash kills entire session:** Active-world crash transitions cleanly to surviving peer's safe portal exit (or clean exit if none).
+
+### Windows vs. Linux Test Strategy
+
+- **PR-blocking Linux CI (`[SW]`):** `test_handoff_faults.py` driving mock/template adapters through every state (including backward crossing without prior facing, `ready == false` clamping, `FREEZING` rollback, duplicate `crossing_seq`, stale `input_epoch`, inactive crash, and **active-world crash**).
+- **Windows Local (`[HW: RTX 3060 Ti]`):** Uncut live round trip (Game ↔ Relay world) with native controls on both sides, forward + backward crossings, plus deliberate live adapter kills during `APPROACHING`, `FREEZING`, and `COMMITTING`.
+
+### Exit Criteria & Automated Acceptance Tests
+
+- [ ] Rubric document committed selecting one moddable PC game with verified camera, pose/velocity, native input suppression, and GPU capture APIs (zero anti-cheat conflict).
+- [ ] **Uncut recorded round trip** (Game ↔ Relay world) with native controls on both sides, continuous world animation, and zero loading screens.
+- [ ] **Backward-crossing test (native controls):** Running **backward** through the doorway emerges **still facing the original world** at the **same speed** with zero camera snap or key hitch.
+- [ ] **Single-owner input trace:** Across 20 forward/backward crossings, **0 timestamps** show both adapters accepting locomotion input, **0 stuck keys**, and verified observer native OS input suppression.
+- [ ] **Fault-injection recovery:** Killing/disconnecting destination in `APPROACHING`, `FREEZING`, `COMMITTING`, and `AWAITING_ACK` restores player at the exact frozen pose in source with doorway sealed; killing active world executes safe surviving-peer emergency exit (or clean shutdown) with **0 hangs**.
+- [ ] **Independent save states verified** after round trip.
+- [ ] **Playable build preserved.**
+
+---
+
+## 10. Phase 6 — Optional Experiments *(Strictly Gated)*
+
+> [!IMPORTANT]
+> **Gate Rule (intentional tightening of [`docs/handoff-v0.1.md:69`](docs/handoff-v0.1.md#L69)):** Do NOT begin any Phase 6 workstream until **Phase 4A**, **Phase 4B**, and **Phase 5** pass all exit criteria. Every experiment lives behind an explicit opt-in feature flag or separate branch.
+
+### 6.1 Single Rigid-Body Ownership Transfer
+- Pass **one** rigid body (e.g., crate) through a portal using authoritative ledger (`object_id`, `owner_adapter_id`, `object_epoch`, `transfer_id`) and 2PC (`PREPARE → GHOST_STRADDLE → COMMIT → ACK → FINALIZE`). While straddling, owner simulates physics and peer renders a kinematic ghost proxy. Non-goal: no joints, ragdolls, or fluids.
+- **Exit test:** Throw **100** rigid bodies back and forth with mid-flight drop injection; assert `count(authoritative_live_bodies) == 100` always (**0 lost, 0 duplicated**).
+
+### 6.2 Cross-Portal Spatial Audio
+- Both v0.1 adapters currently mute audio (`--audio-driver Dummy`, `audio-library-name null`). Transform active listener pose (`T_AtoB · listener_A`) and mix destination audio through a virtual aperture emitter (distance attenuation + occlusion LPF) via WASAPI/PipeWire or adapter stem bus.
+- **Exit test:** Source behind doorway pans properly on strafe and muffles when occluded or facing away.
+
+### 6.3 Multi-Player / Independent Actors
+- Array of actor states with independent `world_id` and `input_epoch`. Cap view budget per actor (cost grows up to `2N`+ views).
+- **Exit test:** Two actors occupy opposite worlds, see each other through the doorway, and cross independently.
+
+### 6.4 Remote / LAN Machines
+- Uncompressed 1080p60 RGB8 requires `5.97 Gbps` (`746.5 MB/s`), saturating `1 GbE`. Requires GPU low-latency video codec (NVENC H.264/HEVC/AV1 over UDP/SRT/WebRTC) + yaw timewarp reprojection. Loopback tokens are **localhost-only**; LAN requires **mTLS**.
+- **Exit test:** Playable two-PC LAN demo reporting glass-to-glass p50/p95 latency honestly vs. same-PC zero-copy baseline.
+
+### 6.5 Scaled & Tilted Non-Euclidean Portals *(demoted from Phase 3)*
+- Support `scale_factor != 1.0` and tilted/rolled doors (`upright_lock: false`, full quaternion roll transfer).
+- **Critical scaling invariant:** When `scale_factor = s_{A→B} ≠ 1.0`, transform **must** scale velocity (`s_{A→B} · R · v`), **and** scale remote **`near_m`, `far_m`, and `clip_bias` by `s_{A→B}`** so perspective depth, near-plane clipping, and straddle guards match the scaled world geometry!
+- **Exit test:** `A → B → A` round trip within `< 1e-5` math error for `s ∈ {0.5, 2.0}` and `pitch=20°, roll=15°` portals with intact skybox and clip precision.
+
+---
+
+## 11. Windows vs. Linux Testing & Engine Matrix
+
+### Environment Roles
+
+| Environment | GPU / Renderer Tag | Primary Purpose | Automated in CI? |
+| :--- | :--- | :--- | :---: |
+| **Linux CI (headless)** | `[SW: llvmpipe / lavapipe]` via `Xvfb` | Unit tests, framing/protocol fuzzing, conformance (`sdk`, Godot, Panda3D, LH mock), CPU ref pixel diffs, CSV schema, FSM fault injection, 3-world CPU graph | **Yes (PR-blocking)** |
+| **Windows CI (optional)** | `[SW: WARP]` | Windows build validation, Job Object / compile checks, `test_geometry.py` | Optional |
+| **Licensed Unity CI (optional)** | `[SW / HW]` | Unity adapter build & CPU `RFloat` conformance matrix when license present | Optional / licensed |
+| **Windows Local Target PC** | **`[HW: RTX 3060 Ti]`** | **Authoritative** benchmarks (P1/P2/P4B), Win32 NT handle zero-copy interop, TDR/barcode tests, live depth/clip/skybox tests, 3-engine live trip (P4B), native game handoff (P5) | **Local release gate** |
+| **Linux Local GPU (optional)** | `[HW: Linux GPU]` | `AF_UNIX` `SCM_RIGHTS` + DMA-BUF / `binary_semaphore_pair` zero-copy validation | Optional |
+
+### Engine-by-Environment Matrix
+
+| Engine / Component | Windows RTX 3060 Ti (`HW`) | Windows CI (`SW`) | Linux CI (`SW: Xvfb`) | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Relay Host (`relay.py` + compositor)** | Full GPU (`FLIP_DISCARD`) + CPU ref | CPU ref + build | CPU ref + shader unit | Keeps `--transport cpu` green everywhere |
+| **Godot 4 (`Sol`)** | `Forward+` (`SubViewport` + tiny window) + `gl_compat` | `gl_compat` CPU ref | `gl_compat` under `Xvfb` | `--headless` disables rendering; needs display |
+| **Panda3D 1.10 (`Lune`)** | `pandagl` + ext-mem/WGL shim | Offscreen CPU ref | Offscreen Mesa under `Xvfb` | No native D3D11/12 or Vulkan in 1.10.x |
+| **Unity (`Vespera`, P4A/B)** | `D3D12` / `Vulkan` native plugin | CPU `RFloat` (if licensed) | CPU `RFloat` (if licensed) | LH-basis mock covers PR-blocking CI |
+| **Moddable PC Game (P5)** | Native game + hook + OS input suppression | Mock adapter only | Mock adapter only | Real game tests run locally |
+
+> **Reporting Rule:** Every benchmark table, PR note, and commit message citing performance MUST prefix metrics with its environment tag (e.g., `[HW: RTX 3060 Ti, Driver 5xx.xx, 1080p]` or `[SW: llvmpipe, Xvfb, 360p]`).
+
+---
+
+## 12. Risk Register
+
+| ID | Risk | Likelihood | Impact | Phase | Mitigation |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| R1 | Panda3D 1.10 GL ext-mem/WGL interop fails or hits driver quirks | Med | High | P2 | 100-line spike first; try `WGL_NV_DX_interop2`; `shm_staging` contingency only if spike fails. |
+| R2 | Godot `gl_compatibility` → `forward_plus` alters sRGB/tonemapping vs. v0.1 | High | Med | P2 | Lock `srgb_encoded_unorm` contract; compare GPU vs CPU **same backend**, log `gl_compat` delta separately. |
+| R3 | Hybrid laptop / multi-GPU runs adapters on different GPUs | Med | High | P1–P2 | Assert DXGI `AdapterLuid` / VK `deviceUUID`; downgrade cleanly to CPU ref with warning. |
+| R4 | Crashed adapter stalls GPU fence wait → Windows TDR kills host/peer | Med | High | P2+ | Bounded host-side fence check/watchdog before GPU wait; quarantine slot → `FAULTED` / `SEALED_FALLBACK`. |
+| R5 | Lengyel oblique clip breaks reversed-Z precision, skybox, or post-FX | High | Med | P3 | Corrected view-space `C` numerator; unclipped skybox pass; frustum-corner straddle guard; `clip_plane`/`shader_discard` fallbacks. |
+| R6 | Observer game continues reading raw OS keyboard/mouse or focus steals | High | High | P5 | Active OS input suppression in observer role + `handoff_freeze` + `input_epoch` + Relay-owned window. |
+| R7 | Commercial game update or anti-cheat blocks modding/capture | Med | High | P5 | Score offline single-player moddable games; never bypass anti-cheat; pin tested build version. |
+| R8 | Orphaned adapter subprocesses survive host crash / deadlock on pipe | Med | Med | P1+ | Windows Job Object (`KILL_ON_JOB_CLOSE`), Linux `PR_SET_PDEATHSIG`/pgroup, `proc.poll()` in accept, file logs. |
+| R9 | Scope creep into shared inventories, scaled/tilted doors, or Phase 6 | High | High | All | Local-state boundary, scaled/tilted demoted to P6.5, strict P4A+P4B+P5 gate before P6. |
+| R10 | Software CI results mistaken for RTX 3060 Ti performance | Med | Med | P1+ | Mandatory `renderer_kind` CSV column and `[HW]`/`[SW]` prefixing. |
+| R11 | Pair-specific hacks (`if world_id == "unity"`) erode universality | Med | High | P4A+ | Zero-edit swap gate + grep lint rejecting adapter names inside `relay/` core. |
+| R12 | Loopback token auth exposed on LAN in Phase 6 | Low | High | P6 | Bind strictly to `127.0.0.1` / `AF_UNIX` in v0.1–v1.0; require mTLS for non-loopback. |
+
+---
+
+## 13. Architectural Decision Records (ADRs)
+
+| ADR | Decision | Status | Rationale | Alternatives Rejected |
+| :--- | :--- | :---: | :--- | :--- |
+| **ADR-001** | Separate OS processes per engine + Relay host + OS job supervision | Accepted | Matches distinct games, isolates crashes, cleans up orphans cleanly (Job Object / `PR_SET_PDEATHSIG`). | Single-process DLL merge; unsupervised subprocesses. |
+| **ADR-002** | Retain CPU `RGB8` path (`--transport cpu`) permanently | Accepted | Deterministic golden oracle for same-backend pixel diffs and headless CI. | Deleting CPU path after Phase 2. |
+| **ADR-003** | Split control plane (length-prefixed JSON) and bulk plane (shared GPU VRAM) | Accepted | Framing hardened in P2 (`v0.2`) and frozen in P4A (`v1.0`); `AF_UNIX` `SCM_RIGHTS` on Linux, TCP + `DuplicateHandle` + `CloseHandle` on Windows. | `SCM_RIGHTS` over TCP (impossible); raw 1080p60 over TCP; NDJSON. |
+| **ADR-004** | Host-allocated shared texture rings + 1 VRAM-to-VRAM producer blit | Proposed (P2) | Uniform lifetime/format/DACL security; avoids non-exportable Godot viewports and `frame_post_draw` timing traps. | Producer-allocated disparate handles. |
+| **ADR-005** | Two sync modes: `d3d12_fence`/`timeline_fence` AND `binary_semaphore_pair` | Proposed (P2) | `GL_EXT_semaphore` cannot import Vulkan timeline semaphores; binary pair keeps Linux GL clean. | Assuming timeline semaphores work everywhere in OpenGL. |
+| **ADR-006** | `shm_staging` is contingency-only; P2 GPU stack provisional pending P1 memo | Accepted | Prevents premature complexity before RTX 3060 Ti API probe proves what is needed. | Committing to a 3-tier transport matrix before measuring. |
+| **ADR-007** | Portable `R32_SFLOAT` color surface for cross-API depth + planar `-z` comparison | Proposed (P3) | Cross-API raw `D32_SFLOAT` interop is brittle; planar `-z` matches linearized depth (no GL `[0,1]` remap!). | Comparing raw NDC depth or Euclidean ray distance. |
+| **ADR-008** | Corrected Lengyel oblique clip (view-space `C` numerator) + skybox & frustum-corner guards | Proposed (P3) | Eliminates `z < 0` empty-room constraint while preventing tilted-plane sky clipping & corner straddling. | Clip-space `C'` numerator (bug); scalar `1.5*near` guard. |
+| **ADR-009** | Rigid `SE(3)` upright portals in P3; scaled & tilted portals in P6.5 | Accepted | Keeps P3 focused on believable doorways; ensures `s ≠ 1` properly scales `near`/`far`/`clip_bias` later. | Premature non-Euclidean math inside P3 exit gate. |
+| **ADR-010** | Canonical Relay basis: RH, Y-up, `-Z` forward, meters; string IDs from P3 | Accepted | Matches existing `relay.py`/Godot math; string IDs eliminate 2-slot `side` limits before P4A/4B. | Z-up/LH canonical basis; permanent `0/1` slot indexing. |
+| **ADR-011** | Keep inventories, quests, and combat strictly local to each game | Accepted | Universal runtime without an impossible global RPG schema. | Global gameplay ontology inside Relay core. |
+| **ADR-012** | Phase 4A pairwise matrix → Phase 4B live 3-world trip (non-recursive depth-1) | Accepted | Isolates adapter bugs in pairs first, then delivers the core 3-game uninterrupted trip vision before P5. | Leaving 3-world routing unscheduled. |
+| **ADR-013** | Authoritative host FSM with `handoff_freeze`, proximity-only approach, `input_epoch` + OS input suppression | Proposed (P5) | Supports forward & backward crossing, guarantees single input owner, and rolls back to an exact frozen pose. | Requiring `facing portal` (breaks backward walk); dropping packets without suppressing OS polling. |
+| **ADR-014** | Explicit non-goals: no recursive portals, no MMO sync, no universal physics solver, no anti-cheat bypass | Accepted | Protects focus until core 3-game trip and P5 handoff succeed. | Premature platformization before P4B/P5. |
+
+---
+
+## 14. Vision Anchor & Anti-Context-Rot Checklist
+
+Every contributor and AI agent MUST run this checklist before opening or merging a PR:
+
+- [ ] **Vision preserved:** Does this move us closer to a live, perspective-correct doorway between *separately running* games (forward **and** backward crossing, zero loading screens, both worlds running)?
+- [ ] **Zero pair-specific hacks:** Does adding/swapping a game require only **one adapter + config**, with zero game-name branches inside `relay/`?
+- [ ] **Local-state boundary intact:** Are inventories, quests, combat, and save files kept local unless explicitly scoped as an opt-in pairwise contract?
+- [ ] **Playable build check:** Does the demo still launch and run interactively after this PR?
+- [ ] **CPU reference & same-backend parity intact:** Does `--transport cpu` stay green, and do GPU diffs compare against the **same engine backend**?
+- [ ] **Honest hardware provenance:** Are all numbers prefixed `[HW: RTX 3060 Ti]` vs. `[SW: llvmpipe / WARP]`, with provisional choices & theoretical budgets clearly labeled?
+- [ ] **Phase gate respected:** Are we staying inside the active phase without sneaking in Phase 6 experiments (including scaled/tilted portals, audio, rigid bodies, LAN)?
+- [ ] **Sync, safety & cleanup intact:** No `DUPLICATE_CLOSE_SOURCE` misuse, no `SCM_RIGHTS` over TCP, no `selectors` + `makefile("rb")`, no unbounded GPU fence waits, no undrained child pipes, and Job Object / `PR_SET_PDEATHSIG` cleanup intact?
+- [ ] **Math accuracy:** View-space `C` in Lengyel numerator, OpenGL sampled depth treated as `[0, 1]`, planar camera-space `-z` comparison, frustum-corner straddle guard, string `world_id`/`portal_id`?
+- [ ] **Prior art & scope hygiene:** Free of "first ever" claims (acknowledging DryxioGTA and Minecraft × GTA V Passthrough); unrelated comments preserved; zero generated `*.png`/`*.csv` files left in repo root?

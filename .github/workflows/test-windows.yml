@@ -1,0 +1,132 @@
+name: Windows Test Environment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.8-stable"
+  PYTHONUTF8: "1"
+
+jobs:
+  windows-core-and-engines:
+    name: Windows — Core, Godot 4.8 (Sol) & Panda3D (Lune)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (64-bit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Cache Godot ${{ env.GODOT_VERSION }} (Windows win64)
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: .tools/windows
+          key: godot-windows-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot ${{ env.GODOT_VERSION }} (Windows win64)
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".tools\windows" | Out-Null
+          $zip = "Godot_v$($env:GODOT_VERSION)_win64.exe.zip"
+          $url = "https://github.com/godotengine/godot/releases/download/$($env:GODOT_VERSION)/$zip"
+          Invoke-WebRequest -Uri $url -OutFile ".tools\windows\$zip"
+          Expand-Archive -Path ".tools\windows\$zip" -DestinationPath ".tools\windows" -Force
+          Remove-Item -Force ".tools\windows\$zip"
+
+      - name: Verify Godot Windows binary
+        shell: pwsh
+        run: |
+          $godot = Join-Path $PWD ".tools\windows\Godot_v$($env:GODOT_VERSION)_win64.exe"
+          & $godot --headless --version
+
+      - name: Run core portal geometry tests (Windows)
+        run: python test_geometry.py -v
+
+      - name: Verify engine environment & hardware GPU presence
+        shell: pwsh
+        run: |
+          $adapters = Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name
+          Write-Host "Detected display adapters: $($adapters -join ', ')"
+          python -c "import numpy, pygame, panda3d.core; print('Panda3D + pygame-ce + numpy OK on Windows')"
+
+  windows-unity-adapter:
+    name: Windows — Unity Engine (Vespera, Phase 4)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Unity adapter readiness (Windows)
+        id: unity-check
+        shell: pwsh
+        env:
+          HAS_UNITY_LICENSE: ${{ secrets.UNITY_LICENSE != '' }}
+        run: |
+          if ((Test-Path "adapters/unity/ProjectSettings/ProjectVersion.txt") -and ($env:HAS_UNITY_LICENSE -eq "true")) {
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Unity Windows environment slot is ready. It will auto-run once adapters/unity/ exists and UNITY_LICENSE secret is configured."
+          }
+
+      - name: Run Unity tests on Windows
+        if: steps.unity-check.outputs.ready == 'true'
+        uses: game-ci/unity-test-runner@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          projectPath: adapters/unity
+          testMode: all
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+
+  windows-only-engines:
+    name: Windows-Only — Win32 / DXGI / Native PC Game Engines
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (64-bit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Windows-only platform & supervision tests
+        run: python -m unittest discover -s tests/windows -v
+
+      - name: Check Windows-only engine adapters (Phase 5 / Unreal / DXGI)
+        shell: pwsh
+        run: |
+          if (Test-Path "adapters/windows_game") {
+            Write-Host "Windows-only game adapter directory detected."
+          } else {
+            Write-Host "Windows-only engine slot active. Add Phase 2 DXGI/D3D12 tests in tests/windows/ and Phase 5 Windows-only adapters in adapters/windows_game/."
+          }

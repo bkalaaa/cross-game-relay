@@ -1,0 +1,42 @@
+param(
+    [switch]$SkipGpuIntegration
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+$ToolsDir = if ($env:TOOLS_DIR) { $env:TOOLS_DIR } else { Join-Path $RootDir ".tools\windows" }
+$GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $ToolsDir "Godot_v${GodotVersion}_win64.exe" }
+$PythonExe = if ($env:PYTHON) { $env:PYTHON } else { Join-Path $RootDir ".venv\Scripts\python.exe" }
+$ArtifactDir = if ($env:ARTIFACT_DIR) { $env:ARTIFACT_DIR } else { Join-Path $RootDir "ci-artifacts\windows" }
+
+New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
+
+Write-Host "=== [Windows Env] 1/3: Geometry & Core Unit Tests ==="
+& $PythonExe (Join-Path $RootDir "test_geometry.py") -v
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "=== [Windows Env] 2/3: Windows-Only Platform Tests ==="
+& $PythonExe -m unittest discover -s (Join-Path $RootDir "tests\windows") -v
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if ($SkipGpuIntegration) {
+    Write-Host "=== [Windows Env] 3/3: Skipping interactive GPU integration check (-SkipGpuIntegration) ==="
+    exit 0
+}
+
+Write-Host "=== [Windows Env] 3/3: End-to-End Integration Check (Godot + Panda3D) ==="
+if (-not (Test-Path $GodotExe)) {
+    throw "Godot binary not found at $GodotExe. Run environments\windows\setup.ps1 first."
+}
+
+Push-Location $ArtifactDir
+try {
+    & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe --check
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
+Write-Host "=== [Windows Env] PASS (artifacts in $ArtifactDir) ==="

@@ -1,4 +1,6 @@
 .venv/
+.tools/
+ci-artifacts/
 __pycache__/
 *.py[cod]
 *$py.class
