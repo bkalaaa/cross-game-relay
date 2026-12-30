@@ -54,7 +54,7 @@ from relay.portal.geometry import (
     make_grid,
     mask,
 )
-from relay.session.session import Session
+from relay import Session
 from tests.diff_frames import compare_arrays
 
 _HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{20,}$")

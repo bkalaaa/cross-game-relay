@@ -330,6 +330,33 @@ class PureHelperTests(unittest.TestCase):
             auto_report = json.loads((auto_dir / "verification_report.json").read_text(encoding="utf-8"))
             self.assertIn(auto_report["renderer_kind"], ("hardware", "software", "mixed"))
             self.assertNotIn("auto", auto_report["provenance_tag"].lower())
+            t1_err = str(auto_report["tests"]["T1_world_identity"].get("error", ""))
+            self.assertNotIn("KeyError", t1_err)
+            self.assertNotIn("'godot'", t1_err)
+
+    def test_verify_session_launch_passes_godot_command_var(self) -> None:
+        from unittest.mock import patch
+        from relay.session.session import Session as CoreSession
+        from tests.verify_portals_live import Session as VerifySession
+
+        captured: dict[str, object] = {}
+
+        def _fake_core_launch(self, engine_binary="", connect_timeout_s=25.0, command_vars=None):
+            captured["engine_binary"] = engine_binary
+            captured["command_vars"] = dict(command_vars or {})
+
+        sess = VerifySession(width=64, height=36)
+        try:
+            with patch.object(CoreSession, "launch", _fake_core_launch):
+                sess.launch(godot="/path/to/godot")
+        finally:
+            sess.close()
+
+        self.assertEqual(captured["engine_binary"], "/path/to/godot")
+        cmd_vars = captured["command_vars"]
+        self.assertIsInstance(cmd_vars, dict)
+        self.assertEqual(cmd_vars.get("godot"), "/path/to/godot")
+        self.assertIn("root", cmd_vars)
 
 
 class LiveMockV02Test(unittest.TestCase):
