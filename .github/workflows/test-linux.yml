@@ -99,6 +99,18 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python -m unittest tests/test_phase2_barcode.py -v
 
+      - name: Run systematic portal verification unit tests
+        run: python -m unittest tests/test_portal_verification_unit.py -v
+
+      - name: Run live systematic portal & render verification (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python tests/verify_portals_live.py --godot "$GODOT_BIN" --out-dir ci-artifacts/linux-portal-verify --require-v02
+
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
         env:
           SDL_AUDIODRIVER: dummy
@@ -129,6 +141,15 @@ jobs:
             python relay.py --godot "$GODOT_BIN" --bench --smoke --uncapped --width 1280 --height 720 --out-dir ci-artifacts/linux-bench
           python validate_bench.py ci-artifacts/linux-bench/bench_frames.csv
           python analyze_bench.py ci-artifacts/linux-bench/bench_frames.csv
+
+      - name: Upload Linux portal verification artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-portal-verification
+          path: ci-artifacts/linux-portal-verify
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Upload Linux preview artifacts
         if: always()

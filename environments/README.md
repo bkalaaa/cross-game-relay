@@ -7,6 +7,7 @@ Relay separates its testing environments into **Windows** and **Linux** so cross
 | Engine / Suite | World / Role | Linux Environment (`test-linux.yml`) | Windows Environment (`test-windows.yml`) | Status |
 | :--- | :--- | :---: | :---: | :--- |
 | **Core Geometry & Protocol** | `test_geometry.py` | Active | Active | Runs on every push & PR |
+| **Systematic Portal Verification** | `tests/test_portal_verification_unit.py` + `tests/verify_portals_live.py` | Active (unit + live `Xvfb`) | Active (unit) | Uploads `linux-portal-verification` (`portal_verification_sheet.png` + `verification_report.json`) |
 | **Godot 4.8** | `Sol` (`sun/`) | Active (`Xvfb` + Mesa `llvmpipe`) | Active (Windows binary) | Runs on both OSes |
 | **Panda3D 1.10** | `Lune` (`moon.py`) | Active (offscreen GL) | Active (offscreen GL) | Runs on both OSes |
 | **Unity** | `Vespera` (`adapters/unity/`) | Ready (Linux runner) | Ready (Windows runner) | Auto-activates when `adapters/unity/` + `UNITY_LICENSE` exist |
@@ -14,6 +15,19 @@ Relay separates its testing environments into **Windows** and **Linux** so cross
 | **Moddable PC Game / Windows-Only Engines** | Phase 5 (`adapters/windows_game/`) | Excluded (Windows-only) | Ready (`windows-only-engines`) | Runs only on Windows |
 
 > **Hardware vs. Software Provenance:** GitHub-hosted CI runners execute under software rendering (`[SW]`) and validate **correctness**, not 1080p60 GPU performance. Authoritative `[HW: RTX 3060 Ti]` frame-time benchmarks run locally on Windows using `environments/windows/run-tests.ps1` (or via an optional self-hosted Windows GPU runner).
+
+---
+
+## Automated Portal & Render Verification Suite (CI)
+
+Every push and PR executes the systematic verification suite so local machine runs can stay reserved for interactive demos:
+
+- **Unit suite (`tests/test_portal_verification_unit.py`):** Runs on both Linux and Windows CI (`< 2 s` headless `unittest`), validating world color signatures, 2D zero-mean NCC parallax detection (rejecting static UV stickers, stuck cameras, and inverted X axes), live sim-delta checks, facade/trim accuracy, hidden-portal zero-leakage checks, `INV-06` backward crossing math, contact-sheet rendering, and mock `v0.2` `skip_render` byte reduction.
+- **Live suite (`tests/verify_portals_live.py`):** Runs on Linux CI under `xvfb-run` + Mesa `llvmpipe` with `--require-v02` across three sequential sessions (Session A: `v0.1` CPU identity/parallax/sim-delta/facade+hidden/forward+backward crossing; Session B: 6-pose `v0.1` GPU vs CPU parity; Session C: `v0.2` argv token hygiene + `skip_hidden_render` 50% byte drop and resume sim tick).
+- **CI artifacts (`linux-portal-verification`, 14-day retention, uploaded `if: always()`):**
+  - `portal_verification_sheet.png` — 3x4 labeled visual contact sheet with `PASS`/`FAIL`/`SKIP` badges and `[HW/SW]` provenance banner.
+  - `verification_report.json` — Structured test metrics, renderer provenance, resolution, git SHA, and elapsed time.
+  - `frames/*.png` — Full-resolution captures for every pose.
 
 ---
 
