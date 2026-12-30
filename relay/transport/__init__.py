@@ -20,6 +20,18 @@ from relay.transport.framing import (
     ProtocolError,
     encode_frame,
 )
+from relay.transport.barcode import (
+    BARCODE_BITS,
+    BARCODE_ROW_HEIGHT,
+    decode_barcode,
+    stamp_barcode,
+    verify_frame_barcode,
+)
+from relay.transport.gpu_linux import LinuxDmaBufChannel
+from relay.transport.gpu_win32 import (
+    Win32SharedSurfaceChannel,
+    query_dxgi_primary_adapter_luid,
+)
 from relay.transport.handles import (
     close_win32_handle,
     duplicate_handle_to_child,
@@ -48,6 +60,14 @@ __all__ = [
     "encode_frame",
     "FrameDecoder",
     "FrameChannel",
+    "BARCODE_BITS",
+    "BARCODE_ROW_HEIGHT",
+    "stamp_barcode",
+    "decode_barcode",
+    "verify_frame_barcode",
+    "Win32SharedSurfaceChannel",
+    "query_dxgi_primary_adapter_luid",
+    "LinuxDmaBufChannel",
     "send_fds_unix",
     "recv_fds_unix",
     "duplicate_handle_to_child",

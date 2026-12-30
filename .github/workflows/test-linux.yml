@@ -91,6 +91,14 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python -m unittest tests/test_phase2_gpu_compositor.py -v
 
+      - name: Run Phase 2 barcode & GPU transport channel tests [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python -m unittest tests/test_phase2_barcode.py -v
+
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
         env:
           SDL_AUDIODRIVER: dummy
@@ -101,6 +109,15 @@ jobs:
           cd ci-artifacts/linux
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python "$GITHUB_WORKSPACE/relay.py" --godot "$GODOT_BIN" --check
+
+      - name: Run live Protocol v0.2 + GPU compositor + skip-hidden-render check (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python relay.py --godot "$GODOT_BIN" --protocol v0.2 --compositor gpu --skip-hidden-render --check --out-dir ci-artifacts/linux-v02
 
       - name: Run Phase 1 benchmark smoke, validate & analyze [SW Mesa llvmpipe]
         env:
@@ -119,6 +136,14 @@ jobs:
         with:
           name: linux-preview-frames
           path: ci-artifacts/linux/*.png
+          if-no-files-found: ignore
+
+      - name: Upload Linux v0.2 GPU compositor preview artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-v02-preview-frames
+          path: ci-artifacts/linux-v02/*.png
           if-no-files-found: ignore
 
       - name: Upload Linux Phase 1 bench smoke artifacts

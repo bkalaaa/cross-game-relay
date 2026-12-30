@@ -12,11 +12,18 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from relay.compositor.gpu_compositor import GpuShaderCompositor
 from relay.compositor.registry import registered_compositor_transports, select_compositor
 from relay.portal.geometry import H, W, Player, count_aperture_pixels
 from relay.session.handshake import negotiate_hello, resolve_adapter_command
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
+from relay.transport.barcode import (
+    MIN_BARCODE_HEIGHT,
+    MIN_BARCODE_WIDTH,
+    verify_frame_barcode,
+)
 from relay.transport.framing import (
     ERR_FORMAT_UNSUPPORTED,
     FrameChannel,
@@ -48,6 +55,7 @@ class Session:
         transport: str = "cpu",
         compositor: str = "cpu",
         skip_hidden_render: bool = False,
+        debug_barcode: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
     ) -> None:
@@ -60,6 +68,14 @@ class Session:
 
         self.width = int(width)
         self.height = int(height)
+        self.debug_barcode = bool(debug_barcode)
+        if self.debug_barcode and (
+            self.width < MIN_BARCODE_WIDTH or self.height < MIN_BARCODE_HEIGHT
+        ):
+            raise ValueError(
+                f"debug_barcode requires resolution >= {MIN_BARCODE_WIDTH}x{MIN_BARCODE_HEIGHT}, "
+                f"got {self.width}x{self.height}"
+            )
         self.out_dir = out_dir.resolve() if out_dir is not None else None
         self.telemetry = bool(telemetry)
         self.adapters = adapters if adapters is not None else _load_default_adapters()
@@ -86,6 +102,13 @@ class Session:
         self.negotiated: dict[int, dict[str, Any]] = {}
         self.hud_kv: dict[int, dict[str, Any]] = {}
         self._last_raw_frames: dict[int, bytes] = {}
+        self._last_skipped_sides: set[int] = set()
+        self.barcode_stats: dict[str, Any] = {
+            "checked_frames": 0,
+            "tearing_frames": 0,
+            "stale_frames": 0,
+            "last_results": {},
+        }
         self.serial = 0
         self.scores = [0] * len(self.adapters)
         self.last_metrics: dict[str, Any] = {}
@@ -351,6 +374,7 @@ class Session:
     ) -> tuple[dict[int, bytes], dict[int, dict[str, int]], float, float, str, int]:
         expected_bytes = self.width * self.height * 3
         skip_sides = expected_skip_sides if expected_skip_sides is not None else set()
+        actual_skipped_sides: set[int] = set()
         raw_frames: dict[int, bytes] = {}
         bytes_rx_by_side: dict[int, int] = {}
         adapter_tel: dict[int, dict[str, int]] = {}
@@ -427,6 +451,7 @@ class Session:
                             break
                     if color_payload is None:
                         if side in skip_sides:
+                            actual_skipped_sides.add(side)
                             bytes_rx_by_side[side] = 0
                             color_payload = self._last_raw_frames.get(side)
                             if color_payload is None:
@@ -489,6 +514,7 @@ class Session:
         finally:
             sel.close()
 
+        self._last_skipped_sides = actual_skipped_sides
         t_first_ns = t_first if t_first is not None else t_start
         t_second_ns = t_second if t_second is not None else t_first_ns
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
@@ -522,6 +548,7 @@ class Session:
             skip_hidden = aperture_est == 0
 
         if self.protocol == "v0.1":
+            self._last_skipped_sides = set()
             for side, sbuf in self.links.items():
                 req = dict(id=self.serial, t=t, **p.view(side))
                 if self.telemetry:
@@ -556,6 +583,8 @@ class Session:
                 }
                 if self.telemetry:
                     req["telemetry"] = True
+                if self.debug_barcode:
+                    req["debug_barcode"] = True
                 channel.send_frame(req)
             t_after_dispatch = time.perf_counter_ns()
             (
@@ -570,6 +599,7 @@ class Session:
 
         images: dict[int, Any] = {}
         bottom_up_by_side: dict[int, bool] = {}
+        barcode_this_frame: dict[int, dict[str, Any]] = {}
         for side, raw in raw_frames.items():
             if self.protocol == "v0.2":
                 origin = self.negotiated[side]["selected_features"].get("origin")
@@ -580,6 +610,22 @@ class Session:
             else:
                 bottom_up = bool(self.adapters[side].get("bottom_up", False))
             bottom_up_by_side[side] = bottom_up
+            if (
+                self.debug_barcode
+                and self.protocol == "v0.2"
+                and side not in self._last_skipped_sides
+            ):
+                arr = np.frombuffer(raw, np.uint8).reshape(self.height, self.width, 3)
+                if bottom_up:
+                    arr = arr[::-1]
+                res = verify_frame_barcode(arr, self.serial)
+                self.barcode_stats["checked_frames"] += 1
+                if res["tearing"]:
+                    self.barcode_stats["tearing_frames"] += 1
+                if res["stale"]:
+                    self.barcode_stats["stale_frames"] += 1
+                self.barcode_stats["last_results"][side] = res
+                barcode_this_frame[side] = res
             images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
 
@@ -634,6 +680,8 @@ class Session:
             "surf_ms": (t_after_surf - t_after_composite) / 1e6,
             "t_frame_start_ns": t_frame_start,
         }
+        if self.debug_barcode:
+            self.last_metrics["barcode"] = barcode_this_frame
         return surf
 
     def close(self) -> None:
@@ -653,6 +701,7 @@ class Session:
         self.negotiated.clear()
         self.hud_kv.clear()
         self._last_raw_frames.clear()
+        self._last_skipped_sides.clear()
         close_comp = getattr(self.compositor, "close", None)
         if callable(close_comp):
             close_comp()

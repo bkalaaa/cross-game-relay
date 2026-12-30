@@ -35,6 +35,7 @@ _FACADE_EXPORTS = frozenset(
         "write_host_metadata",
         "play",
         "check",
+        "run_barcode_sweep",
         "run_benchmark",
         "main",
     }
@@ -59,6 +60,7 @@ __all__ = [
     "write_host_metadata",
     "play",
     "check",
+    "run_barcode_sweep",
     "run_benchmark",
     "main",
 ]

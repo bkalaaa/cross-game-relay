@@ -2,7 +2,7 @@
 
 > **Status:** Living engineering roadmap anchored to [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) and commit `dd57c7f` (v0.1 baseline).  
 > **Revision:** v1.2 (incorporates Vision/Scope, Protocol/Architecture, Systems/Graphics audit fixes, and modular capability-trait & drop-in adapter plugin architecture — ADR-015).  
-> **Current Phase:** Phase 1 **Complete** → Phase 2 **Active** (`W2.1` complete; `W2.2`/`W2.3` in progress)  
+> **Current Phase:** Phase 1 **Complete** → Phase 2 **Active** (`W2.1`/`W2.5` complete; `W2.2`–`W2.4` plumbing & `v0.2` adapters landed; RTX 3060 Ti Step 2A/2B HW interop soak next)  
 > **Target Platform:** **Windows (RTX 3060 Ti priority)**; **Linux** supported for cross-platform engines and CI.
 
 ---
@@ -276,7 +276,7 @@ E2E critical path = dispatch + max(sun_pipeline, moon_pipeline) + ipc_overhead +
 > 2. **`skip_render` optimization** when `aperture_px == 0` (targets `hidden` vs `fullscreen = 0.95x`; keeps simulation ticking).
 > 3. **Zero-copy GPU interop (`W2.2`/`W2.4`):** Step 2A targets `moon` (Panda3D) via `GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32` (all 6 Windows GL interop extensions confirmed present on Driver `595.71` → **`shm_staging` contingency formally NOT needed**), followed by Step 2B `sun` (Godot 4.8 `forward_plus`).
 >
-> **Workstream status:** `W2.1` **Complete** · `W2.2` **In Progress** (`ring.py` / `SharedSurfaceDesc` / TDR watchdog FSM landed) · `W2.3` **In Progress** (`moderngl` GLSL 330 shader compositor + `--compositor {auto,gpu,cpu}` + `skip_render` hook landed; native DXGI `FLIP_DISCARD` / VK swapchain remains for W2.4).
+> **Workstream status:** `W2.1` **Complete** · `W2.2`/`W2.3` **Core Complete** (`ring.py`, `gpu_win32.py`, `gpu_linux.py`, `moderngl` GLSL 330 shader compositor, `--compositor {auto,gpu,cpu}`, `skip_render`) · `W2.4` **In Progress** (`moon.py` + `sun/world.gd` Protocol `v0.2` + `tools/probe_win32_gl_interop.py` landed; live RTX 3060 Ti zero-copy GL/GDExtension blit next) · `W2.5` **Complete** (`barcode.py` 16-bit tearing/stale detector + `--barcode-sweep`).
 
 ### Goal
 

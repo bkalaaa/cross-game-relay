@@ -85,6 +85,7 @@ class Session(_CoreSession):
         transport: str = "cpu",
         compositor: str = "cpu",
         skip_hidden_render: bool = False,
+        debug_barcode: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
     ) -> None:
@@ -98,6 +99,7 @@ class Session(_CoreSession):
             transport=transport,
             compositor=compositor,
             skip_hidden_render=skip_hidden_render,
+            debug_barcode=debug_barcode,
             host_adapter_luid=host_adapter_luid,
             host_device_uuid=host_device_uuid,
         )
@@ -201,6 +203,15 @@ def write_host_metadata(out_dir: Path, width: int, height: int, godot: str) -> N
     (out_dir / "env_host.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
 
+def _current_scores(session: Session) -> list[int]:
+    if session.protocol == "v0.2":
+        return [
+            int(session.hud_kv.get(i, {}).get("score", session.scores[i]))
+            for i in range(len(session.adapters))
+        ]
+    return list(session.scores)
+
+
 def play(session: Session, frame_limit: int | None = None) -> None:
     window = pg.display.set_mode((1152, 648))
     pg.display.set_caption("RELAY    /    Sol + Lune")
@@ -228,7 +239,7 @@ def play(session: Session, frame_limit: int | None = None) -> None:
         surf = session.frame(p, time.monotonic() - start)
         pg.transform.scale(surf.convert(window), window.get_size(), window)
         label = session.adapters[p.side]["title"]
-        score = sum(session.scores)
+        score = sum(_current_scores(session))
         for pos, text in [
             ((22, 22), label),
             (
@@ -262,7 +273,8 @@ def check(session: Session, out_dir: Path | None = None) -> None:
     for i in range(26):
         p.move(0.1)
         image = session.frame(p, 1 + i * 0.1)
-    assert p.side == 1 and session.scores == [0, 1], session.scores
+    scores = _current_scores(session)
+    assert p.side == 1 and scores == [0, 1], scores
     p.yaw = 0
     p.vz = -4
     for i in range(33):
@@ -270,17 +282,19 @@ def check(session: Session, out_dir: Path | None = None) -> None:
         image = session.frame(p, 4 + i * 0.1)
         if i == 4:
             pg.image.save(image, str(save_root / "lune.png"))
-    assert p.side == 0 and session.scores == [1, 1], session.scores
+    scores = _current_scores(session)
+    assert p.side == 0 and scores == [1, 1], scores
     for side in (0, 1):
         for x in (0, -1.8, 1.8):
             session.frame(Player(x, (6 if side else 7) + abs(x), side=side), 10.0)
-    if session.scores != [3, 3]:
-        raise AssertionError(session.scores)
+    scores = _current_scores(session)
+    if scores != [3, 3]:
+        raise AssertionError(scores)
     print(
         "PASS",
         session.serial,
         "paired frames, two crossings, persistent scores",
-        session.scores,
+        scores,
     )
 
 
@@ -343,6 +357,60 @@ def _bench_segment_poses(segment: str, count: int) -> list[Player]:
     return poses
 
 
+def run_barcode_sweep(
+    session: Session,
+    n_frames: int,
+    out_dir: Path | None = None,
+    renderer_kind: str = "auto",
+) -> dict[str, Any]:
+    """Run deterministic rapid sinusoidal yaw sweep and assert zero tearing/stale frames."""
+    if n_frames <= 0:
+        raise ValueError(f"n_frames must be positive, got {n_frames}")
+    for i in range(n_frames):
+        t = i / 60.0
+        yaw = 1.2 * math.sin(2.0 * math.pi * 3.0 * t)
+        session.frame(Player(x=0.0, z=4.3, yaw=yaw, side=0), t)
+
+    detected_kind = renderer_kind
+    if out_dir is not None or renderer_kind == "auto":
+        detected_kind, _ = detect_renderer_kind(out_dir, override=renderer_kind)
+
+    stats = session.barcode_stats
+    report: dict[str, Any] = {
+        "frames": int(n_frames),
+        "checked_frames": int(stats["checked_frames"]),
+        "tearing_frames": int(stats["tearing_frames"]),
+        "stale_frames": int(stats["stale_frames"]),
+        "renderer_kind": detected_kind,
+        "resolution": f"{session.width}x{session.height}",
+        "protocol": session.protocol,
+        "compositor": session.requested_compositor,
+        "passed": (
+            stats["checked_frames"] > 0
+            and stats["tearing_frames"] == 0
+            and stats["stale_frames"] == 0
+        ),
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "barcode_report.json").write_text(
+            json.dumps(report, indent=2),
+            encoding="utf-8",
+        )
+    if not report["passed"]:
+        raise AssertionError(
+            f"BARCODE SWEEP FAIL: checked={report['checked_frames']} "
+            f"tearing={report['tearing_frames']} stale={report['stale_frames']} "
+            f"[renderer_kind={detected_kind}]"
+        )
+    print(
+        f"BARCODE SWEEP PASS: {report['checked_frames']} frame checks across "
+        f"{n_frames} paired frames (tearing=0, stale=0) "
+        f"[renderer_kind={detected_kind}, {report['resolution']}]"
+    )
+    return report
+
+
 def run_benchmark(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -357,6 +425,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     transport = getattr(args, "transport", "cpu")
     compositor = getattr(args, "compositor", "cpu")
     skip_hidden_render = bool(getattr(args, "skip_hidden_render", False))
+    debug_barcode = bool(getattr(args, "debug_frame_barcode", False))
 
     pg.display.init()
     pg.font.init()
@@ -379,6 +448,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 transport=transport,
                 compositor=compositor,
                 skip_hidden_render=skip_hidden_render,
+                debug_barcode=debug_barcode,
             )
             try:
                 session.launch(args.godot)
@@ -491,6 +561,22 @@ def main() -> None:
         action="store_true",
         help="Send skip_render=true on v0.2 when aperture_px == 0 (simulation keeps ticking)",
     )
+    parser.add_argument(
+        "--debug-frame-barcode",
+        action="store_true",
+        help="Enable 16-bit frame_id barcode stamping and tearing/stale-frame verification on v0.2",
+    )
+    parser.add_argument(
+        "--barcode-sweep",
+        action="store_true",
+        help="Run deterministic rapid sinusoidal yaw sweep (1.2 rad @ 3 Hz) asserting 0 tearing/stale frames",
+    )
+    parser.add_argument(
+        "--barcode-frames",
+        type=int,
+        default=0,
+        help="Frame count for --barcode-sweep (default: 120 with --smoke, else 500)",
+    )
     parser.add_argument("--width", type=int, default=W)
     parser.add_argument("--height", type=int, default=H)
     parser.add_argument("--runs", type=int, default=3)
@@ -500,6 +586,13 @@ def main() -> None:
     parser.add_argument("--renderer-kind", choices=["auto", "hardware", "software", "mixed"], default="auto")
     args = parser.parse_args()
 
+    if args.barcode_frames < 0:
+        parser.error("--barcode-frames must be >= 0")
+    if args.barcode_sweep and args.protocol != "v0.2":
+        parser.error("--barcode-sweep requires --protocol v0.2")
+    if args.debug_frame_barcode and args.protocol != "v0.2":
+        parser.error("--debug-frame-barcode requires --protocol v0.2")
+
     if args.bench:
         if not args.out_dir:
             args.out_dir = "artifacts/phase1"
@@ -507,6 +600,7 @@ def main() -> None:
         return
 
     out_dir = Path(args.out_dir) if args.out_dir else None
+    debug_barcode = bool(args.debug_frame_barcode or args.barcode_sweep)
     session = Session(
         width=args.width,
         height=args.height,
@@ -516,9 +610,19 @@ def main() -> None:
         transport=args.transport,
         compositor=args.compositor,
         skip_hidden_render=args.skip_hidden_render,
+        debug_barcode=debug_barcode,
     )
     try:
         session.launch(args.godot)
+        if args.barcode_sweep:
+            n_frames = args.barcode_frames or (120 if args.smoke else 500)
+            run_barcode_sweep(
+                session,
+                n_frames=n_frames,
+                out_dir=out_dir,
+                renderer_kind=args.renderer_kind,
+            )
+            return
         pg.display.init()
         pg.font.init()
         if args.check:
@@ -547,6 +651,7 @@ __all__ = [
     "write_host_metadata",
     "play",
     "check",
+    "run_barcode_sweep",
     "run_benchmark",
     "main",
 ]
