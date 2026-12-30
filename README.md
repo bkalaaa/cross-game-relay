@@ -10,7 +10,25 @@ A reusable portal runtime connecting separately running game engines. Walk up to
 
 ## Quick Start
 
-### Windows (PowerShell)
+### Windows — One-Command Local Test Environment (Recommended)
+
+Requires 64-bit **Python 3.12+** and Git. Automatically creates `.venv`, installs dependencies, downloads Godot 4.8-stable (win64) into `.tools\windows\`, reports your local GPU (`[HW]` vs `[SW]`), and runs the full Windows test suite (geometry tests, Windows-only Win32 checks, and the 78-frame Godot + Panda3D end-to-end check):
+
+```powershell
+git clone https://github.com/bkalaaa/universal-cross-game-portal-runtime.git
+cd universal-cross-game-portal-runtime
+
+# Run full local Windows setup + tests (bypasses PowerShell execution policy)
+.\run-local-windows.bat
+
+# Or launch the playable interactive demo directly
+.\run-local-windows.bat -Play
+
+# Or use an existing local Godot 4 binary
+.\run-local-windows.bat -GodotPath "C:\Tools\Godot.exe"
+```
+
+### Windows — Manual Setup (PowerShell)
 
 ```powershell
 py -3.12 -m venv .venv
@@ -21,9 +39,8 @@ py -3.12 -m venv .venv
 ### Linux
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python relay.py --godot godot
+bash environments/linux/setup.sh
+bash environments/linux/run-tests.sh
 ```
 
 ### Controls
@@ -40,10 +57,11 @@ python test_geometry.py
 python relay.py --check
 ```
 
-## Documentation
+## Documentation & Agent Guardrails
 
 - [Original Handoff (v0.1)](docs/handoff-v0.1.md)
 - [Detailed Roadmap](ROADMAP.md)
 - [Visual System Design](docs/SYSTEM_DESIGN.md)
 - [Agent System Design Specification](docs/SYSTEM_DESIGN_AGENTS.md)
 - [Testing Environments (Windows & Linux)](environments/README.md)
+- [Always-On Agent Rules](AGENTS.md) & [End-of-Task Roadmap Sync Skill](.agents/skills/roadmap-sync/SKILL.md)

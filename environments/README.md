@@ -26,7 +26,25 @@ bash environments/linux/setup.sh
 bash environments/linux/run-tests.sh
 ```
 
-### Windows (PowerShell)
+### Windows (One-Command Local Test Environment — Recommended)
+
+From Command Prompt or PowerShell in the repo root (requires 64-bit Python 3.12+):
+
+```powershell
+# Full setup (venv + requirements + Godot 4.8 win64) + all Windows tests + relay.py --check
+.\run-local-windows.bat
+
+# Launch the interactive playable demo
+.\run-local-windows.bat -Play
+
+# Use an already-installed Godot 4 executable
+.\run-local-windows.bat -GodotPath "C:\Tools\Godot.exe"
+
+# Re-run tests only (skip setup)
+.\run-local-windows.bat -SkipSetup
+```
+
+Or run the underlying PowerShell scripts directly:
 
 ```powershell
 .\environments\windows\setup.ps1
