@@ -148,45 +148,71 @@ _GL_TEXTURE_WRAP_S = 0x2802
 _GL_TEXTURE_WRAP_T = 0x2803
 _GL_NEAREST = 0x2600
 _GL_CLAMP_TO_EDGE = 0x812F
+_GL_READ_FRAMEBUFFER = 0x8CA8
+_GL_READ_FRAMEBUFFER_BINDING = 0x8CAA
+_GL_PACK_ALIGNMENT = 0x0D05
+_GL_RGB = 0x1907
+_GL_UNSIGNED_BYTE = 0x1401
 
 
-def _resolve_external_bind_procs() -> tuple[Any, Any, Any]:
-    """Resolve glActiveTexture, glBindTexture, and glTexParameteri on the active GL context."""
+def _load_gl_proc(name: str, argtypes: list[Any], restype: Any = None) -> Any:
+    """Resolve an OpenGL entry point on the active context (Win32 or Linux)."""
     if sys.platform == "win32":
         opengl32 = ctypes.windll.opengl32
         get_proc = opengl32.wglGetProcAddress
         get_proc.argtypes = [ctypes.c_char_p]
         get_proc.restype = ctypes.c_void_p
         invalid_ptrs = {0, 1, 2, 3, (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1}
+        addr = int(get_proc(name.encode("ascii")) or 0)
+        if addr not in invalid_ptrs:
+            return ctypes.WINFUNCTYPE(restype, *argtypes)(addr)
+        fn = getattr(opengl32, name, None)
+        if fn is None:
+            raise RuntimeError(f"Required OpenGL entry point not available: {name}")
+        fn.argtypes = argtypes
+        fn.restype = restype
+        return fn
 
-        def _load(name: str, argtypes: list[Any]) -> Any:
-            addr = int(get_proc(name.encode("ascii")) or 0)
-            if addr not in invalid_ptrs:
-                return ctypes.WINFUNCTYPE(None, *argtypes)(addr)
-            fn = getattr(opengl32, name, None)
-            if fn is None:
-                raise RuntimeError(f"Required OpenGL entry point not available: {name}")
-            fn.argtypes = argtypes
-            fn.restype = None
-            return fn
-    else:
-        lib_name = ctypes.util.find_library("GL") or "libGL.so.1"
-        libgl = ctypes.CDLL(lib_name)
+    lib_name = ctypes.util.find_library("GL") or "libGL.so.1"
+    libgl = ctypes.CDLL(lib_name)
+    fn = getattr(libgl, name, None)
+    if fn is None:
+        raise RuntimeError(f"Required OpenGL entry point not available: {name}")
+    fn.argtypes = argtypes
+    fn.restype = restype
+    return fn
 
-        def _load(name: str, argtypes: list[Any]) -> Any:
-            fn = getattr(libgl, name, None)
-            if fn is None:
-                raise RuntimeError(f"Required OpenGL entry point not available: {name}")
-            fn.argtypes = argtypes
-            fn.restype = None
-            return fn
 
-    gl_active_texture = _load("glActiveTexture", [ctypes.c_uint32])
-    gl_bind_texture = _load("glBindTexture", [ctypes.c_uint32, ctypes.c_uint32])
-    gl_tex_parameter_i = _load(
+def _resolve_external_bind_procs() -> tuple[Any, Any, Any]:
+    """Resolve glActiveTexture, glBindTexture, and glTexParameteri on the active GL context."""
+    gl_active_texture = _load_gl_proc("glActiveTexture", [ctypes.c_uint32])
+    gl_bind_texture = _load_gl_proc("glBindTexture", [ctypes.c_uint32, ctypes.c_uint32])
+    gl_tex_parameter_i = _load_gl_proc(
         "glTexParameteri", [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
     )
     return gl_active_texture, gl_bind_texture, gl_tex_parameter_i
+
+
+def _resolve_fbo_read_procs() -> tuple[Any, Any, Any, Any]:
+    """Resolve GL entry points used only by debug verification FBO readback."""
+    gl_get_integerv = _load_gl_proc(
+        "glGetIntegerv", [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32)]
+    )
+    gl_bind_framebuffer = _load_gl_proc("glBindFramebuffer", [ctypes.c_uint32, ctypes.c_uint32])
+    gl_pixel_store_i = _load_gl_proc("glPixelStorei", [ctypes.c_uint32, ctypes.c_int32])
+    gl_read_pixels = _load_gl_proc(
+        "glReadPixels",
+        [
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ],
+    )
+    return gl_get_integerv, gl_bind_framebuffer, gl_pixel_store_i, gl_read_pixels
 
 
 class GpuShaderCompositor:
@@ -202,6 +228,7 @@ class GpuShaderCompositor:
         self.last_stats: dict[str, Any] = {}
         self._closed = False
         self._external_gl_procs: tuple[Any, Any, Any] | None = None
+        self._fbo_read_procs: tuple[Any, Any, Any, Any] | None = None
 
         self._ctx: Any = None
         self._prog: Any = None
@@ -364,47 +391,94 @@ class GpuShaderCompositor:
         tex_ids: dict[int, int],
         p: Player,
         bottom_up_by_side: dict[int, bool] | None = None,
+        cpu_images: dict[int, np.ndarray] | None = None,
+        z_local_m: np.ndarray | None = None,
+        z_portal_hit_m: np.ndarray | None = None,
+        depth_epsilon_m: float = 0.005,
     ) -> np.ndarray:
-        """Bind externally imported GL texture IDs on units 0/1 (zero CPU upload) and composite."""
+        """Composite external GL texture IDs and/or CPU-uploaded RGB8 arrays (mixed transport)."""
         if self._closed:
             raise RuntimeError("GpuShaderCompositor is closed")
 
         t0 = time.perf_counter_ns()
         active_side = int(p.side)
         remote_side = 1 - active_side
-        if active_side not in tex_ids or remote_side not in tex_ids:
-            raise KeyError(
-                f"tex_ids must contain active side {active_side} and remote side {remote_side}"
-            )
-        active_tex = int(tex_ids[active_side])
-        remote_tex = int(tex_ids[remote_side])
-        if active_tex <= 0 or remote_tex <= 0:
-            raise ValueError(
-                f"External GL texture IDs must be positive, got active={active_tex}, remote={remote_tex}"
-            )
+
+        ext_ids: dict[int, int] = {}
+        cpu_arrs: dict[int, np.ndarray] = {}
+        for side, label in ((active_side, "active"), (remote_side, "remote")):
+            if side in tex_ids:
+                tid = int(tex_ids[side])
+                if tid <= 0:
+                    raise ValueError(
+                        f"External GL texture ID for {label} side {side} must be positive, got {tid}"
+                    )
+                ext_ids[side] = tid
+            elif cpu_images is not None and side in cpu_images:
+                cpu_arrs[side] = self._prepare_upload(cpu_images[side])
+            else:
+                raise KeyError(
+                    f"Missing {label} side {side}: provide it in tex_ids or cpu_images"
+                )
+
+        depth_arr = (
+            self._prepare_depth_upload(z_local_m, "z_local_m")
+            if z_local_m is not None
+            else None
+        )
+        portal_z_arr = (
+            self._prepare_depth_upload(z_portal_hit_m, "z_portal_hit_m")
+            if (z_local_m is not None and z_portal_hit_m is not None)
+            else None
+        )
 
         active_bu = bool(bottom_up_by_side.get(active_side, False)) if bottom_up_by_side else False
         remote_bu = bool(bottom_up_by_side.get(remote_side, False)) if bottom_up_by_side else False
 
         with self._ctx:
-            if self._external_gl_procs is None:
-                self._external_gl_procs = _resolve_external_bind_procs()
-            gl_active_texture, gl_bind_texture, gl_tex_parameter_i = self._external_gl_procs
+            if active_side in cpu_arrs:
+                self._tex_active.write(cpu_arrs[active_side], alignment=1)
+            if remote_side in cpu_arrs:
+                self._tex_remote.write(cpu_arrs[remote_side], alignment=1)
+            if depth_arr is not None:
+                self._tex_depth.write(depth_arr, alignment=1)
+            if portal_z_arr is not None:
+                self._tex_portal_z.write(portal_z_arr, alignment=1)
 
+            gl_active_texture = gl_bind_texture = gl_tex_parameter_i = None
+            if ext_ids:
+                if self._external_gl_procs is None:
+                    self._external_gl_procs = _resolve_external_bind_procs()
+                gl_active_texture, gl_bind_texture, gl_tex_parameter_i = self._external_gl_procs
+
+            bound_external_units: list[int] = []
             try:
-                for unit, tex_id in ((0, active_tex), (1, remote_tex)):
-                    gl_active_texture(_GL_TEXTURE0 + unit)
-                    gl_bind_texture(_GL_TEXTURE_2D, tex_id)
-                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_NEAREST)
-                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_NEAREST)
-                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
-                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
+                for unit, side, internal_tex in (
+                    (0, active_side, self._tex_active),
+                    (1, remote_side, self._tex_remote),
+                ):
+                    if side in ext_ids:
+                        assert gl_active_texture is not None
+                        assert gl_bind_texture is not None
+                        assert gl_tex_parameter_i is not None
+                        gl_active_texture(_GL_TEXTURE0 + unit)
+                        gl_bind_texture(_GL_TEXTURE_2D, ext_ids[side])
+                        gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_NEAREST)
+                        gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_NEAREST)
+                        gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
+                        gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
+                        bound_external_units.append(unit)
+                    else:
+                        internal_tex.use(location=unit)
+
+                self._tex_depth.use(location=2)
+                self._tex_portal_z.use(location=3)
 
                 self._prog["u_active_bottom_up"].value = 1 if active_bu else 0
                 self._prog["u_remote_bottom_up"].value = 1 if remote_bu else 0
-                self._prog["u_has_depth"].value = 0
-                self._prog["u_has_portal_z"].value = 0
-                self._prog["u_depth_epsilon"].value = 0.005
+                self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
+                self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
+                self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
                 self._prog["u_px"].value = float(p.x)
                 self._prog["u_pz"].value = float(p.z)
                 self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
@@ -418,13 +492,32 @@ class GpuShaderCompositor:
                 out = np.empty((self.height, self.width, 3), dtype=np.uint8)
                 self._fbo.read_into(out, components=3, alignment=1)
             finally:
-                gl_active_texture(_GL_TEXTURE0 + 1)
-                gl_bind_texture(_GL_TEXTURE_2D, 0)
-                gl_active_texture(_GL_TEXTURE0)
-                gl_bind_texture(_GL_TEXTURE_2D, 0)
+                if bound_external_units:
+                    assert gl_active_texture is not None
+                    assert gl_bind_texture is not None
+                    for unit in reversed(bound_external_units):
+                        gl_active_texture(_GL_TEXTURE0 + unit)
+                        gl_bind_texture(_GL_TEXTURE_2D, 0)
         t_after_gpu = time.perf_counter_ns()
 
-        aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
+        if depth_arr is not None:
+            aperture, _ = mask(p, self.u, self.v)
+            if portal_z_arr is not None:
+                z_hit = portal_z_arr
+            else:
+                fwd = math.cos(p.yaw) - self.u * math.sin(p.yaw)
+                dist = p.z / np.maximum(fwd, 1e-9)
+                z_hit = np.broadcast_to(
+                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
+                    (self.height, self.width),
+                )
+            aperture_px = int(
+                np.count_nonzero(
+                    compute_visible_aperture(aperture, depth_arr, z_hit, depth_epsilon_m)
+                )
+            )
+        else:
+            aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
         self.last_stats = {
             "aperture_px": aperture_px,
             "aperture_frac": aperture_px / float(self.width * self.height),
@@ -432,6 +525,38 @@ class GpuShaderCompositor:
             "copy_blend_ms": 0.0,
             "facade_trim_ms": (t_after_gpu - t0) / 1e6,
         }
+        return out
+
+    def read_fbo_rgb(self, fbo_id: int) -> np.ndarray:
+        """Read RGB8 pixels from an FBO in this compositor's GL context (debug barcode only)."""
+        if self._closed:
+            raise RuntimeError("GpuShaderCompositor is closed")
+        out = np.empty((self.height, self.width, 3), dtype=np.uint8)
+        with self._ctx:
+            if self._fbo_read_procs is None:
+                self._fbo_read_procs = _resolve_fbo_read_procs()
+            gl_get_integerv, gl_bind_framebuffer, gl_pixel_store_i, gl_read_pixels = (
+                self._fbo_read_procs
+            )
+            prev_read = ctypes.c_int32(0)
+            gl_get_integerv(_GL_READ_FRAMEBUFFER_BINDING, ctypes.byref(prev_read))
+            prev_align = ctypes.c_int32(4)
+            gl_get_integerv(_GL_PACK_ALIGNMENT, ctypes.byref(prev_align))
+            try:
+                gl_bind_framebuffer(_GL_READ_FRAMEBUFFER, int(fbo_id))
+                gl_pixel_store_i(_GL_PACK_ALIGNMENT, 1)
+                gl_read_pixels(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    _GL_RGB,
+                    _GL_UNSIGNED_BYTE,
+                    out.ctypes.data_as(ctypes.c_void_p),
+                )
+            finally:
+                gl_pixel_store_i(_GL_PACK_ALIGNMENT, prev_align.value)
+                gl_bind_framebuffer(_GL_READ_FRAMEBUFFER, prev_read.value)
         return out
 
     def composite_with_stats(

@@ -2,7 +2,7 @@
 
 > **Status:** Living engineering roadmap anchored to [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) and commit `dd57c7f` (v0.1 baseline).  
 > **Revision:** v1.2 (incorporates Vision/Scope, Protocol/Architecture, Systems/Graphics audit fixes, and modular capability-trait & drop-in adapter plugin architecture — ADR-015).  
-> **Current Phase:** Phase 1 **Complete** → Phase 2 **Active** (`W2.1`/`W2.5` complete; `W2.2`–`W2.4` plumbing & `v0.2` adapters landed; RTX 3060 Ti Step 2A/2B HW interop soak next)  
+> **Current Phase:** Phase 1 **Complete** → Phase 2 **Active** (`W2.1`–`W2.5` + Step 2A Panda3D Win32 producer/host consumer & verification harness complete; gated on (1) RTX 3060 Ti `-VerifyPhase2` HW run and (2) Step 2B Godot 4.8 C++ GDExtension `.dll` build on Windows MSVC)  
 > **Target Platform:** **Windows (RTX 3060 Ti priority)**; **Linux** supported for cross-platform engines and CI.
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **0** | Prove the illusion | **Complete** | Two separate engines, live doorway, round-trip crossing & persistent scores | `relay.py`, `moon.py`, `sun/`, `adapters.json`, `test_geometry.py` |
 | **1** | Windows performance baseline | **Complete** | `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` baseline (`e2e` p50 `38.707 ms`, CPU compositing `82.9%`, all 6 GL interop exts present) | Dynamic resolution args, non-blocking recv, CSVs, [`docs/phase1-decision-memo.md`](docs/phase1-decision-memo.md) |
-| **2** | Keep frames on the GPU | **Active** (`W2.1` complete; `W2.2`/`W2.3` in progress) | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU shader compositor, ring FSM, Step 2A `moon` → Step 2B `sun`, barcode test |
+| **2** | Keep frames on the GPU | **Active** (`W2.1`–`W2.5` + Step 2A complete; HW/MSVC gates left) | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU shader compositor, ring FSM, Step 2A `moon` + `-VerifyPhase2` harness complete (RTX 3060 Ti run & Step 2B `sun` GDExtension `.dll` remaining), barcode test |
 | **3** | Make the doorway convincing | **In progress** (core math, live `R32_SFLOAT` depth, pitch & clip-plane wiring landed) | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
 | **4A** | Prove the adapter model (pairs) | **In progress** (Protocol `v1.0.0`, JSON Schemas, SDK template, LH-basis mock & conformance harness landed) | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
 | **4B** | Three-world uninterrupted trip | **In progress** (`relay/graph.py` N-node graph, depth-1 `skip_render` culling & 3-process RH+LH CPU trip landed) | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
@@ -276,7 +276,7 @@ E2E critical path = dispatch + max(sun_pipeline, moon_pipeline) + ipc_overhead +
 > 2. **`skip_render` optimization** when `aperture_px == 0` (targets `hidden` vs `fullscreen = 0.95x`; keeps simulation ticking).
 > 3. **Zero-copy GPU interop (`W2.2`/`W2.4`):** Step 2A targets `moon` (Panda3D) via `GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32` (all 6 Windows GL interop extensions confirmed present on Driver `595.71` → **`shm_staging` contingency formally NOT needed**), followed by Step 2B `sun` (Godot 4.8 `forward_plus`).
 >
-> **Workstream status:** `W2.1` **Complete** · `W2.2`/`W2.3` **Core Complete** (`ring.py`, `gpu_win32.py`, `gpu_linux.py`, `moderngl` GLSL 330 shader compositor, `--compositor {auto,gpu,cpu}`, `skip_render`) · `W2.4` **In Progress** (`moon.py` + `sun/world.gd` Protocol `v0.2` + `tools/probe_win32_gl_interop.py` landed; live RTX 3060 Ti zero-copy GL/GDExtension blit next) · `W2.5` **Complete** (`barcode.py` 16-bit tearing/stale detector + `--barcode-sweep`).
+> **Workstream status:** `W2.1` **Complete** · `W2.2` **Complete** (`ring.py`, `d3d12_ring.py`, `win32_gl_interop.py`, `gpu_win32.py`, `gpu_linux.py`) · `W2.3` **Complete** (`moderngl` GLSL 330 shader compositor with mixed CPU + external GL texture composition, `--compositor {auto,gpu,cpu}`, `skip_render`, `--dump-frame`) · `W2.4` **Step 2A Complete** (`moon.py` Win32 zero-copy GL producer, `Session` host consumer + bounded watchdog/quarantine, `tools/probe_win32_gl_interop.py`, `tools/verify_phase2_step2a_win32.py`, `run-local-windows.bat -VerifyPhase2` landed; remaining gated items: (1) RTX 3060 Ti `-VerifyPhase2` hardware run, (2) Step 2B Godot 4.8 C++ GDExtension `.dll` build on Windows MSVC) · `W2.5` **Complete** (`barcode.py` 16-bit tearing/stale detector + `--barcode-sweep` + pure-GPU scissor barcode stamping).
 
 ### Goal
 

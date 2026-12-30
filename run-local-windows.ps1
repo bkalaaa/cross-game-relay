@@ -23,11 +23,15 @@
 .EXAMPLE
   .\run-local-windows.ps1 -Bench -Width 640 -Height 360 -Compositor gpu
   Runs benchmark (uncapped by default; pass -Capped for 60 FPS cap) with the GPU shader compositor into artifacts\phase2 (or -OutDir), validates bench_frames.csv, and writes summary.md.
+.EXAMPLE
+  .\run-local-windows.ps1 -VerifyPhase2
+  Runs the 5-gate Phase 2 Step 2A RTX 3060 Ti verification runner (tools\verify_phase2_step2a_win32.py).
 #>
 param(
     [string]$GodotPath = "",
     [switch]$Play,
     [switch]$Bench,
+    [switch]$VerifyPhase2,
     [ValidateSet("auto", "gpu", "cpu")]
     [string]$Compositor = "cpu",
     [string]$OutDir = "",
@@ -138,6 +142,16 @@ if ($Bench) {
 
     Write-Host "[windows-local] Analyzing $CsvPath..." -ForegroundColor Cyan
     & $PythonExe (Join-Path $RootDir "analyze_bench.py") $CsvPath
+    exit $LASTEXITCODE
+}
+
+if ($VerifyPhase2) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
+    $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-phase2-step2a" }
+    Write-Host "[windows-local] Running Phase 2 Step 2A verification (${Width}x${Height}, out=$VerifyOutDir)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "tools\verify_phase2_step2a_win32.py") --godot $GodotExe --width $Width --height $Height --out-dir $VerifyOutDir
     exit $LASTEXITCODE
 }
 

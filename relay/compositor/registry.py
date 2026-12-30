@@ -12,12 +12,19 @@ from relay.transport.registry import CPU_TRANSPORT
 
 CompositorBackend = Union[CpuRgbCompositor, GpuShaderCompositor]
 
+GPU_WIN32_TRANSPORT = "gpu_win32_nt"
 _REGISTERED_TRANSPORTS = frozenset({CPU_TRANSPORT})
 VALID_COMPOSITOR_MODES = frozenset({"auto", "gpu", "cpu"})
 
 
-def registered_compositor_transports() -> frozenset[str]:
+def registered_compositor_transports(
+    *,
+    compositor_mode: str = "cpu",
+    win32_gpu_enabled: bool = False,
+) -> frozenset[str]:
     """Return transport trait IDs that have an active compositor backend."""
+    if compositor_mode in ("gpu", "auto") and win32_gpu_enabled:
+        return frozenset({CPU_TRANSPORT, GPU_WIN32_TRANSPORT})
     return _REGISTERED_TRANSPORTS
 
 
@@ -49,6 +56,15 @@ def select_compositor(
             return GpuShaderCompositor(width=width, height=height)
         except Exception:
             return CpuRgbCompositor(width=width, height=height)
+
+    if transport == GPU_WIN32_TRANSPORT and compositor_mode in ("gpu", "auto"):
+        try:
+            return GpuShaderCompositor(width=width, height=height)
+        except Exception as exc:
+            raise ProtocolError(
+                ERR_FORMAT_UNSUPPORTED,
+                f"GPU shader compositor unavailable for transport {transport!r}: {exc}",
+            ) from exc
 
     raise ProtocolError(
         ERR_FORMAT_UNSUPPORTED,

@@ -107,6 +107,14 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python -m unittest tests/test_phase2_win32_interop.py -v
 
+      - name: Run Phase 2 Step 2A zero-copy producer & host consumer tests [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python -m unittest tests/test_phase2_step2a.py -v
+
       - name: Run systematic portal verification unit tests
         run: python -m unittest tests/test_portal_verification_unit.py -v
 

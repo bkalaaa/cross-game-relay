@@ -89,6 +89,10 @@ class Session(_CoreSession):
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
         request_depth: bool = False,
+        gpu_ring_factory: Any = None,
+        host_gl_ring_factory: Any = None,
+        gpu_watchdog_timeout_ms: float = 100.0,
+        platform_name: str | None = None,
     ) -> None:
         super().__init__(
             width=width,
@@ -104,6 +108,10 @@ class Session(_CoreSession):
             host_adapter_luid=host_adapter_luid,
             host_device_uuid=host_device_uuid,
             request_depth=request_depth,
+            gpu_ring_factory=gpu_ring_factory,
+            host_gl_ring_factory=host_gl_ring_factory,
+            gpu_watchdog_timeout_ms=gpu_watchdog_timeout_ms,
+            platform_name=platform_name,
         )
 
     def launch(
@@ -472,7 +480,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
     csv_path = out_dir / "bench_frames.csv"
     protocol = getattr(args, "protocol", "v0.1")
     transport = getattr(args, "transport", "cpu")
-    compositor = getattr(args, "compositor", "cpu")
+    raw_compositor = getattr(args, "compositor", None)
+    compositor = raw_compositor if raw_compositor is not None else ("gpu" if transport == "gpu" else "cpu")
     skip_hidden_render = bool(getattr(args, "skip_hidden_render", False))
     debug_barcode = bool(getattr(args, "debug_frame_barcode", False))
     dump_frame = _parse_dump_frame(getattr(args, "dump_frame", None))
@@ -605,8 +614,8 @@ def main() -> None:
     parser.add_argument(
         "--compositor",
         choices=["auto", "gpu", "cpu"],
-        default="cpu",
-        help="Compositor backend (default: cpu for deterministic --check)",
+        default=None,
+        help="Compositor backend (default: gpu when --transport gpu, else cpu for deterministic --check)",
     )
     parser.add_argument(
         "--skip-hidden-render",
@@ -644,6 +653,11 @@ def main() -> None:
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--renderer-kind", choices=["auto", "hardware", "software", "mixed"], default="auto")
     args = parser.parse_args()
+    args.compositor = (
+        args.compositor
+        if args.compositor is not None
+        else ("gpu" if args.transport == "gpu" else "cpu")
+    )
 
     try:
         dump_frame = _parse_dump_frame(args.dump_frame)

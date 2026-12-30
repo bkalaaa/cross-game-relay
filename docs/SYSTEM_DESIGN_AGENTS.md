@@ -128,6 +128,8 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
 | `hello` | Adapter → Host | `protocol_version`, `adapter_id`, `token`, `pid`, `engine: {name, version}`, `capabilities`, `theme` | Auth + capability advertisement. Reject duplicate `adapter_id` (`ERR_DUPLICATE_ID`). |
 | `hello_ack` | Host → Adapter | `protocol_version`, `accepted`, `selected_transport`, `selected_features`, `error_code?` | Version check + negotiated common denominator. |
 | `surface_init` / `configure_portal` | Host → Adapter | `portal_id`, `local_transform`, `width_m`, `height_m`, `clip_mode`, `surfaces[]` (`SharedSurfaceDesc`) | Registers portal geometry + host-allocated GPU surface rings. |
+| `surface_ack` | Adapter → Host | `surface_id`, `ok`, `error?` | Acknowledges import (and handle close) of a `surface_init` ring; `ok=false` triggers `auto` CPU fallback or `gpu` strict error. |
+| `surface_teardown` | Host → Adapter | `surface_id`, `reason?` | Directs adapter to release imported GPU ring resources cleanly (e.g., on fallback, quarantine, or shutdown). |
 | `frame_req` | Host → Adapter | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera`, `oblique_clip_plane?`, `surface_slot?` | Tick simulation always; render view unless `skip_render == true`. |
 | `frame_resp` *(or `frame_commit`)* | Adapter → Host | `frame_id`, `status`, `surface_slot?`, `fence_value?`, `hud_kv`, `events[]`, `telemetry?`, `inline_planes?` | Commits GPU slot (ONLY after GPU submit + flush!) OR delivers inline CPU planes. |
 | `slot_release` | Host → Adapter | `surface_id`, `slot`, `release_fence_value` | Sent immediately after compositor GPU submit; permits GPU-side reuse of slot. |

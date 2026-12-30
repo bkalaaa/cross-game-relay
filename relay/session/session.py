@@ -11,12 +11,16 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 from relay.compositor.gpu_compositor import GpuShaderCompositor
-from relay.compositor.registry import registered_compositor_transports, select_compositor
+from relay.compositor.registry import (
+    GPU_WIN32_TRANSPORT,
+    registered_compositor_transports,
+    select_compositor,
+)
 from relay.portal.geometry import H, W, Player, count_aperture_pixels
 from relay.session.handshake import negotiate_hello, resolve_adapter_command
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
@@ -27,9 +31,11 @@ from relay.transport.barcode import (
 )
 from relay.transport.framing import (
     ERR_FORMAT_UNSUPPORTED,
+    ERR_HANDLE_IMPORT,
     FrameChannel,
     ProtocolError,
 )
+from relay.transport.gpu_win32 import query_dxgi_primary_adapter_luid
 from relay.transport.registry import CPU_TRANSPORT
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +66,10 @@ class Session:
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
         request_depth: bool = False,
+        gpu_ring_factory: Callable[[int, int, int], Any] | None = None,
+        host_gl_ring_factory: Callable[[], Any] | None = None,
+        gpu_watchdog_timeout_ms: float = 100.0,
+        platform_name: str | None = None,
     ) -> None:
         if protocol not in ("v0.1", "v0.2", "v1.0"):
             raise ValueError(
@@ -69,6 +79,14 @@ class Session:
             raise ValueError(f"Unsupported transport {transport!r}; expected 'auto', 'gpu', or 'cpu'")
         if compositor not in ("auto", "gpu", "cpu"):
             raise ValueError(f"Unsupported compositor {compositor!r}; expected 'auto', 'gpu', or 'cpu'")
+        if (
+            isinstance(gpu_watchdog_timeout_ms, bool)
+            or not math.isfinite(gpu_watchdog_timeout_ms)
+            or not (0.0 < float(gpu_watchdog_timeout_ms) <= 2000.0)
+        ):
+            raise ValueError(
+                f"gpu_watchdog_timeout_ms must be finite and in (0, 2000.0], got {gpu_watchdog_timeout_ms!r}"
+            )
 
         self.width = int(width)
         self.height = int(height)
@@ -90,6 +108,10 @@ class Session:
         self.host_adapter_luid = host_adapter_luid
         self.host_device_uuid = host_device_uuid
         self.request_depth = bool(request_depth)
+        self._gpu_ring_factory = gpu_ring_factory
+        self._host_gl_ring_factory = host_gl_ring_factory
+        self.gpu_watchdog_timeout_ms = float(gpu_watchdog_timeout_ms)
+        self._platform_name = platform_name
 
         self.compositor = select_compositor(
             CPU_TRANSPORT,
@@ -99,6 +121,17 @@ class Session:
         )
         self.u = self.compositor.u
         self.v = self.compositor.v
+        self._win32_gpu_enabled = (
+            isinstance(self.compositor, GpuShaderCompositor)
+            and self.requested_transport in ("gpu", "auto")
+            and (self._gpu_ring_factory is not None or sys.platform == "win32")
+        )
+        if (
+            self.host_adapter_luid is None
+            and self._win32_gpu_enabled
+            and sys.platform == "win32"
+        ):
+            self.host_adapter_luid = query_dxgi_primary_adapter_luid()
 
         log_dir = (self.out_dir / "logs") if self.out_dir is not None else None
         self.supervisor = ProcessSupervisor(log_dir=log_dir)
@@ -106,6 +139,13 @@ class Session:
         self.channels: dict[int, FrameChannel] = {}
         self.negotiated: dict[int, dict[str, Any]] = {}
         self.hud_kv: dict[int, dict[str, Any]] = {}
+        self._gpu_surfaces: dict[int, dict[str, Any]] = {}
+        self._last_gpu_ready_slots: dict[int, tuple[int, int]] = {}
+        self._quarantined_sides: set[int] = set()
+        self._torndown_surface_ids: dict[int, set[str]] = {}
+        self.peer_states: dict[int, str] = {}
+        self.watchdog_timeouts: int = 0
+        self.last_watchdog_error: str = ""
         self._last_raw_frames: dict[int, bytes] = {}
         self._last_skipped_sides: set[int] = set()
         self.barcode_stats: dict[str, Any] = {
@@ -120,11 +160,81 @@ class Session:
         self._last_sim_t: float | None = None
 
     def _is_bottom_up(self, side: int) -> bool:
-        if self.protocol in ("v0.2", "v1.0"):
+        if self.protocol in ("v0.2", "v1.0") and side in self.negotiated:
             origin = self.negotiated[side]["selected_features"].get("origin")
             if origin in ("top_left", "bottom_left"):
                 return origin == "bottom_left"
         return bool(self.adapters[side].get("bottom_up", False))
+
+    def _default_gpu_ring_factory(self, width: int, height: int, slot_count: int) -> Any:
+        from relay.transport.d3d12_ring import D3D12SharedRing
+
+        return D3D12SharedRing(
+            width,
+            height,
+            slot_count=slot_count,
+            frame_timeout_ms=self.gpu_watchdog_timeout_ms,
+        )
+
+    def _default_host_gl_ring_factory(self) -> Any:
+        from relay.transport.win32_gl_interop import Win32GLSharedRing
+
+        return Win32GLSharedRing()
+
+    def _close_gl_ring(self, gl_ring: Any) -> None:
+        if gl_ring is None:
+            return
+        ctx = getattr(self.compositor, "_ctx", None)
+        if ctx is not None and not getattr(self.compositor, "_closed", False):
+            try:
+                with ctx:
+                    gl_ring.close()
+                return
+            except Exception:
+                pass
+        try:
+            gl_ring.close()
+        except Exception:
+            pass
+
+    def _teardown_gpu_surface(
+        self,
+        side: int,
+        *,
+        quarantine_slot: int | None = None,
+        reason: str = "",
+        mark_sealed: bool = True,
+    ) -> None:
+        surf_info = self._gpu_surfaces.get(side)
+        if surf_info is None:
+            if mark_sealed:
+                self._quarantined_sides.add(side)
+                self.peer_states[side] = "SEALED_FALLBACK"
+            return
+        if quarantine_slot is not None:
+            try:
+                surf_info["channel"].quarantine(quarantine_slot)
+            except Exception:
+                pass
+        surf_info["quarantined"] = True
+        if mark_sealed:
+            self._quarantined_sides.add(side)
+            self.peer_states[side] = "SEALED_FALLBACK"
+        if reason:
+            self.last_watchdog_error = reason
+            print(f"[relay] {reason}", file=sys.stderr)
+        if surf_info.get("torn_down"):
+            return
+        surf_info["torn_down"] = True
+        self._close_gl_ring(surf_info.get("gl_ring"))
+        try:
+            surf_info["channel"].teardown()
+        except Exception:
+            pass
+        try:
+            surf_info["d3d_ring"].close()
+        except Exception:
+            pass
 
     def launch(
         self,
@@ -249,6 +359,10 @@ class Session:
                             channel.close()
                             continue
 
+                        avail_compositors = registered_compositor_transports(
+                            compositor_mode=self.requested_compositor,
+                            win32_gpu_enabled=self._win32_gpu_enabled,
+                        )
                         ack = negotiate_hello(
                             msg,
                             expected_token=token,
@@ -257,22 +371,212 @@ class Session:
                             requested_transport=self.requested_transport,
                             host_adapter_luid=self.host_adapter_luid,
                             host_device_uuid=self.host_device_uuid,
-                            available_compositors=registered_compositor_transports(),
+                            platform_name=self._platform_name,
+                            available_compositors=avail_compositors,
                         )
+
+                        adapter_id = msg.get("adapter_id", "")
+                        gpu_surface_pending: dict[str, Any] | None = None
+                        child_surface_init: dict[str, Any] | None = None
+                        if ack["accepted"] and ack["selected_transport"] == GPU_WIN32_TRANSPORT:
+                            surface_id = f"{adapter_id}_color"
+                            origin = ack["selected_features"].get("origin", "top_left")
+                            d3d_ring = None
+                            win32_channel = None
+                            gl_ring = None
+                            try:
+                                ring_factory = self._gpu_ring_factory or self._default_gpu_ring_factory
+                                gl_ring_factory = (
+                                    self._host_gl_ring_factory or self._default_host_gl_ring_factory
+                                )
+                                d3d_ring = ring_factory(self.width, self.height, 3)
+                                win32_channel = d3d_ring.to_win32_channel(
+                                    surface_id=surface_id,
+                                    origin=origin,
+                                )
+                                # Capture host handles BEFORE export_to_child replaces self.ring with child handles.
+                                host_desc = win32_channel.surface_init_message()
+                                gl_ring = gl_ring_factory()
+                                ctx = getattr(self.compositor, "_ctx", None)
+                                if ctx is not None:
+                                    with ctx:
+                                        gl_ring.import_from_surface_init(
+                                            host_desc,
+                                            close_handles_after_import=False,
+                                        )
+                                else:
+                                    gl_ring.import_from_surface_init(
+                                        host_desc,
+                                        close_handles_after_import=False,
+                                    )
+                                child_pid = int(msg.get("pid", 0))
+                                child_surface_init = win32_channel.export_to_child(child_pid)
+                                win32_channel.close_host_handles()
+                                gpu_surface_pending = {
+                                    "d3d_ring": d3d_ring,
+                                    "channel": win32_channel,
+                                    "gl_ring": gl_ring,
+                                    "surface_id": surface_id,
+                                    "origin": origin,
+                                    "last_fence_value": 0,
+                                    "quarantined": False,
+                                    "torn_down": False,
+                                }
+                            except Exception as exc:
+                                self._close_gl_ring(gl_ring)
+                                if win32_channel is not None:
+                                    try:
+                                        win32_channel.teardown()
+                                    except Exception:
+                                        pass
+                                if d3d_ring is not None:
+                                    try:
+                                        d3d_ring.close()
+                                    except Exception:
+                                        pass
+                                if self.requested_transport == "auto":
+                                    print(
+                                        f"[relay] GPU surface setup failed for adapter {adapter_id!r}; "
+                                        f"falling back to {CPU_TRANSPORT}: {exc}",
+                                        file=sys.stderr,
+                                    )
+                                    ack = dict(ack)
+                                    ack["selected_transport"] = CPU_TRANSPORT
+                                    ack["selected_sync_kind"] = None
+                                    ack["fallback_reason"] = "surface_init_failed"
+                                    ack["detail"] = str(exc)
+                                else:
+                                    reject_ack = {
+                                        "type": "hello_ack",
+                                        "protocol_version": ack["protocol_version"],
+                                        "accepted": False,
+                                        "selected_transport": None,
+                                        "selected_sync_kind": None,
+                                        "selected_features": {},
+                                        "error_code": ERR_HANDLE_IMPORT,
+                                        "detail": str(exc),
+                                    }
+                                    try:
+                                        channel.send_frame(reject_ack, timeout_s=1.0)
+                                    except Exception:
+                                        pass
+                                    channel.close()
+                                    raise RuntimeError(
+                                        f"GPU surface init failed for adapter {adapter_id!r}: {exc}"
+                                    ) from exc
+
                         try:
                             channel.send_frame(ack, timeout_s=5.0)
                         except Exception:
+                            if gpu_surface_pending is not None:
+                                self._close_gl_ring(gpu_surface_pending.get("gl_ring"))
+                                try:
+                                    gpu_surface_pending["channel"].teardown()
+                                except Exception:
+                                    pass
+                                try:
+                                    gpu_surface_pending["d3d_ring"].close()
+                                except Exception:
+                                    pass
                             channel.close()
                             continue
                         if not ack["accepted"]:
                             channel.close()
+                            if self.requested_transport == "gpu":
+                                raise RuntimeError(
+                                    f"Adapter {adapter_id!r} rejected in gpu transport mode: "
+                                    f"{ack.get('detail', ack.get('error_code'))}"
+                                )
                             continue
 
-                        adapter_id = msg["adapter_id"]
                         side = names.index(adapter_id)
+                        if gpu_surface_pending is not None and child_surface_init is not None:
+                            surface_id = gpu_surface_pending["surface_id"]
+                            try:
+                                channel.send_frame(child_surface_init, timeout_s=5.0)
+                                ack_deadline = time.monotonic() + 5.0
+                                surface_ack: dict[str, Any] | None = None
+                                while surface_ack is None:
+                                    dead = self.supervisor.check_alive()
+                                    if dead is not None:
+                                        dead_idx, dead_rc = dead
+                                        raise RuntimeError(
+                                            f"Adapter '{self.adapters[dead_idx]['id']}' exited while "
+                                            f"awaiting surface_ack (rc={dead_rc})"
+                                        )
+                                    rem = ack_deadline - time.monotonic()
+                                    if rem <= 0:
+                                        raise TimeoutError(
+                                            f"Timed out waiting for surface_ack on {surface_id!r}"
+                                        )
+                                    try:
+                                        resp_msg, _ = channel.recv_frame(timeout_s=min(0.25, rem))
+                                    except TimeoutError:
+                                        continue
+                                    if resp_msg.get("type") == "heartbeat":
+                                        channel.send_frame(
+                                            {
+                                                "type": "heartbeat_ack",
+                                                "seq": resp_msg.get("seq", 0),
+                                                "monotonic_ms": int(time.monotonic() * 1000),
+                                            },
+                                            timeout_s=1.0,
+                                        )
+                                        continue
+                                    surface_ack = resp_msg
+                                if (
+                                    surface_ack.get("type") != "surface_ack"
+                                    or surface_ack.get("surface_id") != surface_id
+                                    or surface_ack.get("ok") is not True
+                                ):
+                                    err_detail = surface_ack.get("error", surface_ack)
+                                    raise RuntimeError(
+                                        f"surface_ack failed for {surface_id!r}: {err_detail}"
+                                    )
+                            except Exception as exc:
+                                self._torndown_surface_ids.setdefault(side, set()).add(surface_id)
+                                self._close_gl_ring(gpu_surface_pending.get("gl_ring"))
+                                try:
+                                    gpu_surface_pending["channel"].teardown()
+                                except Exception:
+                                    pass
+                                try:
+                                    gpu_surface_pending["d3d_ring"].close()
+                                except Exception:
+                                    pass
+                                try:
+                                    channel.send_frame(
+                                        {
+                                            "type": "surface_teardown",
+                                            "surface_id": surface_id,
+                                        },
+                                        timeout_s=1.0,
+                                    )
+                                except Exception:
+                                    pass
+                                if self.requested_transport == "auto":
+                                    print(
+                                        f"[relay] GPU surface_ack failed for adapter {adapter_id!r}; "
+                                        f"falling back to {CPU_TRANSPORT}: {exc}",
+                                        file=sys.stderr,
+                                    )
+                                    ack = dict(ack)
+                                    ack["selected_transport"] = CPU_TRANSPORT
+                                    ack["selected_sync_kind"] = None
+                                    ack["fallback_reason"] = "surface_init_failed"
+                                    ack["detail"] = str(exc)
+                                else:
+                                    channel.close()
+                                    raise RuntimeError(
+                                        f"GPU surface_ack failed for adapter {adapter_id!r}: {exc}"
+                                    ) from exc
+                            else:
+                                self._gpu_surfaces[side] = gpu_surface_pending
+
                         connected_ids.add(adapter_id)
                         self.channels[side] = channel
                         self.negotiated[side] = ack
+                        self.peer_states[side] = "ACTIVE"
         except BaseException:
             self.close()
             raise
@@ -383,6 +687,7 @@ class Session:
         self,
         timeout_s: float = 10.0,
         expected_skip_sides: set[int] | None = None,
+        pending_gpu_slots: dict[int, int] | None = None,
     ) -> tuple[
         dict[int, bytes],
         dict[int, np.ndarray],
@@ -395,7 +700,9 @@ class Session:
         expected_bytes = self.width * self.height * 3
         expected_depth_bytes = self.width * self.height * 4
         skip_sides = expected_skip_sides if expected_skip_sides is not None else set()
+        gpu_pending = pending_gpu_slots if pending_gpu_slots is not None else {}
         actual_skipped_sides: set[int] = set()
+        gpu_ready_slots: dict[int, tuple[int, int]] = {}
         raw_frames: dict[int, bytes] = {}
         depth_frames: dict[int, np.ndarray] = {}
         bytes_rx_by_side: dict[int, int] = {}
@@ -405,13 +712,88 @@ class Session:
         t_second: int | None = None
         straggler_side = 0
 
+        expected_sides = set(self.channels.keys()) | set(self._quarantined_sides)
+        for qside in self._quarantined_sides:
+            fallback = self._last_raw_frames.get(qside)
+            raw_frames[qside] = fallback if fallback is not None else bytes(expected_bytes)
+            bytes_rx_by_side[qside] = 0
+            adapter_tel[qside] = {}
+
+        def _fallback_gpu_side(
+            sel_obj: selectors.BaseSelector,
+            fside: int,
+            *,
+            reason: str,
+            is_timeout: bool = False,
+        ) -> None:
+            nonlocal t_first, t_second, straggler_side
+            if is_timeout:
+                self.watchdog_timeouts += 1
+            ch = self.channels.get(fside)
+            if ch is not None:
+                try:
+                    sel_obj.unregister(ch.sock)
+                except Exception:
+                    pass
+            slot_to_quarantine = gpu_pending.pop(fside, None)
+            self._teardown_gpu_surface(
+                fside,
+                quarantine_slot=slot_to_quarantine,
+                reason=reason,
+            )
+            popped = self.channels.pop(fside, None)
+            if popped is not None:
+                popped.close()
+            fallback = self._last_raw_frames.get(fside)
+            raw_frames[fside] = fallback if fallback is not None else bytes(expected_bytes)
+            bytes_rx_by_side[fside] = 0
+            adapter_tel[fside] = {}
+            now_ns = time.perf_counter_ns()
+            if t_first is None:
+                t_first = now_ns
+                straggler_side = fside
+            else:
+                t_second = now_ns
+                straggler_side = fside
+
+        def _extract_inline_depth(
+            side: int,
+            inline_meta: list[dict[str, Any]],
+            planes: list[bytes],
+        ) -> bytes | None:
+            depth_payload: bytes | None = None
+            for entry, payload in zip(inline_meta, planes):
+                if entry.get("plane") == "depth" and depth_payload is None:
+                    if entry.get("format") != "R32_SFLOAT":
+                        raise ProtocolError(
+                            ERR_FORMAT_UNSUPPORTED,
+                            f"Expected R32_SFLOAT inline depth plane, got {entry.get('format')!r}",
+                        )
+                    if (
+                        entry.get("byte_len") != expected_depth_bytes
+                        or len(payload) != expected_depth_bytes
+                    ):
+                        raise ProtocolError(
+                            ERR_FORMAT_UNSUPPORTED,
+                            f"Depth plane byte count mismatch from side {side}: "
+                            f"got {len(payload)}, expected {expected_depth_bytes}",
+                        )
+                    depth_payload = payload
+            return depth_payload
+
+        gpu_deadlines = {
+            side: time.monotonic() + (self.gpu_watchdog_timeout_ms / 1000.0)
+            for side in gpu_pending
+            if side in self.channels
+        }
+
         sel = selectors.DefaultSelector()
         try:
             for side, channel in self.channels.items():
                 sel.register(channel.sock, selectors.EVENT_READ, data=side)
 
             deadline = time.monotonic() + timeout_s
-            while len(raw_frames) < len(self.channels):
+            while len(raw_frames) < len(expected_sides):
                 progressed = False
                 for side in list(self.channels.keys()):
                     if side in raw_frames:
@@ -434,10 +816,21 @@ class Session:
                         )
                         continue
                     if mtype == "error":
+                        if side in gpu_pending:
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=f"Adapter side {side} reported error: {msg.get('detail')}",
+                            )
+                            continue
                         raise ProtocolError(
                             int(msg.get("code", ERR_FORMAT_UNSUPPORTED)),
                             str(msg.get("detail", "Adapter reported error")),
                         )
+                    if mtype == "surface_ack":
+                        ack_sid = str(msg.get("surface_id", ""))
+                        if ack_sid and ack_sid in self._torndown_surface_ids.get(side, set()):
+                            continue
                     if mtype != "frame_resp":
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
@@ -457,6 +850,7 @@ class Session:
                             f"Future frame_id {frame_id} from side {side} (expected {self.serial})"
                         )
                     status = msg.get("status", "ok")
+                    depth_payload: bytes | None = None
                     if status == "skipped":
                         if side not in skip_sides:
                             raise RuntimeError(
@@ -467,13 +861,106 @@ class Session:
                         color_payload = self._last_raw_frames.get(side)
                         if color_payload is None:
                             color_payload = bytes(expected_bytes)
-                        depth_payload = None
                     elif status != "ok":
+                        if side in gpu_pending:
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=f"Adapter side {side} returned status {status!r}",
+                            )
+                            continue
                         raise RuntimeError(f"Adapter side {side} returned status {status!r}")
+                    elif (
+                        side in gpu_pending
+                        and "surface_slot" in msg
+                        and "fence_value" in msg
+                    ):
+                        surf_info = self._gpu_surfaces[side]
+                        slot_val = msg["surface_slot"]
+                        fence_val = msg["fence_value"]
+                        if isinstance(slot_val, bool) or not isinstance(slot_val, int):
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"Invalid surface_slot {slot_val!r} from side {side}",
+                            )
+                        if slot_val != gpu_pending[side]:
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"surface_slot mismatch from side {side}: "
+                                f"got {slot_val}, expected {gpu_pending[side]}",
+                            )
+                        if (
+                            isinstance(fence_val, bool)
+                            or not isinstance(fence_val, int)
+                            or fence_val < 0
+                        ):
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"Invalid fence_value {fence_val!r} from side {side}",
+                            )
+                        msg_surface_id = msg.get("surface_id")
+                        if msg_surface_id is not None and str(msg_surface_id) != surf_info["surface_id"]:
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"surface_id mismatch from side {side}: "
+                                f"got {msg_surface_id!r}, expected {surf_info['surface_id']!r}",
+                            )
+                        inline_meta = msg.get("inline_planes") or []
+                        depth_payload = _extract_inline_depth(side, inline_meta, planes)
+
+                        ready = bool(
+                            surf_info["d3d_ring"].wait_fence_bounded(
+                                fence_val,
+                                timeout_ms=self.gpu_watchdog_timeout_ms,
+                            )
+                        )
+                        if not ready:
+                            try:
+                                surf_info["channel"].commit_and_begin_read(
+                                    slot_val,
+                                    frame_id,
+                                    fence_val,
+                                    fence_completed=False,
+                                )
+                            except TimeoutError:
+                                pass
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=(
+                                    f"GPU watchdog timeout on surface {surf_info['surface_id']!r} "
+                                    f"slot {slot_val} frame {frame_id} (fence {fence_val})"
+                                ),
+                                is_timeout=True,
+                            )
+                            continue
+                        try:
+                            accepted = surf_info["channel"].commit_and_begin_read(
+                                slot_val,
+                                frame_id,
+                                fence_val,
+                                fence_completed=True,
+                            )
+                        except TimeoutError as exc:
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=str(exc),
+                                is_timeout=True,
+                            )
+                            continue
+                        if not accepted:
+                            continue
+                        gpu_pending.pop(side, None)
+                        gpu_deadlines.pop(side, None)
+                        gpu_ready_slots[side] = (slot_val, fence_val)
+                        bytes_rx_by_side[side] = 0
+                        color_payload = self._last_raw_frames.get(side)
+                        if color_payload is None:
+                            color_payload = bytes(expected_bytes)
                     else:
                         inline_meta = msg.get("inline_planes") or []
                         color_payload = None
-                        depth_payload = None
                         for entry, payload in zip(inline_meta, planes):
                             plane_name = entry.get("plane")
                             if plane_name == "color" and color_payload is None:
@@ -483,22 +970,7 @@ class Session:
                                         f"Expected RGB8 inline color plane, got {entry.get('format')!r}",
                                     )
                                 color_payload = payload
-                            elif plane_name == "depth" and depth_payload is None:
-                                if entry.get("format") != "R32_SFLOAT":
-                                    raise ProtocolError(
-                                        ERR_FORMAT_UNSUPPORTED,
-                                        f"Expected R32_SFLOAT inline depth plane, got {entry.get('format')!r}",
-                                    )
-                                if (
-                                    entry.get("byte_len") != expected_depth_bytes
-                                    or len(payload) != expected_depth_bytes
-                                ):
-                                    raise ProtocolError(
-                                        ERR_FORMAT_UNSUPPORTED,
-                                        f"Depth plane byte count mismatch from side {side}: "
-                                        f"got {len(payload)}, expected {expected_depth_bytes}",
-                                    )
-                                depth_payload = payload
+                        depth_payload = _extract_inline_depth(side, inline_meta, planes)
                         if color_payload is None:
                             if side in skip_sides:
                                 actual_skipped_sides.add(side)
@@ -545,35 +1017,100 @@ class Session:
                     raw_frames[side] = color_payload
                     sel.unregister(channel.sock)
 
-                if len(raw_frames) == len(self.channels):
+                if len(raw_frames) == len(expected_sides):
                     break
                 if progressed:
                     continue
 
-                rem = deadline - time.monotonic()
+                now_mono = time.monotonic()
+                expired_gpu = [
+                    side
+                    for side, dl in list(gpu_deadlines.items())
+                    if side not in raw_frames and now_mono >= dl
+                ]
+                if expired_gpu:
+                    for gside in expired_gpu:
+                        gpu_deadlines.pop(gside, None)
+                        _fallback_gpu_side(
+                            sel,
+                            gside,
+                            reason=(
+                                f"GPU frame_resp watchdog timeout on side {gside} "
+                                f"frame {self.serial}"
+                            ),
+                            is_timeout=True,
+                        )
+                    continue
+
+                rem = deadline - now_mono
+                if gpu_deadlines:
+                    active_gpu_rem = min(
+                        dl - now_mono
+                        for s, dl in gpu_deadlines.items()
+                        if s not in raw_frames
+                    )
+                    rem = min(rem, max(0.0, active_gpu_rem))
                 if rem <= 0:
                     raise TimeoutError(f"Timed out waiting for frame {self.serial} from adapters")
-                events = sel.select(timeout=min(0.25, rem))
+                events = sel.select(timeout=min(0.05 if gpu_deadlines else 0.25, rem))
                 if not events:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
                         idx, rc = dead
+                        if idx in gpu_pending and idx not in raw_frames:
+                            gpu_deadlines.pop(idx, None)
+                            _fallback_gpu_side(
+                                sel,
+                                idx,
+                                reason=(
+                                    f"GPU adapter '{self.adapters[idx]['id']}' crashed mid-frame "
+                                    f"(rc={rc})"
+                                ),
+                            )
+                            continue
                         raise RuntimeError(
                             f"Adapter '{self.adapters[idx]['id']}' crashed mid-session (rc={rc})"
                         )
                     continue
                 for key, _ in events:
                     side = key.data
+                    if side in raw_frames or side not in self.channels:
+                        continue
                     try:
                         n = self.channels[side].recv_some(262144)
                     except (BlockingIOError, InterruptedError):
                         continue
+                    except OSError as exc:
+                        if side in gpu_pending:
+                            gpu_deadlines.pop(side, None)
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=(
+                                    f"GPU adapter side {side} ({self.adapters[side]['id']}) "
+                                    f"socket error mid-frame: {exc}"
+                                ),
+                            )
+                            continue
+                        raise
                     if n == 0:
+                        if side in gpu_pending:
+                            gpu_deadlines.pop(side, None)
+                            _fallback_gpu_side(
+                                sel,
+                                side,
+                                reason=(
+                                    f"GPU adapter side {side} ({self.adapters[side]['id']}) "
+                                    "disconnected mid-frame"
+                                ),
+                            )
+                            continue
                         raise RuntimeError(f"Adapter {side} ({self.adapters[side]['id']}) disconnected")
         finally:
             sel.close()
 
         self._last_skipped_sides = actual_skipped_sides
+        self._last_gpu_ready_slots = gpu_ready_slots
         t_first_ns = t_first if t_first is not None else t_start
         t_second_ns = t_second if t_second is not None else t_first_ns
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
@@ -651,8 +1188,10 @@ class Session:
             skip_hidden = aperture_est == 0
 
         depth_frames: dict[int, np.ndarray] = {}
+        pending_gpu_slots: dict[int, int] = {}
         if self.protocol == "v0.1":
             self._last_skipped_sides = set()
+            self._last_gpu_ready_slots = {}
             for side, sbuf in self.links.items():
                 req = dict(id=self.serial, t=t, **p.view(side))
                 if self.telemetry:
@@ -666,7 +1205,10 @@ class Session:
         else:
             expected_skip_sides: set[int] = set()
             pitch = float(getattr(p, "pitch", 0.0))
-            for side, channel in self.channels.items():
+            for side in list(self.channels.keys()):
+                if side in self._quarantined_sides:
+                    continue
+                channel = self.channels[side]
                 view = p.view(side)
                 skip_this_side = bool(skip_hidden and not view["active"])
                 if skip_this_side:
@@ -686,6 +1228,13 @@ class Session:
                         "pitch": pitch,
                     },
                 }
+                surf_info = self._gpu_surfaces.get(side)
+                slot_idx: int | None = None
+                if surf_info is not None and not surf_info.get("quarantined") and not skip_this_side:
+                    slot_idx = surf_info["channel"].begin_frame(self.serial)
+                    req["surface_id"] = surf_info["surface_id"]
+                    req["surface_slot"] = slot_idx
+                    pending_gpu_slots[side] = slot_idx
                 if self.request_depth:
                     req["request_depth"] = True
                 if side in validated_clip_planes:
@@ -694,7 +1243,21 @@ class Session:
                     req["telemetry"] = True
                 if self.debug_barcode:
                     req["debug_barcode"] = True
-                channel.send_frame(req)
+                try:
+                    channel.send_frame(req)
+                except OSError as exc:
+                    if surf_info is not None:
+                        pending_gpu_slots.pop(side, None)
+                        self._teardown_gpu_surface(
+                            side,
+                            quarantine_slot=slot_idx,
+                            reason=f"GPU frame_req send failed on side {side}: {exc}",
+                        )
+                        popped = self.channels.pop(side, None)
+                        if popped is not None:
+                            popped.close()
+                        continue
+                    raise
             t_after_dispatch = time.perf_counter_ns()
             (
                 raw_frames,
@@ -704,9 +1267,13 @@ class Session:
                 wait_second_ms,
                 straggler_id,
                 bytes_rx_total,
-            ) = self._receive_all_frames_v02(expected_skip_sides=expected_skip_sides)
+            ) = self._receive_all_frames_v02(
+                expected_skip_sides=expected_skip_sides,
+                pending_gpu_slots=pending_gpu_slots,
+            )
         t_after_recv = time.perf_counter_ns()
 
+        gpu_ready_slots = dict(self._last_gpu_ready_slots) if self.protocol != "v0.1" else {}
         images: dict[int, Any] = {}
         bottom_up_by_side: dict[int, bool] = {}
         barcode_this_frame: dict[int, dict[str, Any]] = {}
@@ -717,6 +1284,8 @@ class Session:
                 self.debug_barcode
                 and self.protocol in ("v0.2", "v1.0")
                 and side not in self._last_skipped_sides
+                and side not in gpu_ready_slots
+                and side not in self._quarantined_sides
             ):
                 arr = np.frombuffer(raw, np.uint8).reshape(self.height, self.width, 3)
                 if bottom_up:
@@ -729,11 +1298,63 @@ class Session:
                     self.barcode_stats["stale_frames"] += 1
                 self.barcode_stats["last_results"][side] = res
                 barcode_this_frame[side] = res
-            images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
+            if side not in gpu_ready_slots:
+                images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
 
         z_local_m = depth_frames.get(p.side)
-        if isinstance(self.compositor, GpuShaderCompositor):
+        if gpu_ready_slots and isinstance(self.compositor, GpuShaderCompositor):
+            ext_tex_ids: dict[int, int] = {}
+            release_plan: list[tuple[int, int, int]] = []
+            with self.compositor._ctx:
+                for side, (slot_idx, write_fence) in gpu_ready_slots.items():
+                    surf_info = self._gpu_surfaces[side]
+                    gl_ring = surf_info["gl_ring"]
+                    gl_ring.wait_slot(slot_idx, write_fence)
+                    ext_tex_ids[side] = int(gl_ring.textures[slot_idx])
+                    if self.debug_barcode and side not in self._last_skipped_sides:
+                        arr = self.compositor.read_fbo_rgb(gl_ring.fbos[slot_idx])
+                        if bottom_up_by_side.get(side, False):
+                            arr = arr[::-1]
+                        res = verify_frame_barcode(arr, self.serial)
+                        self.barcode_stats["checked_frames"] += 1
+                        if res["tearing"]:
+                            self.barcode_stats["tearing_frames"] += 1
+                        if res["stale"]:
+                            self.barcode_stats["stale_frames"] += 1
+                        self.barcode_stats["last_results"][side] = res
+                        barcode_this_frame[side] = res
+                out = self.compositor.composite_external_gl_textures(
+                    ext_tex_ids,
+                    p,
+                    bottom_up_by_side=bottom_up_by_side,
+                    cpu_images=images if images else None,
+                    z_local_m=z_local_m,
+                )
+                comp_stats = dict(self.compositor.last_stats)
+                # Immediately signal F_read and send slot_release without CPU-waiting on compositor completion.
+                for side, (slot_idx, write_fence) in gpu_ready_slots.items():
+                    surf_info = self._gpu_surfaces[side]
+                    release_fence = max(int(surf_info["last_fence_value"]), int(write_fence)) + 1
+                    surf_info["last_fence_value"] = release_fence
+                    surf_info["gl_ring"].signal_slot_and_flush(slot_idx, release_fence)
+                    release_plan.append((side, slot_idx, release_fence))
+            for side, slot_idx, release_fence in release_plan:
+                surf_info = self._gpu_surfaces[side]
+                rel_msg = surf_info["channel"].release_slot(slot_idx, release_fence)
+                ch = self.channels.get(side)
+                if ch is not None:
+                    try:
+                        ch.send_frame(rel_msg, timeout_s=1.0)
+                    except Exception as exc:
+                        self._teardown_gpu_surface(
+                            side,
+                            reason=f"slot_release send failed on side {side}: {exc}",
+                        )
+                        popped = self.channels.pop(side, None)
+                        if popped is not None:
+                            popped.close()
+        elif isinstance(self.compositor, GpuShaderCompositor):
             out, comp_stats = self.compositor.composite_with_stats(
                 images,
                 p,
@@ -751,10 +1372,14 @@ class Session:
         surf = self.compositor.to_surface(out)
         t_after_surf = time.perf_counter_ns()
 
-        active_sides = self.links if self.protocol == "v0.1" else self.channels
+        active_sides = (
+            set(self.links)
+            if self.protocol == "v0.1"
+            else (set(self.channels) | set(self._quarantined_sides))
+        )
         adapter_telemetry: dict[str, dict[str, float]] = {}
         max_adapter_ms = 0.0
-        for side in active_sides:
+        for side in sorted(active_sides):
             aid = self.adapters[side]["id"]
             tel = adapter_tel.get(side, {})
             entry = {
@@ -789,7 +1414,17 @@ class Session:
             "surf_ms": (t_after_surf - t_after_composite) / 1e6,
             "t_frame_start_ns": t_frame_start,
             "has_depth": bool(depth_frames),
+            "watchdog_timeouts": self.watchdog_timeouts,
         }
+        if self.protocol != "v0.1":
+            self.last_metrics["transports"] = {
+                self.adapters[s]["id"]: self.negotiated[s]["selected_transport"]
+                for s in sorted(self.negotiated)
+            }
+            self.last_metrics["peer_states"] = {
+                self.adapters[s]["id"]: self.peer_states.get(s, "ACTIVE")
+                for s in range(len(self.adapters))
+            }
         if self.debug_barcode:
             self.last_metrics["barcode"] = barcode_this_frame
         return surf
@@ -798,6 +1433,22 @@ class Session:
         for sbuf in self.links.values():
             sbuf.close()
         self.links.clear()
+        for side, surf_info in list(self._gpu_surfaces.items()):
+            ch = self.channels.get(side)
+            if ch is not None and not surf_info.get("quarantined"):
+                try:
+                    ch.send_frame(
+                        {"type": "surface_teardown", "surface_id": surf_info["surface_id"]},
+                        timeout_s=0.5,
+                    )
+                except Exception:
+                    pass
+            self._teardown_gpu_surface(side, mark_sealed=False)
+        self._gpu_surfaces.clear()
+        self._last_gpu_ready_slots.clear()
+        self._quarantined_sides.clear()
+        self._torndown_surface_ids.clear()
+        self.peer_states.clear()
         for channel in self.channels.values():
             try:
                 channel.send_frame(
