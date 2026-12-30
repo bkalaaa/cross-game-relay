@@ -8,7 +8,8 @@ from typing import Any
 
 import numpy as np
 
-from relay.portal.geometry import HALF, H, W, Player, count_aperture_pixels, make_grid
+from relay.portal.depth import compute_visible_aperture
+from relay.portal.geometry import HALF, H, W, Player, count_aperture_pixels, make_grid, mask
 
 _VERT_SHADER = """#version 330
 
@@ -27,8 +28,13 @@ _FRAG_SHADER = """#version 330
 
 uniform sampler2D u_tex_active;
 uniform sampler2D u_tex_remote;
+uniform sampler2D u_tex_depth;
+uniform sampler2D u_tex_portal_z;
 uniform int u_active_bottom_up;
 uniform int u_remote_bottom_up;
+uniform int u_has_depth;
+uniform int u_has_portal_z;
+uniform float u_depth_epsilon;
 
 uniform vec2 u_res;
 uniform float u_focal;
@@ -64,11 +70,20 @@ void main() {
     vec2 active_uv = vec2(base_uv.x, u_active_bottom_up != 0 ? (1.0 - base_uv.y) : base_uv.y);
     vec2 remote_uv = vec2(base_uv.x, u_remote_bottom_up != 0 ? (1.0 - base_uv.y) : base_uv.y);
 
-    vec3 color = aperture
+    bool has_depth = (u_has_depth != 0);
+    bool has_portal_z = (u_has_portal_z != 0);
+    float portal_z = has_portal_z ? texture(u_tex_portal_z, base_uv).r : dist;
+    float z_local = has_depth ? texture(u_tex_depth, base_uv).r : 0.0;
+    bool occl_aperture = has_depth && ((z_local + u_depth_epsilon) < portal_z);
+    float wall_z = (has_portal_z && !isinf(portal_z)) ? portal_z : dist;
+    bool occl_wall = has_depth && ((z_local + u_depth_epsilon) < wall_z);
+    bool occl_trim = has_depth && ((z_local + u_depth_epsilon) < portal_z);
+
+    vec3 color = (aperture && !occl_aperture)
         ? texture(u_tex_remote, remote_uv).rgb
         : texture(u_tex_active, active_uv).rgb;
 
-    if (wall) {
+    if (wall && !trim && !occl_wall) {
         float ribs = max(abs_x - u_half, hit_y - 3.5);
         vec3 base_c = (u_side == 0)
             ? vec3(79.0, 32.0, 49.0) / 255.0
@@ -93,7 +108,7 @@ void main() {
         }
     }
 
-    if (trim) {
+    if (trim && !occl_trim) {
         color = (u_side != 0)
             ? vec3(255.0, 247.0, 178.0) / 255.0
             : vec3(101.0, 255.0, 240.0) / 255.0;
@@ -140,6 +155,8 @@ class GpuShaderCompositor:
         self._vao: Any = None
         self._tex_active: Any = None
         self._tex_remote: Any = None
+        self._tex_depth: Any = None
+        self._tex_portal_z: Any = None
         self._out_tex: Any = None
         self._fbo: Any = None
 
@@ -151,7 +168,9 @@ class GpuShaderCompositor:
 
             self._tex_active = ctx.texture((self.width, self.height), 3)
             self._tex_remote = ctx.texture((self.width, self.height), 3)
-            for tex in (self._tex_active, self._tex_remote):
+            self._tex_depth = ctx.texture((self.width, self.height), 1, dtype="f4")
+            self._tex_portal_z = ctx.texture((self.width, self.height), 1, dtype="f4")
+            for tex in (self._tex_active, self._tex_remote, self._tex_depth, self._tex_portal_z):
                 tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
                 tex.repeat_x = False
                 tex.repeat_y = False
@@ -163,6 +182,8 @@ class GpuShaderCompositor:
 
             self._prog["u_tex_active"].value = 0
             self._prog["u_tex_remote"].value = 1
+            self._prog["u_tex_depth"].value = 2
+            self._prog["u_tex_portal_z"].value = 3
             self._prog["u_res"].value = (float(self.width), float(self.height))
             self._prog["u_focal"].value = float(self.f)
             self._prog["u_half"].value = float(HALF)
@@ -184,11 +205,23 @@ class GpuShaderCompositor:
             arr = np.ascontiguousarray(arr)
         return arr
 
+    def _prepare_depth_upload(self, depth: np.ndarray, name: str) -> np.ndarray:
+        arr = np.asarray(depth, dtype=np.float32)
+        expected = (self.height, self.width)
+        if arr.shape != expected:
+            raise ValueError(f"Expected {name} shape {expected}, got {arr.shape}")
+        if not arr.flags.c_contiguous:
+            arr = np.ascontiguousarray(arr)
+        return arr
+
     def composite(
         self,
         images: dict[int, np.ndarray],
         p: Player,
         bottom_up_by_side: dict[int, bool] | None = None,
+        z_local_m: np.ndarray | None = None,
+        z_portal_hit_m: np.ndarray | None = None,
+        depth_epsilon_m: float = 0.005,
     ) -> np.ndarray:
         """Run the fullscreen GPU portal shader and return an (H, W, 3) uint8 array."""
         if self._closed:
@@ -200,6 +233,16 @@ class GpuShaderCompositor:
 
         active_arr = self._prepare_upload(images[active_side])
         remote_arr = self._prepare_upload(images[remote_side])
+        depth_arr = (
+            self._prepare_depth_upload(z_local_m, "z_local_m")
+            if z_local_m is not None
+            else None
+        )
+        portal_z_arr = (
+            self._prepare_depth_upload(z_portal_hit_m, "z_portal_hit_m")
+            if (z_local_m is not None and z_portal_hit_m is not None)
+            else None
+        )
 
         active_bu = bool(bottom_up_by_side.get(active_side, False)) if bottom_up_by_side else False
         remote_bu = bool(bottom_up_by_side.get(remote_side, False)) if bottom_up_by_side else False
@@ -207,12 +250,21 @@ class GpuShaderCompositor:
         with self._ctx:
             self._tex_active.write(active_arr, alignment=1)
             self._tex_remote.write(remote_arr, alignment=1)
+            if depth_arr is not None:
+                self._tex_depth.write(depth_arr, alignment=1)
+            if portal_z_arr is not None:
+                self._tex_portal_z.write(portal_z_arr, alignment=1)
 
             self._tex_active.use(location=0)
             self._tex_remote.use(location=1)
+            self._tex_depth.use(location=2)
+            self._tex_portal_z.use(location=3)
 
             self._prog["u_active_bottom_up"].value = 1 if active_bu else 0
             self._prog["u_remote_bottom_up"].value = 1 if remote_bu else 0
+            self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
+            self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
+            self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
             self._prog["u_px"].value = float(p.x)
             self._prog["u_pz"].value = float(p.z)
             self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
@@ -227,7 +279,24 @@ class GpuShaderCompositor:
             self._fbo.read_into(out, components=3, alignment=1)
         t_after_gpu = time.perf_counter_ns()
 
-        aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
+        if depth_arr is not None:
+            aperture, _ = mask(p, self.u, self.v)
+            if portal_z_arr is not None:
+                z_hit = portal_z_arr
+            else:
+                fwd = math.cos(p.yaw) - self.u * math.sin(p.yaw)
+                dist = p.z / np.maximum(fwd, 1e-9)
+                z_hit = np.broadcast_to(
+                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
+                    (self.height, self.width),
+                )
+            aperture_px = int(
+                np.count_nonzero(
+                    compute_visible_aperture(aperture, depth_arr, z_hit, depth_epsilon_m)
+                )
+            )
+        else:
+            aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
         self.last_stats = {
             "aperture_px": aperture_px,
             "aperture_frac": aperture_px / float(self.width * self.height),
@@ -242,9 +311,19 @@ class GpuShaderCompositor:
         images: dict[int, np.ndarray],
         p: Player,
         bottom_up_by_side: dict[int, bool] | None = None,
+        z_local_m: np.ndarray | None = None,
+        z_portal_hit_m: np.ndarray | None = None,
+        depth_epsilon_m: float = 0.005,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Composite on the GPU and return (image, stage_stats)."""
-        out = self.composite(images, p, bottom_up_by_side=bottom_up_by_side)
+        out = self.composite(
+            images,
+            p,
+            bottom_up_by_side=bottom_up_by_side,
+            z_local_m=z_local_m,
+            z_portal_hit_m=z_portal_hit_m,
+            depth_epsilon_m=depth_epsilon_m,
+        )
         return out, dict(self.last_stats)
 
     def to_surface(self, out: np.ndarray) -> Any:
@@ -258,7 +337,16 @@ class GpuShaderCompositor:
         if self._closed:
             return
         self._closed = True
-        gl_attrs = ("_vao", "_prog", "_fbo", "_out_tex", "_tex_active", "_tex_remote")
+        gl_attrs = (
+            "_vao",
+            "_prog",
+            "_fbo",
+            "_out_tex",
+            "_tex_active",
+            "_tex_remote",
+            "_tex_depth",
+            "_tex_portal_z",
+        )
         ctx = self._ctx
         if ctx is not None:
             try:
