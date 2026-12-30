@@ -56,7 +56,7 @@ flowchart LR
 | **3** | Make the doorway convincing | **In progress** (core math, live `R32_SFLOAT` depth, pitch & clip-plane wiring landed) | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
 | **4A** | Prove the adapter model (pairs) | **In progress** (Protocol `v1.0.0`, JSON Schemas, SDK template, LH-basis mock & conformance harness landed) | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
 | **4B** | Three-world uninterrupted trip | **In progress** (`relay/graph.py` N-node graph, depth-1 `skip_render` culling & 3-process RH+LH CPU trip landed) | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
-| **5** | Transfer control between actual games | Planned | Native controls on both sides, backward crossing, single input owner, crash rollback | Game rubric, `freeze`+2PC handoff FSM, `input_epoch` + OS input suppression, fault tests |
+| **5** | Transfer control between actual games | **In progress** (`relay/session/handoff.py` 2PC FSM & `tests/test_handoff_faults.py` landed) | Native controls on both sides, backward crossing, single input owner, crash rollback | Game rubric, `freeze`+2PC handoff FSM, `input_epoch` + OS input suppression, fault tests |
 | **6** | Optional experiments | Gated *(see note)* | Deferred until Phases 4A, 4B & 5 exit criteria pass | Rigid-body 2PC, spatial audio, multi-actor, LAN, scaled/tilted portals |
 
 > **Intentional tightening note:** [`docs/handoff-v0.1.md:69`](docs/handoff-v0.1.md#L69) suggested Phase 6 experiments could wait until the three-engine adapter test passed. This roadmap **tightens** the gate to require **Phase 4A, Phase 4B, and Phase 5** completion before starting Phase 6, keeping core focus on the seamless three-game trip and native control handoff first.
@@ -734,7 +734,9 @@ Deliver the roadmap's **long-term vision milestone** using the controlled test-b
 
 ---
 
-## 9. Phase 5 — Transfer Control Between Actual Games
+## 9. Phase 5 — Transfer Control Between Actual Games *(In Progress)*
+
+> **Status:** `relay/session/handoff.py` (`HandoffFSM`, `HandoffState`, `HandoffAction`), error codes `5001`–`5003` (`ERR_HANDOFF_NACK`, `ERR_RESERVATION_EXPIRED`, `ERR_INPUT_EPOCH_STALE`), and `tests/test_handoff_faults.py` (INV-06 backward crossing, `ready == false` clamping, full-state fault injection, active-world crash recovery, stale `input_epoch` rejection, and 20-crossing trace) landed; W5.1 moddable PC game rubric, native OS input suppression adapter wiring, and `[HW: RTX 3060 Ti]` uncut live round trip remain pending.
 
 ### Goal
 

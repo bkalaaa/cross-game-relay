@@ -16,6 +16,9 @@ _EXPORTS = {
     "negotiate_hello": ("relay.session.handshake", "negotiate_hello"),
     "resolve_adapter_command": ("relay.session.handshake", "resolve_adapter_command"),
     "Session": ("relay.session.session", "Session"),
+    "HandoffFSM": ("relay.session.handoff", "HandoffFSM"),
+    "HandoffState": ("relay.session.handoff", "HandoffState"),
+    "HandoffAction": ("relay.session.handoff", "HandoffAction"),
 }
 
 __all__ = list(_EXPORTS)
