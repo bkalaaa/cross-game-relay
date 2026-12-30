@@ -83,6 +83,14 @@ jobs:
       - name: Run Phase 2 protocol & modularity tests
         run: python -m unittest tests/test_phase2_protocol.py -v
 
+      - name: Run Phase 2 GPU compositor & ring FSM tests [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python -m unittest tests/test_phase2_gpu_compositor.py -v
+
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
         env:
           SDL_AUDIODRIVER: dummy

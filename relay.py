@@ -83,6 +83,8 @@ class Session(_CoreSession):
         adapters: list[dict[str, Any]] | None = None,
         protocol: str = "v0.1",
         transport: str = "cpu",
+        compositor: str = "cpu",
+        skip_hidden_render: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
     ) -> None:
@@ -94,6 +96,8 @@ class Session(_CoreSession):
             adapters=adapters if adapters is not None else ADAPTERS,
             protocol=protocol,
             transport=transport,
+            compositor=compositor,
+            skip_hidden_render=skip_hidden_render,
             host_adapter_luid=host_adapter_luid,
             host_device_uuid=host_device_uuid,
         )
@@ -351,6 +355,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
     csv_path = out_dir / "bench_frames.csv"
     protocol = getattr(args, "protocol", "v0.1")
     transport = getattr(args, "transport", "cpu")
+    compositor = getattr(args, "compositor", "cpu")
+    skip_hidden_render = bool(getattr(args, "skip_hidden_render", False))
 
     pg.display.init()
     pg.font.init()
@@ -371,6 +377,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 telemetry=True,
                 protocol=protocol,
                 transport=transport,
+                compositor=compositor,
+                skip_hidden_render=skip_hidden_render,
             )
             try:
                 session.launch(args.godot)
@@ -472,6 +480,17 @@ def main() -> None:
     parser.add_argument("--telemetry", action="store_true", help="Enable v0.1+telemetry reply tokens")
     parser.add_argument("--protocol", choices=["v0.1", "v0.2"], default="v0.1", help="Control wire protocol version")
     parser.add_argument("--transport", choices=["auto", "gpu", "cpu"], default="cpu", help="Frame transport selection")
+    parser.add_argument(
+        "--compositor",
+        choices=["auto", "gpu", "cpu"],
+        default="cpu",
+        help="Compositor backend (default: cpu for deterministic --check)",
+    )
+    parser.add_argument(
+        "--skip-hidden-render",
+        action="store_true",
+        help="Send skip_render=true on v0.2 when aperture_px == 0 (simulation keeps ticking)",
+    )
     parser.add_argument("--width", type=int, default=W)
     parser.add_argument("--height", type=int, default=H)
     parser.add_argument("--runs", type=int, default=3)
@@ -495,6 +514,8 @@ def main() -> None:
         telemetry=args.telemetry,
         protocol=args.protocol,
         transport=args.transport,
+        compositor=args.compositor,
+        skip_hidden_render=args.skip_hidden_render,
     )
     try:
         session.launch(args.godot)

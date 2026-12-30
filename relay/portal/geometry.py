@@ -72,6 +72,110 @@ def mask(p: Player, u: np.ndarray = U, v: np.ndarray = V) -> tuple[np.ndarray, n
     return aperture, trim
 
 
+def count_aperture_pixels(
+    p: Player,
+    width: int = W,
+    height: int = H,
+    f: float | None = None,
+    v: np.ndarray | None = None,
+) -> int:
+    """Count exact portal aperture pixels in O(height) via linear half-line clipping."""
+    if width <= 0 or height <= 0:
+        return 0
+    focal = (height / 2 / math.tan(math.pi / 6)) if f is None else float(f)
+    v_arr = ((height / 2 - np.arange(height) - 0.5) / focal) if v is None else v
+
+    c, s = math.cos(p.yaw), math.sin(p.yaw)
+    u_min = (0.5 - width / 2) / focal
+    u_max = (width - 0.5 - width / 2) / focal
+    lo = u_min
+    hi = u_max
+
+    def _clip_const(a: float, b: float, strict: bool) -> bool:
+        nonlocal lo, hi
+        if a == 0.0:
+            return (b > 0.0) if strict else (b >= 0.0)
+        bound = -b / a
+        if a > 0.0:
+            if bound > lo:
+                lo = bound
+        else:
+            if bound < hi:
+                hi = bound
+        return lo <= hi
+
+    # Constraint 1: forward = c - u * s > 0
+    if not _clip_const(-s, c, strict=True):
+        return 0
+    # Constraint 2: hit_x < HALF  =>  (HALF - x)*(c - u*s) - z*(s + u*c) > 0
+    if not _clip_const(-(HALF - p.x) * s - p.z * c, (HALF - p.x) * c - p.z * s, strict=True):
+        return 0
+    # Constraint 3: hit_x > -HALF => (x + HALF)*(c - u*s) + z*(s + u*c) > 0
+    if not _clip_const(-(p.x + HALF) * s + p.z * c, (p.x + HALF) * c + p.z * s, strict=True):
+        return 0
+
+    def _is_inside_col(col: int, vr: float) -> bool:
+        if col < 0 or col >= width:
+            return False
+        uc = (col + 0.5 - width / 2) / focal
+        fwd = c - uc * s
+        if fwd <= 0.0:
+            return False
+        dist = p.z / max(fwd, 1e-9)
+        hit_x = p.x + dist * (s + uc * c)
+        if abs(hit_x) >= HALF:
+            return False
+        hit_y = 1.6 + vr * dist
+        return 0.0 <= hit_y < 3.5
+
+    total = 0
+    half_w = width / 2.0
+    eps = 1e-9
+    for vr in v_arr:
+        r_lo = lo
+        r_hi = hi
+        vf = float(vr)
+        # hit_y >= 0   => (-1.6*s)*u + (1.6*c + vr*z) >= 0
+        a0, b0 = -1.6 * s, 1.6 * c + vf * p.z
+        if a0 == 0.0:
+            if b0 < 0.0:
+                continue
+        elif a0 > 0.0:
+            bound = -b0 / a0
+            if bound > r_lo:
+                r_lo = bound
+        else:
+            bound = -b0 / a0
+            if bound < r_hi:
+                r_hi = bound
+        # hit_y < 3.5  => (1.9*s)*u + (-1.9*c + vr*z) < 0  => (-1.9*s)*u + (1.9*c - vr*z) > 0
+        a1, b1 = -1.9 * s, 1.9 * c - vf * p.z
+        if a1 == 0.0:
+            if b1 <= 0.0:
+                continue
+        elif a1 > 0.0:
+            bound = -b1 / a1
+            if bound > r_lo:
+                r_lo = bound
+        else:
+            bound = -b1 / a1
+            if bound < r_hi:
+                r_hi = bound
+
+        if r_lo > r_hi + eps:
+            continue
+
+        c_lo = max(0, int(math.floor(r_lo * focal + half_w - 0.5)) - 1)
+        c_hi = min(width - 1, int(math.ceil(r_hi * focal + half_w - 0.5)) + 1)
+        while c_lo <= c_hi and not _is_inside_col(c_lo, vf):
+            c_lo += 1
+        while c_hi >= c_lo and not _is_inside_col(c_hi, vf):
+            c_hi -= 1
+        if c_lo <= c_hi:
+            total += c_hi - c_lo + 1
+    return total
+
+
 def facade(out: np.ndarray, p: Player, u: np.ndarray = U, v: np.ndarray = V) -> None:
     # Inset ribs around the aperture, on the plane shared by both scenes.
     c, s = math.cos(p.yaw), math.sin(p.yaw)

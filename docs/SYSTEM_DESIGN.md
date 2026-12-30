@@ -3,7 +3,7 @@
 > **Alignment:** 100% aligned with [`ROADMAP.md`](../ROADMAP.md) (**rev v1.2**) and anchored to [`docs/handoff-v0.1.md`](handoff-v0.1.md).  
 > **Companion Docs:** [`ROADMAP.md`](../ROADMAP.md) (phased plan, ADRs, exit criteria) · [`docs/SYSTEM_DESIGN_AGENTS.md`](SYSTEM_DESIGN_AGENTS.md) (agent & implementation contracts)  
 > **Target Platform:** **Windows (`RTX 3060 Ti` priority)**; **Linux** supported for cross-platform engines and PR-blocking CI.  
-> **Provisional Stack Notice:** Phase 2 GPU compositor/interop specifics (Vulkan 1.3 vs. D3D12, Godot `d3d12` vs. `vulkan`, Panda3D `GL_EXT_memory_object_win32` vs. `WGL_NV_DX_interop2`) remain provisional until Phase 1's RTX 3060 Ti benchmark & API probe memo finalizes them. `shm_staging` is contingency-only.
+> **W1.6 Decision Status:** Phase 1 baseline completed on `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` ([`docs/phase1-decision-memo.md`](phase1-decision-memo.md)). Locked Phase 2 order: (1) GPU shader compositor first (`W2.3`) to remove the `32.089 ms` (`82.9%`) CPU compositing bottleneck, (2) `skip_render` when `aperture_px == 0` (`hidden` vs `fullscreen = 0.95x`), (3) zero-copy GPU interop Step 2A `moon` (`GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32`; all 6 Windows GL interop extensions confirmed present → `shm_staging` contingency formally NOT needed) → Step 2B `sun` (Godot 4.8 `forward_plus`).
 
 ---
 

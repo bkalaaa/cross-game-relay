@@ -13,11 +13,11 @@ $ArtifactDir = if ($env:ARTIFACT_DIR) { $env:ARTIFACT_DIR } else { Join-Path $Ro
 
 New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
 
-Write-Host "=== [Windows Env] 1/5: Geometry & Core Unit Tests ==="
+Write-Host "=== [Windows Env] 1/6: Geometry & Core Unit Tests ==="
 & $PythonExe (Join-Path $RootDir "test_geometry.py") -v
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [Windows Env] 2/5: Phase 1 Supervision & Bench Tool Tests ==="
+Write-Host "=== [Windows Env] 2/6: Phase 1 Supervision & Bench Tool Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase1_supervision.py -v
@@ -26,7 +26,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 3/5: Phase 2 Protocol & Modularity Tests ==="
+Write-Host "=== [Windows Env] 3/6: Phase 2 Protocol & Modularity Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase2_protocol.py -v
@@ -35,16 +35,25 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 4/5: Windows-Only Platform Tests ==="
+Write-Host "=== [Windows Env] 4/6: Phase 2 GPU Compositor & Ring FSM Tests ==="
+Push-Location $RootDir
+try {
+    & $PythonExe -m unittest tests/test_phase2_gpu_compositor.py -v
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
+Write-Host "=== [Windows Env] 5/6: Windows-Only Platform Tests ==="
 & $PythonExe -m unittest discover -s (Join-Path $RootDir "tests\windows") -v
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($SkipGpuIntegration) {
-    Write-Host "=== [Windows Env] 5/5: Skipping interactive GPU integration check (-SkipGpuIntegration) ==="
+    Write-Host "=== [Windows Env] 6/6: Skipping interactive GPU integration check (-SkipGpuIntegration) ==="
     exit 0
 }
 
-Write-Host "=== [Windows Env] 5/5: End-to-End Integration Check (Godot + Panda3D) ==="
+Write-Host "=== [Windows Env] 6/6: End-to-End Integration Check (Godot + Panda3D) ==="
 if (-not (Test-Path $GodotExe)) {
     throw "Godot binary not found at $GodotExe. Run environments\windows\setup.ps1 first."
 }

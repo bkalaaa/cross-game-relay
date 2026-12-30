@@ -21,13 +21,16 @@
   Uses an existing local Godot 4 executable instead of downloading Godot 4.8-stable.
 
 .EXAMPLE
-  .\run-local-windows.ps1 -Bench -Width 640 -Height 360
-  Runs Phase 1 benchmark (uncapped by default; pass -Capped for 60 FPS cap), validates bench_frames.csv, and writes summary.md.
+  .\run-local-windows.ps1 -Bench -Width 640 -Height 360 -Compositor gpu
+  Runs benchmark (uncapped by default; pass -Capped for 60 FPS cap) with the GPU shader compositor into artifacts\phase2 (or -OutDir), validates bench_frames.csv, and writes summary.md.
 #>
 param(
     [string]$GodotPath = "",
     [switch]$Play,
     [switch]$Bench,
+    [ValidateSet("auto", "gpu", "cpu")]
+    [string]$Compositor = "cpu",
+    [string]$OutDir = "",
     [int]$Width = 640,
     [int]$Height = 360,
     [switch]$Capped,
@@ -90,13 +93,13 @@ if (-not $SkipSetup) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# 5. Launch interactive playable mode, Phase 1 benchmark, OR full Windows test suite
+# 5. Launch interactive playable mode, Phase 1/2 benchmark, OR full Windows test suite
 if ($Play) {
     $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
     $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
     $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
-    Write-Host "[windows-local] Launching interactive Relay (Sol + Lune)..." -ForegroundColor Green
-    & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe
+    Write-Host "[windows-local] Launching interactive Relay (Sol + Lune, compositor=$Compositor)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe --compositor $Compositor
     exit $LASTEXITCODE
 }
 
@@ -104,21 +107,28 @@ if ($Bench) {
     $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
     $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
     $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
-    $OutDir = Join-Path $RootDir "artifacts\phase1"
-    $CsvPath = Join-Path $OutDir "bench_frames.csv"
+    $BenchOutDir = if ($OutDir -ne "") {
+        $OutDir
+    } elseif ($Compositor -eq "gpu") {
+        Join-Path $RootDir "artifacts\phase2"
+    } else {
+        Join-Path $RootDir "artifacts\phase1"
+    }
+    $CsvPath = Join-Path $BenchOutDir "bench_frames.csv"
 
     $BenchArgs = @(
         (Join-Path $RootDir "relay.py"),
         "--godot", $GodotExe,
-        "--bench"
+        "--bench",
+        "--compositor", $Compositor
     )
     if (-not $Capped) {
         $BenchArgs += "--uncapped"
     }
-    $BenchArgs += @("--width", "$Width", "--height", "$Height", "--out-dir", $OutDir)
+    $BenchArgs += @("--width", "$Width", "--height", "$Height", "--out-dir", $BenchOutDir)
 
     $UncappedFlag = -not $Capped
-    Write-Host "[windows-local] Running Phase 1 benchmark (${Width}x${Height}, uncapped=$UncappedFlag)..." -ForegroundColor Green
+    Write-Host "[windows-local] Running benchmark (${Width}x${Height}, uncapped=$UncappedFlag, compositor=$Compositor, out=$BenchOutDir)..." -ForegroundColor Green
     & $PythonExe @BenchArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

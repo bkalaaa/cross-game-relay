@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from relay.compositor.gpu_compositor import GpuShaderCompositor
 from relay.compositor.registry import registered_compositor_transports, select_compositor
-from relay.portal.geometry import H, W, Player
+from relay.portal.geometry import H, W, Player, count_aperture_pixels
 from relay.session.handshake import negotiate_hello, resolve_adapter_command
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import (
@@ -45,6 +46,8 @@ class Session:
         adapters: list[dict[str, Any]] | None = None,
         protocol: str = "v0.1",
         transport: str = "cpu",
+        compositor: str = "cpu",
+        skip_hidden_render: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
     ) -> None:
@@ -52,6 +55,8 @@ class Session:
             raise ValueError(f"Unsupported protocol {protocol!r}; expected 'v0.1' or 'v0.2'")
         if transport not in ("auto", "gpu", "cpu"):
             raise ValueError(f"Unsupported transport {transport!r}; expected 'auto', 'gpu', or 'cpu'")
+        if compositor not in ("auto", "gpu", "cpu"):
+            raise ValueError(f"Unsupported compositor {compositor!r}; expected 'auto', 'gpu', or 'cpu'")
 
         self.width = int(width)
         self.height = int(height)
@@ -60,10 +65,17 @@ class Session:
         self.adapters = adapters if adapters is not None else _load_default_adapters()
         self.protocol = protocol
         self.requested_transport = transport
+        self.requested_compositor = compositor
+        self.skip_hidden_render = bool(skip_hidden_render)
         self.host_adapter_luid = host_adapter_luid
         self.host_device_uuid = host_device_uuid
 
-        self.compositor = select_compositor(CPU_TRANSPORT, width=self.width, height=self.height)
+        self.compositor = select_compositor(
+            CPU_TRANSPORT,
+            width=self.width,
+            height=self.height,
+            compositor_mode=compositor,
+        )
         self.u = self.compositor.u
         self.v = self.compositor.v
 
@@ -73,6 +85,7 @@ class Session:
         self.channels: dict[int, FrameChannel] = {}
         self.negotiated: dict[int, dict[str, Any]] = {}
         self.hud_kv: dict[int, dict[str, Any]] = {}
+        self._last_raw_frames: dict[int, bytes] = {}
         self.serial = 0
         self.scores = [0] * len(self.adapters)
         self.last_metrics: dict[str, Any] = {}
@@ -334,9 +347,12 @@ class Session:
     def _receive_all_frames_v02(
         self,
         timeout_s: float = 10.0,
-    ) -> tuple[dict[int, bytes], dict[int, dict[str, int]], float, float, str]:
+        expected_skip_sides: set[int] | None = None,
+    ) -> tuple[dict[int, bytes], dict[int, dict[str, int]], float, float, str, int]:
         expected_bytes = self.width * self.height * 3
+        skip_sides = expected_skip_sides if expected_skip_sides is not None else set()
         raw_frames: dict[int, bytes] = {}
+        bytes_rx_by_side: dict[int, int] = {}
         adapter_tel: dict[int, dict[str, int]] = {}
         t_start = time.perf_counter_ns()
         t_first: int | None = None
@@ -409,12 +425,25 @@ class Session:
                                 )
                             color_payload = payload
                             break
-                    if color_payload is None or len(color_payload) != expected_bytes:
-                        got = None if color_payload is None else len(color_payload)
+                    if color_payload is None:
+                        if side in skip_sides:
+                            bytes_rx_by_side[side] = 0
+                            color_payload = self._last_raw_frames.get(side)
+                            if color_payload is None:
+                                color_payload = bytes(expected_bytes)
+                        else:
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"Color plane byte count mismatch from side {side}: got None, expected {expected_bytes}",
+                            )
+                    elif len(color_payload) != expected_bytes:
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
-                            f"Color plane byte count mismatch from side {side}: got {got}, expected {expected_bytes}",
+                            f"Color plane byte count mismatch from side {side}: got {len(color_payload)}, expected {expected_bytes}",
                         )
+                    else:
+                        bytes_rx_by_side[side] = len(color_payload)
+                        self._last_raw_frames[side] = color_payload
 
                     hud = msg.get("hud_kv")
                     if isinstance(hud, dict):
@@ -465,13 +494,32 @@ class Session:
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
         host_wait_second_ms = (t_second_ns - t_first_ns) / 1e6
         straggler_id = self.adapters[straggler_side]["id"]
-        return raw_frames, adapter_tel, host_wait_first_ms, host_wait_second_ms, straggler_id
+        bytes_rx_total = sum(bytes_rx_by_side.values())
+        return (
+            raw_frames,
+            adapter_tel,
+            host_wait_first_ms,
+            host_wait_second_ms,
+            straggler_id,
+            bytes_rx_total,
+        )
 
     def frame(self, p: Player, t: float) -> Any:
         t_frame_start = time.perf_counter_ns()
         self.serial += 1
         dt_s = 0.0 if self._last_sim_t is None else max(0.0, t - self._last_sim_t)
         self._last_sim_t = t
+
+        skip_hidden = False
+        if self.skip_hidden_render:
+            aperture_est = count_aperture_pixels(
+                p,
+                self.width,
+                self.height,
+                f=self.compositor.f,
+                v=self.compositor.v,
+            )
+            skip_hidden = aperture_est == 0
 
         if self.protocol == "v0.1":
             for side, sbuf in self.links.items():
@@ -483,16 +531,21 @@ class Session:
             raw_frames, adapter_tel, wait_first_ms, wait_second_ms, straggler_id = (
                 self._receive_all_frames_v01()
             )
+            bytes_rx_total = sum(len(b) for b in raw_frames.values())
         else:
+            expected_skip_sides: set[int] = set()
             for side, channel in self.channels.items():
                 view = p.view(side)
+                skip_this_side = bool(skip_hidden and not view["active"])
+                if skip_this_side:
+                    expected_skip_sides.add(side)
                 req = {
                     "type": "frame_req",
                     "frame_id": self.serial,
                     "sim_time_s": t,
                     "dt_s": dt_s,
                     "active": bool(view["active"]),
-                    "skip_render": False,
+                    "skip_render": skip_this_side,
                     "camera": {
                         "x": view["x"],
                         "y": 1.6,
@@ -505,12 +558,18 @@ class Session:
                     req["telemetry"] = True
                 channel.send_frame(req)
             t_after_dispatch = time.perf_counter_ns()
-            raw_frames, adapter_tel, wait_first_ms, wait_second_ms, straggler_id = (
-                self._receive_all_frames_v02()
-            )
+            (
+                raw_frames,
+                adapter_tel,
+                wait_first_ms,
+                wait_second_ms,
+                straggler_id,
+                bytes_rx_total,
+            ) = self._receive_all_frames_v02(expected_skip_sides=expected_skip_sides)
         t_after_recv = time.perf_counter_ns()
 
         images: dict[int, Any] = {}
+        bottom_up_by_side: dict[int, bool] = {}
         for side, raw in raw_frames.items():
             if self.protocol == "v0.2":
                 origin = self.negotiated[side]["selected_features"].get("origin")
@@ -520,10 +579,18 @@ class Session:
                     bottom_up = bool(self.adapters[side].get("bottom_up", False))
             else:
                 bottom_up = bool(self.adapters[side].get("bottom_up", False))
+            bottom_up_by_side[side] = bottom_up
             images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
 
-        out, comp_stats = self.compositor.composite(images, p)
+        if isinstance(self.compositor, GpuShaderCompositor):
+            out, comp_stats = self.compositor.composite_with_stats(
+                images,
+                p,
+                bottom_up_by_side=bottom_up_by_side,
+            )
+        else:
+            out, comp_stats = self.compositor.composite(images, p)
         t_after_composite = time.perf_counter_ns()
 
         surf = self.compositor.to_surface(out)
@@ -559,7 +626,7 @@ class Session:
             "host_wait_second_ms": wait_second_ms,
             "ipc_overhead_ms": max(0.0, total_wait_ms - max_adapter_ms),
             "straggler_id": straggler_id,
-            "bytes_rx_total": sum(len(b) for b in raw_frames.values()),
+            "bytes_rx_total": bytes_rx_total,
             "flip_ms": (t_after_flip - t_after_recv) / 1e6,
             "mask_ms": comp_stats["mask_ms"],
             "copy_blend_ms": comp_stats["copy_blend_ms"],
@@ -585,4 +652,8 @@ class Session:
         self.channels.clear()
         self.negotiated.clear()
         self.hud_kv.clear()
+        self._last_raw_frames.clear()
+        close_comp = getattr(self.compositor, "close", None)
+        if callable(close_comp):
+            close_comp()
         self.supervisor.close()

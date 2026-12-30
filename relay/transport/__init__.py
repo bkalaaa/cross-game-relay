@@ -27,6 +27,7 @@ from relay.transport.handles import (
     send_fds_unix,
 )
 from relay.transport.registry import select_transport
+from relay.transport.ring import SharedSurfaceDesc, SlotHandle, SlotState, SurfaceRing
 
 __all__ = [
     "MAX_CONTROL_MSG",
@@ -52,4 +53,8 @@ __all__ = [
     "duplicate_handle_to_child",
     "close_win32_handle",
     "select_transport",
+    "SlotState",
+    "SlotHandle",
+    "SharedSurfaceDesc",
+    "SurfaceRing",
 ]

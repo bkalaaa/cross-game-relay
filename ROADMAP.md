@@ -2,7 +2,7 @@
 
 > **Status:** Living engineering roadmap anchored to [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) and commit `dd57c7f` (v0.1 baseline).  
 > **Revision:** v1.2 (incorporates Vision/Scope, Protocol/Architecture, Systems/Graphics audit fixes, and modular capability-trait & drop-in adapter plugin architecture — ADR-015).  
-> **Current Phase:** Phase 0 **Complete** → Phase 1 **Next**  
+> **Current Phase:** Phase 1 **Complete** → Phase 2 **Active** (`W2.1` complete; `W2.2`/`W2.3` in progress)  
 > **Target Platform:** **Windows (RTX 3060 Ti priority)**; **Linux** supported for cross-platform engines and CI.
 
 ---
@@ -37,8 +37,8 @@ Every PR, architecture decision, and phase transition MUST uphold these invarian
 ```mermaid
 flowchart LR
     P0["Phase 0: Prove the Illusion (COMPLETE)"]
-    P1["Phase 1: Windows Perf Baseline (NEXT)"]
-    P2["Phase 2: GPU Frames & Framing v0.2"]
+    P1["Phase 1: Windows Perf Baseline (COMPLETE)"]
+    P2["Phase 2: GPU Frames & Framing v0.2 (ACTIVE)"]
     P3["Phase 3: Convincing Rigid Doorway"]
     P4A["Phase 4A: Protocol v1.0 & Pair Matrix"]
     P4B["Phase 4B: 3-World Live Trip"]
@@ -51,8 +51,8 @@ flowchart LR
 | Phase | Name | Status | Primary Proof | Key Deliverable |
 | :--- | :--- | :--- | :--- | :--- |
 | **0** | Prove the illusion | **Complete** | Two separate engines, live doorway, round-trip crossing & persistent scores | `relay.py`, `moon.py`, `sun/`, `adapters.json`, `test_geometry.py` |
-| **1** | Windows performance baseline | **Next** | Empirical bottleneck breakdown on RTX 3060 Ti + hardened I/O & process cleanup | Dynamic resolution args, non-blocking recv, CSVs, median/p95, P2 decision memo |
-| **2** | Keep frames on the GPU | Planned *(stack provisional)* | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU compositor, 1→2 engines, sync ring, barcode test |
+| **1** | Windows performance baseline | **Complete** | `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` baseline (`e2e` p50 `38.707 ms`, CPU compositing `82.9%`, all 6 GL interop exts present) | Dynamic resolution args, non-blocking recv, CSVs, [`docs/phase1-decision-memo.md`](docs/phase1-decision-memo.md) |
+| **2** | Keep frames on the GPU | **Active** (`W2.1` complete; `W2.2`/`W2.3` in progress) | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU shader compositor, ring FSM, Step 2A `moon` → Step 2B `sun`, barcode test |
 | **3** | Make the doorway convincing | Planned | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
 | **4A** | Prove the adapter model (pairs) | Planned | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
 | **4B** | Three-world uninterrupted trip | Planned | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
@@ -123,8 +123,10 @@ Prove the core illusion end-to-end with two unrelated engines running in separat
 
 ---
 
-## 4. Phase 1 — Establish a Windows Performance Baseline *(Next)*
+## 4. Phase 1 — Establish a Windows Performance Baseline *(Complete)*
 
+> **Verified Result (`[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]`):** Recorded `1080` non-warmup frames (`180` warmup discarded, `3` runs, `uncapped`) — `e2e_frame_ms` p50 **`38.707 ms`**, p95 **`48.048 ms`**, p99 **`52.026 ms`**; host CPU compositing **`32.089 ms` (`82.9%`)** with `facade_trim_ms = 26.134 ms`; `hidden` (`36.526 ms`) vs `fullscreen` (`38.541 ms`) = **`0.95x`**; `sun_total` **`2.687 ms`** vs `moon_total` **`3.663 ms`** (`moon_render_ms` `2.572 ms` vs `sun_render_ms` `0.464 ms`, `5.55x`); all 6 Windows GL interop extensions confirmed present on Driver `595.71` (`shm_staging` contingency formally NOT needed). Full analysis and locked W1.6 decisions: [`docs/phase1-decision-memo.md`](docs/phase1-decision-memo.md).
+>
 > **Priority rule:** The **minimum viable baseline** (W1.1–W1.4 yielding a valid RTX 3060 Ti `bench_frames.csv` across 3 runs × 3 regimes + Phase 2 decision memo) takes strict priority over benchmark tooling polish or fancy charts.
 
 ### Goal
@@ -267,9 +269,14 @@ E2E critical path = dispatch + max(sun_pipeline, moon_pipeline) + ipc_overhead +
 
 ---
 
-## 5. Phase 2 — Keep Frames on the GPU *(+ Control Framing v0.2)*
+## 5. Phase 2 — Keep Frames on the GPU *(+ Control Framing v0.2)* *(Active)*
 
-> **Provisional stack notice:** The graphics API and compositor choices below (Vulkan 1.3 vs. D3D12, Godot `d3d12` vs. `vulkan`, Panda3D `GL_EXT_memory_object_win32` vs. `WGL_NV_DX_interop2`) are **provisional** pending Phase 1's RTX 3060 Ti API probe and decision memo.
+> **W1.6 Locked Priorities ([`docs/phase1-decision-memo.md`](docs/phase1-decision-memo.md)):**
+> 1. **GPU Shader Compositor first (`W2.3`):** Eliminates the measured `32.089 ms` (`82.9%`) CPU compositing bottleneck (`facade_trim_ms = 26.134 ms`).
+> 2. **`skip_render` optimization** when `aperture_px == 0` (targets `hidden` vs `fullscreen = 0.95x`; keeps simulation ticking).
+> 3. **Zero-copy GPU interop (`W2.2`/`W2.4`):** Step 2A targets `moon` (Panda3D) via `GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32` (all 6 Windows GL interop extensions confirmed present on Driver `595.71` → **`shm_staging` contingency formally NOT needed**), followed by Step 2B `sun` (Godot 4.8 `forward_plus`).
+>
+> **Workstream status:** `W2.1` **Complete** · `W2.2` **In Progress** (`ring.py` / `SharedSurfaceDesc` / TDR watchdog FSM landed) · `W2.3` **In Progress** (`moderngl` GLSL 330 shader compositor + `--compositor {auto,gpu,cpu}` + `skip_render` hook landed; native DXGI `FLIP_DISCARD` / VK swapchain remains for W2.4).
 
 ### Goal
 
