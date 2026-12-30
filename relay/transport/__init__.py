@@ -1,0 +1,55 @@
+"""Wire framing, protocol errors, handle helpers, and trait-based registry."""
+
+from relay.transport.framing import (
+    ERR_ADAPTER_MISMATCH,
+    ERR_BAD_TOKEN,
+    ERR_CONNECT_TIMEOUT,
+    ERR_DUPLICATE_ID,
+    ERR_FORMAT_UNSUPPORTED,
+    ERR_FRAME_TIMEOUT,
+    ERR_FRAME_TOO_LARGE,
+    ERR_GPU_DEVICE_LOST,
+    ERR_HANDLE_IMPORT,
+    ERR_HEARTBEAT_LOST,
+    ERR_VERSION_MISMATCH,
+    MAX_CONTROL_MSG,
+    MAX_INLINE_BYTES,
+    PROTOCOL_VERSION_V02,
+    FrameChannel,
+    FrameDecoder,
+    ProtocolError,
+    encode_frame,
+)
+from relay.transport.handles import (
+    close_win32_handle,
+    duplicate_handle_to_child,
+    recv_fds_unix,
+    send_fds_unix,
+)
+from relay.transport.registry import select_transport
+
+__all__ = [
+    "MAX_CONTROL_MSG",
+    "MAX_INLINE_BYTES",
+    "PROTOCOL_VERSION_V02",
+    "ERR_BAD_TOKEN",
+    "ERR_VERSION_MISMATCH",
+    "ERR_FRAME_TOO_LARGE",
+    "ERR_DUPLICATE_ID",
+    "ERR_ADAPTER_MISMATCH",
+    "ERR_HANDLE_IMPORT",
+    "ERR_GPU_DEVICE_LOST",
+    "ERR_FORMAT_UNSUPPORTED",
+    "ERR_CONNECT_TIMEOUT",
+    "ERR_FRAME_TIMEOUT",
+    "ERR_HEARTBEAT_LOST",
+    "ProtocolError",
+    "encode_frame",
+    "FrameDecoder",
+    "FrameChannel",
+    "send_fds_unix",
+    "recv_fds_unix",
+    "duplicate_handle_to_child",
+    "close_win32_handle",
+    "select_transport",
+]

@@ -1,7 +1,7 @@
 # Relay — Engineering Roadmap (`v0.1` → `v1.0+`)
 
 > **Status:** Living engineering roadmap anchored to [`docs/handoff-v0.1.md`](docs/handoff-v0.1.md) and commit `dd57c7f` (v0.1 baseline).  
-> **Revision:** v1.1 (incorporates Vision/Scope, Protocol/Architecture, and Systems/Graphics audit fixes).  
+> **Revision:** v1.2 (incorporates Vision/Scope, Protocol/Architecture, Systems/Graphics audit fixes, and modular capability-trait & drop-in adapter plugin architecture — ADR-015).  
 > **Current Phase:** Phase 0 **Complete** → Phase 1 **Next**  
 > **Target Platform:** **Windows (RTX 3060 Ti priority)**; **Linux** supported for cross-platform engines and CI.
 
@@ -52,7 +52,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **0** | Prove the illusion | **Complete** | Two separate engines, live doorway, round-trip crossing & persistent scores | `relay.py`, `moon.py`, `sun/`, `adapters.json`, `test_geometry.py` |
 | **1** | Windows performance baseline | **Next** | Empirical bottleneck breakdown on RTX 3060 Ti + hardened I/O & process cleanup | Dynamic resolution args, non-blocking recv, CSVs, median/p95, P2 decision memo |
-| **2** | Keep frames on the GPU | Planned *(stack provisional)* | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, GPU compositor, 1→2 engines, sync ring, barcode test |
+| **2** | Keep frames on the GPU | Planned *(stack provisional)* | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU compositor, 1→2 engines, sync ring, barcode test |
 | **3** | Make the doorway convincing | Planned | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
 | **4A** | Prove the adapter model (pairs) | Planned | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
 | **4B** | Three-world uninterrupted trip | Planned | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
@@ -291,11 +291,16 @@ Eliminate CPU frame readbacks, CPU orientation flips, and TCP bulk pixel copies 
 
 ### Concrete Workstreams & Sub-Tasks
 
-1. **W2.1 — Control framing `v0.2` & minimal handshake** *(moved forward from Phase 4; fixes L8, L22)*
+1. **W2.1 — Modular `relay/` split, control framing `v0.2` & trait-based handshake** *(moved forward from Phase 4; fixes L8, L22; ADR-015)*
+   - **Decompose monolithic `relay.py` into `relay/`** while preserving `relay.py` at the repo root as a 100%-compatible thin CLI/import facade (`Player`, `mask`, `facade`, `Session`, `W`, `H`, `U`, `V`, `HALF`, and `BENCH_COLUMNS` stay importable from `relay.py`):
+     - `relay/transport/` — `framing.py`, `cpu_tcp.py`, `gpu_win32.py`, `gpu_linux.py`, `registry.py`
+     - `relay/compositor/` — `cpu_rgb.py`, `gpu_compositor.py`, `registry.py`
+     - `relay/portal/` — `geometry.py`, `depth.py` *(P3)*, `oblique.py` *(P3)*
+     - `relay/session/` — `supervision.py` *(migrated from root `supervision.py`)*, `handshake.py`, `session.py`, `handoff.py` *(P5)*
    - Switch control plane framing to **`uint32_le payload_len` + UTF-8 JSON body** (`MAX_CONTROL_MSG = 1 MiB`) with a separate `MAX_INLINE_BYTES` limit (`64 MiB` default) when raw inline frames travel on `--transport cpu`.
    - Retain `--protocol v0.1` compatibility shim during transition.
-   - Pass session auth token via `RELAY_AUTH_TOKEN` env var (fallback CLI flag for v0.1 shim) and support per-platform `command: {"windows": [...], "linux": [...]}` in manifest.
-   - Add minimal **`hello` / `hello_ack`** exchanging `protocol_version: "0.2.0"`, `pid`, GPU `adapter_luid` / `device_uuid`, `origin`, `colorspace`, and supported `transports` / `sync_kinds`.
+   - Pass session auth token via `RELAY_AUTH_TOKEN` env var (fallback CLI flag for v0.1 shim); keep v0.1 `adapters.json` (`sun/`, `moon.py`) backward-compatible while supporting per-platform `command: {"windows": [...], "linux": [...]}` and drop-in `adapters/<name>/adapter.json` manifests.
+   - Add minimal **`hello` / `hello_ack`** exchanging `protocol_version: "0.2.0"`, `pid`, GPU `adapter_luid` / `device_uuid`, and **composable capability traits** (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`) — never hardcoded `engine_type` enums. `relay/transport/registry.py` and `relay/compositor/registry.py` select backends purely via trait negotiation (zero engine-name `if/elif` branches in `relay/`).
    - **OS-specific handle-transfer transport:**
      - **Windows:** TCP loopback (`127.0.0.1`) control plane (or Named Pipes) + `DuplicateHandle()` using `OpenProcess(PROCESS_DUP_HANDLE, False, child_pid)` (or restricted-DACL named NT handles). **Both** host and adapter MUST call `CloseHandle()` on their own NT handle copy **after** GPU import completes (do **NOT** use `DUPLICATE_CLOSE_SOURCE`, which can prematurely invalidate the source handle).
      - **Linux:** **`AF_UNIX` domain socket** (either as the control plane itself or a dedicated handle-setup sideband) using `SCM_RIGHTS` FD passing. *(Passing kernel FDs over TCP loopback is impossible on Linux.)*
@@ -304,7 +309,7 @@ Eliminate CPU frame readbacks, CPU orientation flips, and TCP bulk pixel copies 
    - Producer performs **1 VRAM-to-VRAM GPU copy/blit** from its internal render target into the assigned host-owned slot.
    - Enforce **strict `AdapterLuid` / `deviceUUID` match**; on mismatch emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
    - Lock **color surface format & colorspace contract**: **post-tonemap, sRGB-encoded `u8` stored in `R8G8B8A8_UNORM`** (`colorspace: "srgb_encoded_unorm"`), sampled and blended with explicit sRGB rules matching the compositor swapchain.
-3. **W2.3 — Host GPU compositor (`compositor/`)**
+3. **W2.3 — Host GPU compositor (`compositor/` wrapped by `relay/compositor/gpu_compositor.py`)**
    - Single fullscreen shader/compute pass performing analytic ray-plane portal mask, inset facade ribs, trim glow, UV vertical flip (`v = 1.0 - v` when `origin == "bottom_left"`, zero CPU cost!), and direct swapchain present (DXGI `FLIP_DISCARD` on Windows).
    - Expose `--dump-frame <id> <path.png>` test hook (never used during normal gameplay).
    - Add `skip_render: true` hint when `aperture_px == 0` (if confirmed worthwhile by Phase 1 CSV; destination simulation still ticks!).
@@ -584,11 +589,12 @@ Freeze and publish **Adapter Protocol v1.0** (building on Phase 2's framing `v0.
 1. **W4A.1 — Freeze Protocol v1.0 (`docs/protocol-v1.0.md` + JSON Schemas)**
    - Freeze the length-prefixed UTF-8 JSON framing (`uint32_le + UTF-8`, `MAX_CONTROL_MSG = 1 MiB`) and `inline_planes[]` (`MAX_INLINE_BYTES = 64 MiB`) introduced in Phase 2.
    - Publish full capability negotiation, error codes, heartbeat/timeout hierarchy, and semantic versioning (`MAJOR.MINOR.PATCH`).
-   - Finalize v1.0 **world & portal graph manifest** (`worlds[]` moving `theme` palette colors out of `relay.py`, `portals[]`, `links[]`, per-platform `command: {"windows": [...], "linux": [...]}`), eliminating L3 permanently.
+   - Finalize v1.0 **world & portal graph manifest** (`worlds[]` moving `theme` palette colors out of `relay.py`, `portals[]`, `links[]`) and **drop-in `adapters/<name>/adapter.json` manifest** (`id`, `title`, `platforms`, per-platform `command: {"windows": [...], "linux": [...]}`, `capabilities`), keeping v0.1 `adapters.json` (`sun/`, `moon.py`) backward-compatible and eliminating L3 permanently.
 2. **W4A.2 — Minimal Reference Adapter Template / SDK (`sdk/adapter_template/`) & Conformance Suite**
-   - ~150-line documented reference template + canonical coordinate basis helper library + native interop C header.
-   - `tools/relay_conformance.py`: automated validator testing handshake/token/version rejection, capability fallback, **asymmetric RGB axis-marker basis check** (+X red, +Y green, -Z blue), depth ordering (`R32_SFLOAT`), oblique clip, skybox, heartbeat, shutdown, and disconnect handling — plus an **LH-basis mock adapter** verifying left-handed math inside PR-blocking CI even when Unity is unavailable!
-3. **W4A.3 — Unity third engine adapter (`adapters/unity/`)**
+   - ~150-line documented reference template + canonical coordinate basis helper library + native interop C header + `adapter.json`.
+   - `tools/relay_conformance.py`: automated validator verifying `adapter.json` schema & live trait match, handshake/token/version rejection, capability fallback, **asymmetric RGB axis-marker basis check** (+X red, +Y green, -Z blue), depth ordering (`R32_SFLOAT`), oblique clip, skybox, heartbeat, shutdown, and disconnect handling — plus an **LH-basis mock adapter** verifying left-handed math inside PR-blocking CI even when Unity is unavailable!
+   - **Declarative CI discovery:** `test-linux.yml` and `test-windows.yml` discover adapters from `environments/engines.json` / `adapters/*/adapter.json` so Windows-only engines run only on Windows and cross-platform engines run on both OSes without YAML copy-paste.
+3. **W4A.3 — Unity third engine adapter (`adapters/unity/` with `adapter.json`)**
    - Scene *Vespera* (distinct twilight monolith aesthetic, 3 collectibles, rotating mechanism, foreground pillar, magenta wall behind `z < 0`).
    - LH Y-up `+Z` forward conversion (`z → -z`, quat `(-qx, -qy, qz, qw)`).
    - Dual transport:
@@ -631,6 +637,8 @@ Freeze and publish **Adapter Protocol v1.0** (building on Phase 2's framing `v0.
   "oblique_clip": ["matrix", "clip_plane"],
   "origin": "top_left",
   "colorspace": "srgb_encoded_unorm",
+  "control_mode": "host_locomotion",
+  "platforms": ["windows", "linux"],
   "native_control_handoff": false,
   "rigid_body_transfer": false,
   "audio_stream": false,
@@ -732,7 +740,7 @@ Move beyond host-owned locomotion: pair **one real moddable PC game** with an or
    - **Mandatory:** Camera pose read/write & custom FOV/oblique clip hook; player entity pose + linear/angular velocity read/write; reliable native OS input suppression / cursor-lock control; direct GPU render target capture (D3D11/D3D12/Vulkan); offline single-player mod stability & clear EULA/modding policy.
    - **Preferred:** Open-source/source-available or mature modding API (candidates to evaluate: open-source engines like Luanti/Minetest, or documented single-player mod ecosystems like Minecraft Fabric/Forge, Skyrim SKSE, GTA V ScriptHook).
    - **Explicit non-goal:** Translating inventories, quests, stats, or combat between games.
-2. **W5.2 — Two-phase crossing FSM with explicit `handoff_freeze` (`relay/handoff.py`)**
+2. **W5.2 — Two-phase crossing FSM with explicit `handoff_freeze` (`relay/session/handoff.py`)**
    - Authoritative coordinator inside Relay Host.
    - `APPROACHING` triggers on **proximity** (`dist <= prepare_radius_m`, e.g., `3.0 m`) **OR** inward velocity toward portal plane — **NEVER** requiring `facing portal`, so **backward crossings** work identically! Also handle a fast-path if a teleport/sprint crosses without prior approach frames (clamp safely at threshold while running prepare + freeze).
    - Gate `APPROACHING → COMMITTING` strictly on **`ready == true`**; if destination is not yet ready at the threshold, clamp player safely at threshold or enter `SEALED_FALLBACK`.
@@ -897,6 +905,7 @@ stateDiagram-v2
 | **ADR-012** | Phase 4A pairwise matrix → Phase 4B live 3-world trip (non-recursive depth-1) | Accepted | Isolates adapter bugs in pairs first, then delivers the core 3-game uninterrupted trip vision before P5. | Leaving 3-world routing unscheduled. |
 | **ADR-013** | Authoritative host FSM with `handoff_freeze`, proximity-only approach, `input_epoch` + OS input suppression | Proposed (P5) | Supports forward & backward crossing, guarantees single input owner, and rolls back to an exact frozen pose. | Requiring `facing portal` (breaks backward walk); dropping packets without suppressing OS polling. |
 | **ADR-014** | Explicit non-goals: no recursive portals, no MMO sync, no universal physics solver, no anti-cheat bypass | Accepted | Protects focus until core 3-game trip and P5 handoff succeed. | Premature platformization before P4B/P5. |
+| **ADR-015** | Composable capability traits & modular `relay/` + `adapters/<engine>/` plugin architecture (thin root `relay.py` facade, declarative `adapter.json`, trait-based registries, declarative CI discovery) | Accepted | Avoids unmaintainable `engine_type` conditionals as engines scale; enforces `INV-02` structurally; keeps v0.1 `relay.py` imports and `adapters.json` backward-compatible; eliminates per-engine CI YAML copy-paste. | Hardcoded `engine_type` enums; monolithic `relay.py`; copy-pasted per-engine CI jobs. |
 
 ---
 

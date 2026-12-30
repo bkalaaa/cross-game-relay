@@ -1,7 +1,7 @@
 # Relay — Agent-Readable System Design Specification
 
 > **Document Class:** Normative Engineering Specification for AI Coding Agents  
-> **Authority:** Anchored to [`ROADMAP.md`](../ROADMAP.md) (rev `v1.1`, unanimously approved), [`docs/handoff-v0.1.md`](handoff-v0.1.md), and [`relay.py`](../relay.py) (`v0.1` baseline, commit `dd57c7f`).  
+> **Authority:** Anchored to [`ROADMAP.md`](../ROADMAP.md) (rev `v1.2`, unanimously approved), [`docs/handoff-v0.1.md`](handoff-v0.1.md), and [`relay.py`](../relay.py) (`v0.1` baseline, commit `dd57c7f`).  
 > **Normative Keywords:** `MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY` follow RFC 2119.  
 > **Rule of Use:** Every coding agent MUST read this document before designing, implementing, or reviewing any PR. Any deviation requires an explicit ADR update in `ROADMAP.md` first.
 
@@ -14,7 +14,7 @@
 | ID | Rule | Enforcement / Verification |
 | :--- | :--- | :--- |
 | **INV-01** | **Separate OS Processes, Live Worlds:** Every game engine MUST run in its own independent OS process and continue simulating whether active or observer. Agents MUST NOT merge games into a single process or pause inactive worlds. | Process list shows Host + `N` independent engine PIDs; animations keep advancing when viewed through a doorway. |
-| **INV-02** | **One Adapter Per Game, Zero Pair-Specific Host Edits:** Adding or swapping a game MUST require only one new adapter + config JSON. `relay/` host core MUST NOT branch on game/engine names (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`) and existing adapters MUST NOT be edited to support a new peer. | `git diff` zero-edit gate in Phase 4A; grep lint rejecting engine/world identifiers inside `relay/`. |
+| **INV-02** | **One Adapter Per Game, Zero Pair-Specific Host Edits:** Adding or swapping a game MUST require only one new adapter + config JSON (`adapters/<name>/adapter.json`). Host transport, sync, and compositor backends MUST be selected purely via composable capability-trait negotiation (`relay/transport/registry.py`, `relay/compositor/registry.py`) — `relay/` MUST NOT define hardcoded `engine_type` enums or branch on game/engine names (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`), and existing adapters MUST NOT be edited to support a new peer. | `git diff` zero-edit gate in Phase 4A; grep lint rejecting engine/world identifiers and `engine_type` switches inside `relay/`. |
 | **INV-03** | **Local State Boundary:** Inventories, quests, combat, AI, and save files MUST remain strictly local to each game unless a specific pair explicitly opts into a pairwise translation contract. Relay core MUST NOT define a universal gameplay schema. | `frame_resp.hud_kv` is opaque key-value display data only; no RPG/inventory fields in core protocol. |
 | **INV-04** | **Playable Build Every Phase:** Every completed phase and every merged PR MUST leave a runnable, interactive demo launchable from the repository root (`python relay.py ...`). | Interactive launch smoke test + `--check` pass before merge. |
 | **INV-05** | **Permanent `--transport cpu` Golden Reference:** The packed `RGB8` CPU path (originating in `v0.1`) MUST remain functional forever as the deterministic correctness oracle, headless CI backend, and visual pixel-diff baseline. Agents MUST NOT delete or break `--transport cpu`. | PR-blocking Linux CI runs `--transport cpu` on every commit. |
@@ -32,7 +32,7 @@ Agents MUST stay strictly inside the active phase. Do **NOT** sneak future-phase
 | :--- | :--- | :--- |
 | **P0** *(Done)* | Fixed `z=0` doorway, 2 engines (`Sol`/`Lune`), `v0.1` NDJSON + raw RGB8 over TCP, 5 geometry tests. | — |
 | **P1** *(Next)* | Partial-write/short-read I/O hardening, dynamic `--width`/`--height`, `--out-dir`, process supervision (Job Object / `PR_SET_PDEATHSIG`, `proc.poll()` in `accept()`, log files), non-blocking `selectors` + `bytearray`, `v0.1+telemetry`, `--bench` + `analyze_bench.py` + `validate_bench.py`, RTX 3060 Ti baseline CSV, P2 decision memo. | GPU interop, framing `v0.2`, depth buffers, oblique clipping, 3rd engine. |
-| **P2** | Framing `v0.2` (`uint32_le + UTF-8 JSON`, `hello`/`hello_ack`, `RELAY_AUTH_TOKEN`), host-allocated 3-slot GPU texture ring + 1 VRAM-to-VRAM producer blit, GPU compositor (`FLIP_DISCARD`), Step 2A (1 engine) → Step 2B (2 engines), watchdog/quarantine, barcode test, same-backend CPU vs GPU parity. (`shm_staging` ONLY if Panda3D GL interop spike fails.) | Depth transport, oblique clip, non-`z=0` portals, 3rd engine, native handoff. |
+| **P2** | Modular `relay/` package split (keeping root `relay.py` as thin CLI/import facade) + trait-based registries, framing `v0.2` (`uint32_le + UTF-8 JSON`, `hello`/`hello_ack`, `RELAY_AUTH_TOKEN`), host-allocated 3-slot GPU texture ring + 1 VRAM-to-VRAM producer blit, GPU compositor (`FLIP_DISCARD`), Step 2A (1 engine) → Step 2B (2 engines), watchdog/quarantine, barcode test, same-backend CPU vs GPU parity. (`shm_staging` ONLY if Panda3D GL interop spike fails.) | Depth transport, oblique clip, non-`z=0` portals, 3rd engine, native handoff. |
 | **P3** | Portable `R32_SFLOAT` depth plane + planar `-z` occlusion, corrected Lengyel oblique near-plane clip + skybox/straddle guards, rigid `SE(3)` upright doorways (`s = 1.0`, arbitrary pos + yaw, 90° door), camera pitch, swept capsule crossing + `0.05 m` hysteresis, string-ID addressing (`world_id`, `portal_id`, `link_id`). | Scaled portals (`s != 1.0`) or tilted/rolled doors (**gated to P6.5**), 3rd engine, Protocol v1.0 freeze. |
 | **P4A** | Freeze Protocol `v1.0` + JSON Schemas, `sdk/adapter_template/`, `tools/relay_conformance.py` + LH-basis mock, Unity adapter (`Vespera`), pairwise swap matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) with zero host/peer edits, completed capability gap matrix. | Simultaneous 3-world runtime (P4B), native game control transfer (P5). |
 | **P4B** | Multi-world `N`-node portal graph (`relay/graph.py`), non-recursive depth-1 visibility culling (`skip_render`), config-driven per-world `hud_kv`, live 3-engine uninterrupted trip (`Godot ↔ Unity ↔ Panda3D`). | Recursive portals (non-goal), native game handoff (P5). |
@@ -137,6 +137,8 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
 
 #### Capability Object Schema (`hello.capabilities`)
 
+Adapters declare **composable capability traits** — NOT hardcoded `engine_type` enums. The host's `relay/transport/registry.py` and `relay/compositor/registry.py` match these traits dynamically without engine-name conditionals (`INV-02`).
+
 ```json
 {
   "transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],
@@ -146,6 +148,8 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
   "oblique_clip": ["matrix", "clip_plane"],
   "origin": "top_left",
   "colorspace": "srgb_encoded_unorm",
+  "control_mode": "host_locomotion",
+  "platforms": ["windows", "linux"],
   "native_control_handoff": false,
   "rigid_body_transfer": false,
   "audio_stream": false,
@@ -153,6 +157,9 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
   "max_resolution": [1920, 1080]
 }
 ```
+
+- **`control_mode`:** MUST be `"host_locomotion"` or `"native_handoff"` (Phase 5). Legacy boolean `native_control_handoff` is retained for compatibility and MUST equal `(control_mode == "native_handoff")`.
+- **`platforms`:** Non-empty subset of `["windows", "linux"]` declaring which OSes the adapter builds/runs on.
 
 ### 3.5 Error Code Ranges & Timeout Hierarchy
 
@@ -170,6 +177,61 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
 - `frame_timeout_ms = 2,000` (interactive) / `10,000` (CI `--check`)
 - `heartbeat_interval_ms = 1,000`
 - `heartbeat_miss_limit = 3` (`3,000 ms` dead-peer detection)
+
+### 3.6 Modular Host Boundaries, Drop-In `adapter.json` & CI Discovery *(ADR-015)*
+
+#### 3.6.1 Normative `relay/` Package Boundaries (Starting Phase 2 / W2.1)
+
+Starting in **Phase 2 (W2.1)**, monolithic `relay.py` MUST be decomposed into the modular `relay/` package while preserving root [`relay.py`](../relay.py) as a **100%-compatible thin CLI/import facade**:
+
+- **Root facade invariant:** `Player`, `mask`, `facade`, `Session`, `W`, `H`, `U`, `V`, `HALF`, and `BENCH_COLUMNS` MUST remain importable directly from `relay.py`.
+- **Subpackage boundaries:**
+
+| Package / Module | Phase | Required Responsibility | Hard Boundary Rule |
+| :--- | :---: | :--- | :--- |
+| `relay/transport/framing.py`, `cpu_tcp.py`, `gpu_win32.py`, `gpu_linux.py`, `registry.py` | P2 | `uint32_le` framing, inline CPU RGB/R32F plane reader, Win32 NT handle & Linux `AF_UNIX` `SCM_RIGHTS` backends, trait-based transport registry | `registry.py` MUST negotiate solely on `hello.capabilities` / `adapter.json` traits; zero engine-name branches |
+| `relay/compositor/cpu_rgb.py`, `gpu_compositor.py`, `registry.py` | P2 | Permanent `--transport cpu` RGB8 reference compositor (`INV-05`), wrapper around native GPU compositor (`compositor/`), trait-based compositor registry | `registry.py` selects backend solely from negotiated transport/origin/colorspace/depth traits |
+| `relay/portal/geometry.py`, `depth.py`, `oblique.py` | P2 (`geometry.py`) / P3 | Unified `PortalProjector`, rigid `SE(3)` transforms, planar `-z` depth linearization, corrected Lengyel oblique clip & straddle guard | Pure math / zero socket or subprocess I/O |
+| `relay/session/supervision.py`, `handshake.py`, `session.py`, `handoff.py` | P2 (`supervision`, `handshake`, `session`) / P5 (`handoff`) | Process supervision (migrated from root `supervision.py`), `hello`/`hello_ack` negotiation, session loop, Phase 5 2PC handoff FSM | Zero hardcoded engine/world names or `engine_type` enums |
+| `relay/graph.py` | P4B | Multi-world `worlds[]`/`portals[]`/`links[]` router and depth-1 `skip_render` visibility culling | Driven strictly by config graph |
+
+- **Dependency rule:** Modules inside `relay/` MUST NOT import from `adapters/`, `sun/`, or `moon.py`.
+
+#### 3.6.2 Drop-In Adapter Layout & `adapter.json` Schema (`adapters/<engine>/`)
+
+Every new engine or game adapter (Unity, Unreal, moddable PC games, community adapters) MUST live in a self-contained directory `adapters/<name>/` containing a declarative `adapter.json` manifest:
+
+```json
+{
+  "id": "vespera",
+  "title": "VESPERA   /   UNITY",
+  "platforms": ["windows", "linux"],
+  "command": {
+    "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode"],
+    "linux": ["{adapter_dir}/build/linux/Vespera.x86_64", "-batchmode"]
+  },
+  "capabilities": {
+    "transports": ["gpu_win32_nt", "gpu_linux_dmabuf", "cpu_rgb8_tcp"],
+    "sync_kinds": ["d3d12_fence", "binary_semaphore_pair"],
+    "depth_plane": true,
+    "depth_formats": ["R32_SFLOAT"],
+    "oblique_clip": ["matrix"],
+    "origin": "top_left",
+    "colorspace": "srgb_encoded_unorm",
+    "control_mode": "host_locomotion",
+    "platforms": ["windows", "linux"]
+  }
+}
+```
+
+- **Required top-level fields:** `id` (unique string matching `hello.adapter_id`), `title` (HUD display string), `platforms` (non-empty subset of `["windows", "linux"]`), `command` (map containing command arrays for every OS listed in `platforms`; MUST NOT pass auth tokens in `argv` for `v0.2+`), and `capabilities` (composable trait object whose `platforms` MUST match top-level `platforms`).
+- **Conformance gate:** `tools/relay_conformance.py` MUST validate `adapter.json` schema and confirm declared traits match live `hello.capabilities`.
+- **Backward compatibility:** Existing v0.1 reference worlds (`sun/` and `moon.py`, referenced by root [`adapters.json`](../adapters.json)) MUST remain supported. New adapters MUST use `adapters/<name>/adapter.json`.
+
+#### 3.6.3 Declarative CI Discovery
+
+- `.github/workflows/test-linux.yml` and `.github/workflows/test-windows.yml` MUST discover adapters declaratively from [`environments/engines.json`](../environments/engines.json) and/or `adapters/*/adapter.json`, filtering by `platforms`.
+- Windows-only engines (`platforms: ["windows"]`) MUST execute only on Windows runners; cross-platform engines (`["windows", "linux"]`) MUST execute on both OSes without per-engine YAML copy-paste.
 
 ---
 
@@ -414,7 +476,7 @@ An agent MUST verify every item below before opening or merging a PR:
 - [ ] **Unit tests pass:** `python test_geometry.py` exits `0` (all tests green).
 - [ ] **CPU golden reference intact:** `--transport cpu` passes `--check` (`PASS 78 paired frames ... [3, 3]` for v0.1 Sol/Lune config).
 - [ ] **Playable build intact:** `python relay.py --godot <path>` launches and runs interactively.
-- [ ] **Zero pair-specific coupling:** No game/engine name branches (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`) inside `relay/` core.
+- [ ] **Zero pair-specific coupling:** No `engine_type` enums or game/engine name branches (`sun`, `moon`, `godot`, `panda3d`, `unity`, `unreal`, `vespera`) inside `relay/`; registries negotiate on traits only; new adapters supply valid `adapters/<name>/adapter.json`.
 - [ ] **Clean repo root:** `git status` shows zero stray `*.png`, `*.csv`, or log files in repository root.
 - [ ] **Provenance tagging:** Every reported metric is prefixed `[HW: RTX 3060 Ti, ...]` or `[SW: llvmpipe / WARP, ...]`.
 - [ ] **Safety invariants audited:** No `DUPLICATE_CLOSE_SOURCE`, no `SCM_RIGHTS` over TCP, no `selectors` + `makefile("rb")`, no unbounded GPU fence waits, no undrained child pipes, no secrets in `argv` (`v0.2+`), no `d * 0.5 + 0.5` on OpenGL sampled depth, view-space `C` in Lengyel numerator, planar `-z` occlusion comparison, frustum-corner straddle guard, no `facing portal` guard in handoff.

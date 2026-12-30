@@ -80,6 +80,9 @@ jobs:
       - name: Run Phase 1 supervision & benchmark tool tests
         run: python -m unittest tests/test_phase1_supervision.py -v
 
+      - name: Run Phase 2 protocol & modularity tests
+        run: python -m unittest tests/test_phase2_protocol.py -v
+
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
         env:
           SDL_AUDIODRIVER: dummy

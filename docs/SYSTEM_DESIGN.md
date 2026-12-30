@@ -1,6 +1,6 @@
 # Relay — Visual System Design
 
-> **Alignment:** 100% aligned with [`ROADMAP.md`](../ROADMAP.md) (**rev v1.1**) and anchored to [`docs/handoff-v0.1.md`](handoff-v0.1.md).  
+> **Alignment:** 100% aligned with [`ROADMAP.md`](../ROADMAP.md) (**rev v1.2**) and anchored to [`docs/handoff-v0.1.md`](handoff-v0.1.md).  
 > **Companion Docs:** [`ROADMAP.md`](../ROADMAP.md) (phased plan, ADRs, exit criteria) · [`docs/SYSTEM_DESIGN_AGENTS.md`](SYSTEM_DESIGN_AGENTS.md) (agent & implementation contracts)  
 > **Target Platform:** **Windows (`RTX 3060 Ti` priority)**; **Linux** supported for cross-platform engines and PR-blocking CI.  
 > **Provisional Stack Notice:** Phase 2 GPU compositor/interop specifics (Vulkan 1.3 vs. D3D12, Godot `d3d12` vs. `vulkan`, Panda3D `GL_EXT_memory_object_win32` vs. `WGL_NV_DX_interop2`) remain provisional until Phase 1's RTX 3060 Ti benchmark & API probe memo finalizes them. `shm_staging` is contingency-only.
@@ -23,18 +23,15 @@ Relay separates **control messaging** (lightweight length-prefixed JSON), **OS h
 
 ```mermaid
 flowchart LR
-    subgraph HOST["Relay Host Process (relay.py + Native Compositor)"]
+    subgraph HOST["Relay Host (relay.py facade + modular relay/ package)"]
         direction TB
-        COORD["Session & Portal Graph Router (worlds[], portals[], links[])"]
-        FSM["Traversal & Phase 5 Handoff FSM (input_epoch, RawInput Window)"]
-        CTRL["Control Plane Broker (v0.2/v1.0 uint32_le JSON, Non-Blocking I/O)"]
-        SUP["Process Supervisor (Win32 JobObject / Linux PR_SET_PDEATHSIG)"]
-        COMP["GPU Compositor Shader (DXGI FLIP_DISCARD / Vulkan 1.3) + Watchdog"]
-        CPUREF["CPU Reference Path (--transport cpu, RGB8 + R32F Oracle)"]
-        COORD --> FSM
+        COORD["relay/session/: Supervision, Handshake, Session & Handoff FSM"]
+        PORTAL["relay/portal/: Geometry, Depth Linearization & Oblique Clip"]
+        CTRL["relay/transport/: Framing v0.2/v1.0, CPU TCP, Win32/Linux GPU & Trait Registry"]
+        COMP["relay/compositor/: CPU RGB Oracle, GPU Compositor (FLIP_DISCARD / VK 1.3) & Trait Registry"]
+        COORD --> PORTAL
         COORD --> CTRL
         COORD --> COMP
-        COORD --> CPUREF
     end
 
     subgraph IPC["Transport & Memory Planes"]
@@ -45,19 +42,19 @@ flowchart LR
         INLINE["CPU Reference Bulk Plane: inline_planes[] (RGB8 / R32F, MAX_INLINE_BYTES=64 MiB)"]
     end
 
-    subgraph ADAPTERS["Independent Engine Adapter OS Processes"]
+    subgraph ADAPTERS["Drop-In Engine Adapters (adapters/{engine}/adapter.json + Legacy sun/, moon.py)"]
         direction TB
         GODOT["Godot 4 Adapter — Sol (Forward+ SubViewport + GDExtension | gl_compat CPU)"]
         PANDA["Panda3D 1.10 Adapter — Lune (pandagl + GL_EXT_memory_object / WGL_NV_DX_interop2)"]
-        UNITY["Unity Adapter — Vespera (D3D12/Vulkan Native Plugin | RFloat CPU, LH->RH)"]
-        WINGAME["Windows-Only Moddable PC Game — Phase 5 (D3D11/12/VK Hook + Native OS Input Suppression)"]
+        UNITY["Unity Adapter — Vespera (adapters/unity/, D3D12/VK Plugin | RFloat CPU, LH->RH)"]
+        WINGAME["Windows-Only Moddable PC Game — Phase 5 (adapters/{name}/, Hook + Native OS Input Suppression)"]
     end
 
     CTRL <--> CP
-    SUP -.->|"Lifecycle & Orphan Kill"| ADAPTERS
+    COORD -.->|"Lifecycle & Orphan Kill"| ADAPTERS
     COMP <--> HT
     COMP <-->|"Zero-Copy VRAM Sample (Same AdapterLuid / deviceUUID)"| RING
-    CPUREF <-->|"Golden Oracle Diff"| INLINE
+    COMP <-->|"Golden Oracle Diff (--transport cpu)"| INLINE
 
     CP <--> GODOT
     CP <--> PANDA
@@ -83,7 +80,7 @@ flowchart LR
 - **Adapter identity lock:** Host and adapters verify matching physical GPU `AdapterLuid` (Windows) or `deviceUUID` (Linux) during `hello` / `hello_ack`; mismatches emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
 - **Handle ownership hygiene:** On Windows, `DuplicateHandle()` is called *without* `DUPLICATE_CLOSE_SOURCE`; both host and adapter call `CloseHandle()` on their own handle copy after GPU import. On Linux, kernel FDs travel strictly over `AF_UNIX` `SCM_RIGHTS` (never TCP loopback).
 - **Non-blocking I/O discipline:** Host uses raw non-blocking `socket.recv()` with `selectors` + per-socket `bytearray` buffers (or dedicated reader threads) — never mixing `selectors` with Python's `conn.makefile("rb")`.
-- **Zero-edit universality:** Adding Unity (`Vespera`) or a Phase 5 native game touches only its adapter directory and declarative config; `relay/` core contains zero game-name branches.
+- **Composable trait selection & zero-edit universality:** Adapters declare composable capability traits (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`) in `hello.capabilities` and `adapter.json`. `relay/transport/registry.py` and `relay/compositor/registry.py` select backends strictly by trait negotiation — never hardcoded `engine_type` enums or game-name branches. Adding Unity (`Vespera`) or a Phase 5 native game touches only `adapters/<name>/` and declarative config; `relay/` core remains untouched.
 
 ---
 
@@ -350,19 +347,40 @@ flowchart TB
 
 ## 8. Component & Data Contract Overview
 
+### Modular Host Package (`relay/`) & Drop-In Adapter (`adapters/<engine>/`) Map
+
+Starting in **Phase 2 (W2.1)**, monolithic `relay.py` decomposes into a trait-driven package while root [`relay.py`](../relay.py) stays a 100%-compatible thin CLI/import facade (`Player`, `mask`, `facade`, `Session`, `W`, `H`, `U`, `V`, `HALF`, `BENCH_COLUMNS`):
+
+```text
+relay.py                          # Thin CLI & import facade (100% backward-compatible)
+relay/
+  transport/                      # framing.py, cpu_tcp.py, gpu_win32.py, gpu_linux.py, registry.py
+  compositor/                     # cpu_rgb.py, gpu_compositor.py, registry.py
+  portal/                         # geometry.py, depth.py (P3), oblique.py (P3)
+  session/                        # supervision.py, handshake.py, session.py, handoff.py (P5)
+  graph.py                        # Multi-world depth-1 router (P4B)
+adapters/<engine>/                # Self-contained drop-in plugins (new engines)
+  adapter.json                    # id, title, platforms, command.{windows,linux}, capabilities
+sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
+```
+
+- **Trait negotiation only:** `relay/transport/registry.py` and `relay/compositor/registry.py` select backends strictly from `hello.capabilities` / `adapter.json` traits — zero `engine_type` enums or game-name branches.
+- **Declarative CI discovery:** `.github/workflows/test-linux.yml` and `.github/workflows/test-windows.yml` discover adapters from `environments/engines.json` / `adapters/*/adapter.json`, running Windows-only engines only on Windows and cross-platform engines on both OSes without YAML copy-paste.
+
 ### Module-to-Phase Mapping
 
 | Component / Path | Phase(s) | Responsibility | Key Contracts & Verification |
 | :--- | :---: | :--- | :--- |
-| `relay.py` / `relay/` | P0 → P5 | Host broker, simulation/pose step, non-blocking I/O, process supervision, `--transport cpu` oracle | `test_geometry.py`, `relay.py --check`, zero game-name grep lint (P4A) |
+| `relay.py` facade + `relay/session/` (`supervision.py`, `handshake.py`, `session.py`) | P0 → P5 | Thin CLI/import facade, process supervision, `hello`/`hello_ack` negotiation, session loop, `--transport cpu` oracle | `test_geometry.py`, `relay.py --check`, zero game-name / `engine_type` grep lint (P4A) |
+| `relay/transport/` (`framing.py`, `cpu_tcp.py`, `gpu_win32.py`, `gpu_linux.py`, `registry.py`) | P2 | `uint32_le` framing, CPU TCP inline plane reader, Win32 NT & Linux `SCM_RIGHTS` backends, trait-based transport selection | Framing fuzz suite, `ERR_ADAPTER_MISMATCH` fallback, zero engine-name branches |
 | `analyze_bench.py`, `validate_bench.py` | P1, P2 | Deterministic `--bench` (`hidden`/`partial`/`fullscreen`, `--uncapped`), CSV schema validation, p50/p95/p99 analysis | `bench_frames.csv`, `env_*.json`, mandatory `renderer_kind` tag |
-| `compositor/` (`relay_compositor`) | P2, P3, P4B | Native GPU fullscreen compositor (Vulkan 1.3 / D3D12, DXGI `FLIP_DISCARD`), bounded fence watchdog, depth occlusion, multi-portal masks | Same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
-| `relay/portal_math.py` (`PortalProjector`) | P3 | Unified ray-plane projection, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
-| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability negotiation, error codes (`1000–5999`) | Framing fuzz suite, JSON Schema validation, `--protocol v0.1` shim |
-| `sdk/adapter_template/`, `tools/relay_conformance.py` | P4A | ~150-line developer template, basis helpers, C interop header, automated conformance & RGB axis-marker validator | Clean-dir conformance pass, LH-basis mock in Linux CI |
-| `sun/` (Godot 4), `moon.py` (Panda3D), `adapters/unity/` | P0 → P4B | Independent engine adapters (`Sol`, `Lune`, `Vespera`) supporting both `--transport gpu` and `--transport cpu` | Pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) + Engine Capability Gap matrix |
+| `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, native GPU fullscreen compositor (Vulkan 1.3 / D3D12, DXGI `FLIP_DISCARD`), bounded fence watchdog, trait-based compositor selection | Same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
+| `relay/portal/` (`geometry.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
+| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`) | Framing fuzz suite, JSON Schema validation, `--protocol v0.1` shim |
+| `sdk/adapter_template/`, `tools/relay_conformance.py` | P4A | ~150-line developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator | Clean-dir conformance pass, `adapter.json` trait match, LH-basis mock in Linux CI |
+| `sun/`, `moon.py` (`adapters.json`) & `adapters/<engine>/adapter.json` | P0 → P4B | Independent engine adapters (`Sol`, `Lune`, `Vespera`, future engines) supporting `--transport gpu` and `--transport cpu` | Pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) + Engine Capability Gap matrix |
 | `relay/graph.py`, `configs/triple_sol_vespera_lune.json` | P4B | Arbitrary `N`-world `worlds[]`/`portals[]`/`links[]` router, depth-1 visibility culling (`skip_render`), config-driven `hud_kv` | Uncut 3-world live trip (`Godot → Unity → Panda3D → Unity → Godot`) |
-| `relay/handoff.py`, `tests/test_handoff_faults.py` | P5 | Authoritative 2PC handoff FSM (`APPROACHING` → `FREEZING` → `COMMITTING` → `AWAITING_ACK` → `ACTIVE_DEST`), `input_epoch`, OS input suppression, rollback & `EMERGENCY_EXIT` | Fault injection at every state, 0 dual-input timestamps, uncut native round trip |
+| `relay/session/handoff.py`, `tests/test_handoff_faults.py` | P5 | Authoritative 2PC handoff FSM (`APPROACHING` → `FREEZING` → `COMMITTING` → `AWAITING_ACK` → `ACTIVE_DEST`), `input_epoch`, OS input suppression, rollback & `EMERGENCY_EXIT` | Fault injection at every state, 0 dual-input timestamps, uncut native round trip |
 | Phase 6 Experiments *(strictly gated)* | P6 (after P4A+4B+5) | Single rigid-body 2PC (`6.1`), spatial audio (`6.2`), multi-actor (`6.3`), LAN mTLS + NVENC (`6.4`), scaled/tilted portals (`6.5`) | Opt-in feature flags; P6.5 scales `near_m`, `far_m`, `clip_bias`, and velocity by `s_{A→B}` |
 
 ### Wire & Surface Data Contracts Summary
@@ -370,7 +388,7 @@ flowchart TB
 | Contract | Plane | Key Fields | Defined In |
 | :--- | :--- | :--- | :--- |
 | **Control Frame (`v0.2` / `v1.0`)** | Control | `uint32_le payload_len` + UTF-8 JSON (`<= 1 MiB`), followed by ordered `inline_planes[]` (`<= 64 MiB`) on CPU fallback only | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
-| **`hello` / `hello_ack`** | Control | `protocol_version`, `adapter_id`, `RELAY_AUTH_TOKEN` proof, `pid`, `adapter_luid`/`device_uuid`, `capabilities`, `theme`, `selected_transport` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
+| **`hello` / `hello_ack`** | Control | `protocol_version`, `adapter_id`, `RELAY_AUTH_TOKEN` proof, `pid`, `adapter_luid`/`device_uuid`, `capabilities` (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`), `theme`, `selected_transport` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
 | **`SharedSurfaceDesc` (`surface_init`)** | Control + OS Handle | `surface_id`, `plane` (`color` \| `depth`), `transport`, `format` (`R8G8B8A8_UNORM` \| `R32_SFLOAT`), `colorspace` (`srgb_encoded_unorm`), `origin`, `handoff_layout`, `slot_count=3`, `slots[]`, `sync_kind`, depth metadata (`depth_range`, `reversed_z`, `infinite_far`, `near_m`, `far_m`) | [`ROADMAP.md` §5, §6](../ROADMAP.md) |
 | **`frame_req` / `frame_resp` / `slot_release`** | Control | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera` (`pos`, `rot_quat`, `vel`, `ang_vel`, `fov_v_deg`, `near_m`, `far_m`), `oblique_clip_plane?`, `surface_slot`, `fence_value`, `release_fence_value`, `hud_kv`, `telemetry?` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
 | **Handoff Messages (`v1.1` / `v1.0` ext)** | Control | `handoff_prepare`, `handoff_ready`, `handoff_freeze` / `handoff_freeze_ack`, `handoff_commit`, `handoff_ack`, `handoff_finalize`, `handoff_abort` (`reservation_id`, `crossing_seq`, `input_epoch`, `held_actions[]`) | [`ROADMAP.md` §9](../ROADMAP.md) |

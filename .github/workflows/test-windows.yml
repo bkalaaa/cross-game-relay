@@ -65,6 +65,9 @@ jobs:
       - name: Run Phase 1 supervision & benchmark tool tests (Windows)
         run: python -m unittest tests/test_phase1_supervision.py -v
 
+      - name: Run Phase 2 protocol & modularity tests (Windows)
+        run: python -m unittest tests/test_phase2_protocol.py -v
+
       - name: Verify engine environment & hardware GPU presence
         shell: pwsh
         run: |
