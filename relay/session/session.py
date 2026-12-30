@@ -719,6 +719,12 @@ class Session:
             bytes_rx_by_side[qside] = 0
             adapter_tel[qside] = {}
 
+        gpu_deadlines = {
+            side: time.monotonic() + (self.gpu_watchdog_timeout_ms / 1000.0)
+            for side in gpu_pending
+            if side in self.channels
+        }
+
         def _fallback_gpu_side(
             sel_obj: selectors.BaseSelector,
             fside: int,
@@ -736,6 +742,7 @@ class Session:
                 except Exception:
                     pass
             slot_to_quarantine = gpu_pending.pop(fside, None)
+            gpu_deadlines.pop(fside, None)
             self._teardown_gpu_surface(
                 fside,
                 quarantine_slot=slot_to_quarantine,
@@ -780,12 +787,6 @@ class Session:
                         )
                     depth_payload = payload
             return depth_payload
-
-        gpu_deadlines = {
-            side: time.monotonic() + (self.gpu_watchdog_timeout_ms / 1000.0)
-            for side in gpu_pending
-            if side in self.channels
-        }
 
         sel = selectors.DefaultSelector()
         try:
@@ -1015,6 +1016,7 @@ class Session:
                         t_second = now_ns
                         straggler_side = side
                     raw_frames[side] = color_payload
+                    gpu_deadlines.pop(side, None)
                     sel.unregister(channel.sock)
 
                 if len(raw_frames) == len(expected_sides):
@@ -1043,16 +1045,16 @@ class Session:
                     continue
 
                 rem = deadline - now_mono
-                if gpu_deadlines:
-                    active_gpu_rem = min(
-                        dl - now_mono
-                        for s, dl in gpu_deadlines.items()
-                        if s not in raw_frames
-                    )
-                    rem = min(rem, max(0.0, active_gpu_rem))
+                active_gpu_rems = [
+                    dl - now_mono
+                    for s, dl in gpu_deadlines.items()
+                    if s not in raw_frames
+                ]
+                if active_gpu_rems:
+                    rem = min(rem, max(0.0, min(active_gpu_rems)))
                 if rem <= 0:
                     raise TimeoutError(f"Timed out waiting for frame {self.serial} from adapters")
-                events = sel.select(timeout=min(0.05 if gpu_deadlines else 0.25, rem))
+                events = sel.select(timeout=min(0.05 if active_gpu_rems else 0.25, rem))
                 if not events:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
