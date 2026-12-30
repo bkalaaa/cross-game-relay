@@ -7,6 +7,12 @@ var score = 0
 var ready_to_render = true
 var buffer := ""
 var serial = 0
+var req_telemetry = false
+var t_req_start_us = 0
+var last_ipc_send_us = 0
+var target_width = 640
+var target_height = 360
+var meta_out = ""
 
 func box(pos, size, tint):
     var obj = MeshInstance3D.new()
@@ -19,9 +25,89 @@ func box(pos, size, tint):
     obj.position = pos
     return obj
 
-func _initialize():
+func _parse_user_args():
     var args = OS.get_cmdline_user_args()
-    peer.connect_to_host("127.0.0.1", int(args[0]))
+    var positional = []
+    var i = 0
+    while i < args.size():
+        var a = args[i]
+        if a == "--width" and i + 1 < args.size():
+            target_width = int(args[i + 1])
+            i += 2
+        elif a == "--height" and i + 1 < args.size():
+            target_height = int(args[i + 1])
+            i += 2
+        elif a == "--meta-out" and i + 1 < args.size():
+            meta_out = args[i + 1]
+            i += 2
+        else:
+            positional.append(a)
+            i += 1
+    return positional
+
+func _write_metadata():
+    if meta_out == "":
+        return
+    var adapter_name = RenderingServer.get_video_adapter_name()
+    var adapter_vendor = RenderingServer.get_video_adapter_vendor()
+    var api_version = RenderingServer.get_video_adapter_api_version()
+    var rendering_device_available = RenderingServer.get_rendering_device() != null
+    var ver = Engine.get_version_info()
+    var meta = {
+        "adapter_id": "sun",
+        "engine": "godot",
+        "engine_version": "%d.%d.%d" % [ver.major, ver.minor, ver.patch],
+        "os": OS.get_name(),
+        "rendering_method": ProjectSettings.get_setting("rendering/renderer/rendering_method", "unknown"),
+        "video_adapter_name": adapter_name,
+        "video_adapter_vendor": adapter_vendor,
+        "video_adapter_api_version": api_version,
+        "rendering_device_available": rendering_device_available,
+        "width": target_width,
+        "height": target_height,
+        "vsync_mode": DisplayServer.window_get_vsync_mode()
+    }
+    var f = FileAccess.open(meta_out, FileAccess.WRITE)
+    if f != null:
+        f.store_string(JSON.stringify(meta, "  "))
+        f.close()
+
+func _send_all(bytes: PackedByteArray) -> bool:
+    var total = bytes.size()
+    var sent = 0
+    var t_start_us = Time.get_ticks_usec()
+    while sent < total:
+        peer.poll()
+        var status = peer.get_status()
+        if status != StreamPeerTCP.STATUS_CONNECTED:
+            return false
+        var end_idx = mini(sent + 262144, total)
+        var chunk = bytes.slice(sent, end_idx)
+        var res = peer.put_partial_data(chunk)
+        var err = res[0]
+        var n = res[1]
+        if err == ERR_BUSY:
+            if Time.get_ticks_usec() - t_start_us > 5000000:
+                return false
+            OS.delay_usec(100)
+            continue
+        if err != OK:
+            return false
+        sent += n
+        if sent < total and n == 0:
+            if Time.get_ticks_usec() - t_start_us > 5000000:
+                return false
+            OS.delay_usec(100)
+    return true
+
+func _initialize():
+    var positional = _parse_user_args()
+    if target_width != 640 or target_height != 360:
+        DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_RESIZE_DISABLED, false)
+        DisplayServer.window_set_size(Vector2i(target_width, target_height))
+        root.size = Vector2i(target_width, target_height)
+    _write_metadata()
+    peer.connect_to_host("127.0.0.1", int(positional[0]))
     RenderingServer.set_default_clear_color(Color("ffcc99"))
     camera.fov = 60
     camera.near = 0.025
@@ -56,28 +142,38 @@ func _initialize():
     for x in [-1.8,0,1.8]:
         var gem=box(Vector3(x,1,7+abs(x)),Vector3.ONE*.48,"00f6d8")
         gems.append(gem)
-    call_deferred("hello")
+    call_deferred("hello", positional[1])
 
-func hello():
+func hello(token: String):
     while peer.get_status()==StreamPeerTCP.STATUS_CONNECTING:
         peer.poll()
         await process_frame
     peer.set_no_delay(true)
-    peer.put_data(("sun "+OS.get_cmdline_user_args()[1]+"\n").to_utf8_buffer())
+    if not _send_all(("sun " + token + "\n").to_utf8_buffer()):
+        quit()
 
 func _process(_dt):
     peer.poll()
     if peer.get_status() in [StreamPeerTCP.STATUS_NONE,StreamPeerTCP.STATUS_ERROR]:
         quit()
         return false
-    if not ready_to_render or peer.get_available_bytes()==0:
+    if not ready_to_render:
         return false
-    buffer+=peer.get_utf8_string(peer.get_available_bytes())
-    if not buffer.ends_with("\n"):
+    var avail = peer.get_available_bytes()
+    if avail > 0:
+        buffer += peer.get_utf8_string(avail)
+    var nl = buffer.find("\n")
+    if nl == -1:
         return false
-    var req=JSON.parse_string(buffer)
-    buffer=""
+    var line = buffer.substr(0, nl)
+    buffer = buffer.substr(nl + 1)
+    t_req_start_us = Time.get_ticks_usec()
+    var req = JSON.parse_string(line)
+    if req == null or not (req is Dictionary):
+        quit()
+        return false
     serial=int(req.id)
+    req_telemetry = bool(req.get("telemetry", false))
     camera.position=Vector3(req.x,1.6,req.z)
     camera.rotation.y=-req.yaw
     for i in range(spinning.size()):
@@ -94,9 +190,27 @@ func _process(_dt):
     return false
 
 func reply():
+    var t_post_draw_us = Time.get_ticks_usec()
+    var t_render_us = t_post_draw_us - t_req_start_us
     var im=root.get_texture().get_image()
+    var t_after_readback_us = Time.get_ticks_usec()
+    var t_readback_us = t_after_readback_us - t_post_draw_us
+    if im.get_width() != target_width or im.get_height() != target_height:
+        im.resize(target_width, target_height, Image.INTERPOLATE_NEAREST)
     im.convert(Image.FORMAT_RGB8)
     var data=im.get_data()
-    peer.put_data(("%d %d %d\n"%[serial,score,data.size()]).to_utf8_buffer())
-    peer.put_data(data)
+    var t_after_convert_us = Time.get_ticks_usec()
+    var t_convert_us = t_after_convert_us - t_after_readback_us
+    var header = ""
+    if req_telemetry:
+        header = "%d %d %d %d %d %d %d\n" % [serial, score, data.size(), t_render_us, t_readback_us, t_convert_us, last_ipc_send_us]
+    else:
+        header = "%d %d %d\n" % [serial, score, data.size()]
+    var t_send_start_us = Time.get_ticks_usec()
+    var ok_h = _send_all(header.to_utf8_buffer())
+    var ok_d = _send_all(data) if ok_h else false
+    last_ipc_send_us = Time.get_ticks_usec() - t_send_start_us
+    if not ok_d:
+        quit()
+        return
     ready_to_render=true

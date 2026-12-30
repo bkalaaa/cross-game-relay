@@ -77,6 +77,9 @@ jobs:
       - name: Run core portal geometry tests
         run: python test_geometry.py -v
 
+      - name: Run Phase 1 supervision & benchmark tool tests
+        run: python -m unittest tests/test_phase1_supervision.py -v
+
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
         env:
           SDL_AUDIODRIVER: dummy
@@ -88,12 +91,31 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python "$GITHUB_WORKSPACE/relay.py" --godot "$GODOT_BIN" --check
 
+      - name: Run Phase 1 benchmark smoke, validate & analyze [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python relay.py --godot "$GODOT_BIN" --bench --smoke --uncapped --width 1280 --height 720 --out-dir ci-artifacts/linux-bench
+          python validate_bench.py ci-artifacts/linux-bench/bench_frames.csv
+          python analyze_bench.py ci-artifacts/linux-bench/bench_frames.csv
+
       - name: Upload Linux preview artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: linux-preview-frames
           path: ci-artifacts/linux/*.png
+          if-no-files-found: ignore
+
+      - name: Upload Linux Phase 1 bench smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-smoke
+          path: ci-artifacts/linux-bench/
           if-no-files-found: ignore
 
   linux-unity-adapter:

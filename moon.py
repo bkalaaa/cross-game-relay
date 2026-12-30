@@ -1,6 +1,13 @@
 """Independent Panda3D adapter. Map (x,y,z) to Panda (x,-z,y)."""
 
-import socket, sys, json, math
+import argparse
+import json
+import math
+import platform
+import socket
+import sys
+import time
+from pathlib import Path
 from panda3d.core import (
     loadPrcFileData,
     Texture,
@@ -9,10 +16,18 @@ from panda3d.core import (
     AmbientLight,
 )
 
+parser = argparse.ArgumentParser(add_help=False)
+parser.add_argument("--width", type=int, default=640)
+parser.add_argument("--height", type=int, default=360)
+parser.add_argument("--meta-out", default="")
+opts, positional = parser.parse_known_args(sys.argv[1:])
+
+W, H = opts.width, opts.height
+
 loadPrcFileData(
     "",
-    """window-type offscreen
-win-size 640 360
+    f"""window-type offscreen
+win-size {W} {H}
 audio-library-name null
 sync-video false
 notify-level warning
@@ -23,10 +38,54 @@ from direct.showbase.ShowBase import ShowBase
 app = ShowBase(windowType="offscreen")
 app.disableMouse()
 app.setBackgroundColor(0.045, 0.051, 0.16)
-app.camLens.setFov(math.degrees(2 * math.atan(16 / 9 * math.tan(math.pi / 6))), 60)
+aspect = W / H
+app.camLens.setFov(math.degrees(2 * math.atan(aspect * math.tan(math.pi / 6))), 60)
 app.camLens.setNearFar(0.025, 200)
 tex = Texture()
 app.win.addRenderTexture(tex, GraphicsOutput.RTMCopyRam, GraphicsOutput.RTPColor)
+
+if opts.meta_out:
+    gsg = app.win.getGsg()
+    pipe = app.pipe
+    ext_names = [
+        "GL_EXT_memory_object",
+        "GL_EXT_memory_object_win32",
+        "GL_EXT_memory_object_fd",
+        "GL_EXT_semaphore",
+        "GL_EXT_semaphore_win32",
+        "GL_EXT_semaphore_fd",
+        "WGL_NV_DX_interop",
+        "WGL_NV_DX_interop2",
+    ]
+    extensions = {}
+    if gsg is not None:
+        for ext in ext_names:
+            try:
+                extensions[ext] = bool(gsg.hasExtension(ext))
+            except Exception:
+                extensions[ext] = False
+    def _safe_str(fn, fallback="unknown"):
+        try:
+            val = fn()
+            return str(val) if val is not None else fallback
+        except Exception:
+            return fallback
+
+    meta = {
+        "adapter_id": "moon",
+        "engine": "panda3d",
+        "os": platform.system(),
+        "pipe_interface": _safe_str(pipe.getInterfaceName) if pipe else "unknown",
+        "driver_renderer": _safe_str(gsg.getDriverRenderer) if gsg else "unknown",
+        "driver_vendor": _safe_str(gsg.getDriverVendor) if gsg else "unknown",
+        "driver_version": _safe_str(gsg.getDriverVersion) if gsg else "unknown",
+        "width": W,
+        "height": H,
+        "interop_extensions": extensions,
+    }
+    Path(opts.meta_out).parent.mkdir(parents=True, exist_ok=True)
+    Path(opts.meta_out).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
 for light, c in [
     (DirectionalLight("key"), (0.55, 0.77, 1, 1)),
     (AmbientLight("fill"), (0.52, 0.47, 0.76, 1)),
@@ -79,12 +138,14 @@ for j in range(3):
         part.reparentTo(ring)
     rings.append(ring)
 gems = [box(x, 1, 6 + abs(x), 0.48, 0.48, 0.48, "ffac41") for x in (-1.8, 0, 1.8)]
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s = socket.create_connection(("127.0.0.1", int(positional[0])))
 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-s.sendall(f"moon {sys.argv[2]}\n".encode())
+s.sendall(f"moon {positional[1]}\n".encode())
 score = 0
+last_ipc_send_us = 0
 for line in s.makefile("rb"):
     r = json.loads(line)
+    t0 = time.perf_counter_ns()
     x, z, t = r["x"], r["z"], r["t"]
     app.camera.setPos(x, -z, 1.6)
     app.camera.setHpr(-math.degrees(r["yaw"]), 0, 0)
@@ -101,5 +162,18 @@ for line in s.makefile("rb"):
             score += 1
             gem.hide()
     app.graphicsEngine.renderFrame()
-    rgb = memoryview(tex.getRamImageAs("RGB")).tobytes()
-    s.sendall(f"{r['id']} {score} {len(rgb)}\n".encode() + rgb)
+    t1 = time.perf_counter_ns()
+    ram = tex.getRamImageAs("RGB")
+    t2 = time.perf_counter_ns()
+    rgb = memoryview(ram).tobytes()
+    t3 = time.perf_counter_ns()
+    if r.get("telemetry"):
+        header = (
+            f"{r['id']} {score} {len(rgb)} "
+            f"{(t1 - t0) // 1000} {(t2 - t1) // 1000} {(t3 - t2) // 1000} {last_ipc_send_us}\n"
+        ).encode()
+    else:
+        header = f"{r['id']} {score} {len(rgb)}\n".encode()
+    t4 = time.perf_counter_ns()
+    s.sendall(header + rgb)
+    last_ipc_send_us = (time.perf_counter_ns() - t4) // 1000

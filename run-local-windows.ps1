@@ -19,15 +19,24 @@
 .EXAMPLE
   .\run-local-windows.ps1 -GodotPath "C:\Tools\Godot.exe"
   Uses an existing local Godot 4 executable instead of downloading Godot 4.8-stable.
+
+.EXAMPLE
+  .\run-local-windows.ps1 -Bench -Width 640 -Height 360
+  Runs Phase 1 benchmark (uncapped by default; pass -Capped for 60 FPS cap), validates bench_frames.csv, and writes summary.md.
 #>
 param(
     [string]$GodotPath = "",
     [switch]$Play,
+    [switch]$Bench,
+    [int]$Width = 640,
+    [int]$Height = 360,
+    [switch]$Capped,
     [switch]$SkipSetup,
     [switch]$SkipGpuIntegration
 )
 
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
 $RootDir = $PSScriptRoot
 
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -81,13 +90,44 @@ if (-not $SkipSetup) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# 5. Launch interactive playable mode OR run the full Windows test suite
+# 5. Launch interactive playable mode, Phase 1 benchmark, OR full Windows test suite
 if ($Play) {
     $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
     $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
     $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
     Write-Host "[windows-local] Launching interactive Relay (Sol + Lune)..." -ForegroundColor Green
     & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe
+    exit $LASTEXITCODE
+}
+
+if ($Bench) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
+    $OutDir = Join-Path $RootDir "artifacts\phase1"
+    $CsvPath = Join-Path $OutDir "bench_frames.csv"
+
+    $BenchArgs = @(
+        (Join-Path $RootDir "relay.py"),
+        "--godot", $GodotExe,
+        "--bench"
+    )
+    if (-not $Capped) {
+        $BenchArgs += "--uncapped"
+    }
+    $BenchArgs += @("--width", "$Width", "--height", "$Height", "--out-dir", $OutDir)
+
+    $UncappedFlag = -not $Capped
+    Write-Host "[windows-local] Running Phase 1 benchmark (${Width}x${Height}, uncapped=$UncappedFlag)..." -ForegroundColor Green
+    & $PythonExe @BenchArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "[windows-local] Validating $CsvPath..." -ForegroundColor Cyan
+    & $PythonExe (Join-Path $RootDir "validate_bench.py") $CsvPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "[windows-local] Analyzing $CsvPath..." -ForegroundColor Cyan
+    & $PythonExe (Join-Path $RootDir "analyze_bench.py") $CsvPath
     exit $LASTEXITCODE
 }
 
