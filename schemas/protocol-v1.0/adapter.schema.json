@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/adapter.schema.json",
+  "title": "Relay Adapter Manifest (v1.0)",
+  "description": "Declarative drop-in adapter.json manifest schema for Relay Protocol v1.0.",
+  "type": "object",
+  "required": [
+    "id",
+    "title",
+    "platforms",
+    "command",
+    "capabilities"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "description": "Unique adapter identifier matching hello.adapter_id."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "HUD display label for this world/adapter."
+    },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "windows",
+          "linux"
+        ]
+      },
+      "description": "Operating systems supported by this adapter."
+    },
+    "command": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Per-platform launch command arrays. Supports {python} and {adapter_dir} substitution. Never pass auth tokens in argv.",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "linux": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "capabilities": {
+      "type": "object",
+      "required": [
+        "transports",
+        "platforms"
+      ],
+      "properties": {
+        "transports": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sync_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "depth_plane": {
+          "type": "boolean"
+        },
+        "depth_formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "oblique_clip": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "matrix",
+              "clip_plane",
+              "shader_discard"
+            ]
+          }
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "top_left",
+            "bottom_left"
+          ]
+        },
+        "colorspace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "control_mode": {
+          "type": "string",
+          "enum": [
+            "host_locomotion",
+            "native_handoff"
+          ]
+        },
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        "native_control_handoff": {
+          "type": "boolean"
+        },
+        "rigid_body_transfer": {
+          "type": "boolean"
+        },
+        "audio_stream": {
+          "type": "boolean"
+        },
+        "multi_portal": {
+          "type": "boolean"
+        },
+        "max_resolution": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "platforms": {
+            "contains": {
+              "const": "windows"
+            }
+          }
+        },
+        "required": [
+          "platforms"
+        ]
+      },
+      "then": {
+        "properties": {
+          "command": {
+            "required": [
+              "windows"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "platforms": {
+            "contains": {
+              "const": "linux"
+            }
+          }
+        },
+        "required": [
+          "platforms"
+        ]
+      },
+      "then": {
+        "properties": {
+          "command": {
+            "required": [
+              "linux"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

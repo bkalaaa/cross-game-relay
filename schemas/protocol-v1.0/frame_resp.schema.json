@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/frame_resp.schema.json",
+  "title": "Relay Frame Response Message (v1.0)",
+  "description": "Adapter-to-host per-frame response carrying opaque HUD state, events, optional GPU slot commit, or inline CPU planes.",
+  "type": "object",
+  "required": [
+    "type",
+    "frame_id",
+    "status",
+    "hud_kv",
+    "events"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "frame_resp"
+    },
+    "frame_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "skipped",
+        "error"
+      ]
+    },
+    "surface_slot": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fence_value": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hud_kv": {
+      "type": "object",
+      "description": "Opaque per-world key-value HUD display data (INV-03)."
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "render_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "readback_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "convert_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ipc_send_us": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "inline_planes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "plane",
+          "format",
+          "byte_len"
+        ],
+        "properties": {
+          "plane": {
+            "type": "string",
+            "minLength": 1
+          },
+          "format": {
+            "type": "string",
+            "minLength": 1
+          },
+          "byte_len": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": true
+}

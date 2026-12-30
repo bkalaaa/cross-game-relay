@@ -1,9 +1,11 @@
-"""v0.2 hello/hello_ack negotiation and per-platform adapter command resolution."""
+"""v0.2/v1.0 hello/hello_ack negotiation and adapter manifest resolution."""
 
 from __future__ import annotations
 
 import hmac
+import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from relay.compositor.registry import registered_compositor_transports
@@ -14,33 +16,56 @@ from relay.transport.framing import (
     ERR_FORMAT_UNSUPPORTED,
     ERR_VERSION_MISMATCH,
     PROTOCOL_VERSION_V02,
+    PROTOCOL_VERSION_V10,
     ProtocolError,
 )
 from relay.transport.registry import (
     CPU_TRANSPORT,
+    SUPPORTED_PLATFORMS,
     normalize_platform_name,
     select_transport,
     validate_capability_traits,
 )
 
+_REQUIRED_MANIFEST_FIELDS = ("id", "title", "platforms", "command", "capabilities")
+VALID_OBLIQUE_CLIP_MODES = frozenset({"matrix", "clip_plane", "shader_discard"})
 
-def _is_supported_v02_version(version: Any) -> bool:
+
+def _validate_oblique_clip(caps: dict[str, Any]) -> list[str]:
+    raw_oblique_clip = caps.get("oblique_clip", [])
+    if not isinstance(raw_oblique_clip, list) or not all(
+        isinstance(item, str) and item in VALID_OBLIQUE_CLIP_MODES
+        for item in raw_oblique_clip
+    ):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"capabilities.oblique_clip items must be in {sorted(VALID_OBLIQUE_CLIP_MODES)}",
+        )
+    return list(raw_oblique_clip)
+
+
+def _negotiate_protocol_version(version: Any) -> str | None:
     if not isinstance(version, str):
-        return False
+        return None
     parts = version.split(".")
-    return (
-        len(parts) == 3
-        and parts[0] == "0"
-        and parts[1] == "2"
-        and parts[2].isascii()
-        and parts[2].isdigit()
-    )
+    if len(parts) != 3 or not (parts[2].isascii() and parts[2].isdigit()):
+        return None
+    if parts[0] == "0" and parts[1] == "2":
+        return PROTOCOL_VERSION_V02
+    if parts[0] == "1" and parts[1] == "0":
+        return PROTOCOL_VERSION_V10
+    return None
 
 
-def _reject(code: int, detail: str) -> dict[str, Any]:
+def _reject(
+    code: int,
+    detail: str,
+    *,
+    protocol_version: str = PROTOCOL_VERSION_V02,
+) -> dict[str, Any]:
     return {
         "type": "hello_ack",
-        "protocol_version": PROTOCOL_VERSION_V02,
+        "protocol_version": protocol_version,
         "accepted": False,
         "selected_transport": None,
         "selected_sync_kind": None,
@@ -65,6 +90,10 @@ def negotiate_hello(
     if not isinstance(msg, dict) or msg.get("type") != "hello":
         return _reject(ERR_FORMAT_UNSUPPORTED, "Expected 'hello' message")
 
+    version = msg.get("protocol_version")
+    negotiated_version = _negotiate_protocol_version(version)
+    ack_version = negotiated_version if negotiated_version is not None else PROTOCOL_VERSION_V02
+
     token = msg.get("token")
     token_ok = False
     if isinstance(token, str) and isinstance(expected_token, str) and expected_token:
@@ -76,26 +105,42 @@ def negotiate_hello(
         except UnicodeEncodeError:
             token_ok = False
     if not token_ok:
-        return _reject(ERR_BAD_TOKEN, "Invalid authentication token")
+        return _reject(ERR_BAD_TOKEN, "Invalid authentication token", protocol_version=ack_version)
 
-    version = msg.get("protocol_version")
-    if not _is_supported_v02_version(version):
+    if negotiated_version is None:
         return _reject(
             ERR_VERSION_MISMATCH,
-            f"Unsupported protocol_version {version!r}; expected '0.2.<patch>'",
+            f"Unsupported protocol_version {version!r}; expected '0.2.<patch>' or '1.0.<patch>'",
         )
 
     adapter_id = msg.get("adapter_id")
     if not isinstance(adapter_id, str) or adapter_id not in allowed_ids:
-        return _reject(ERR_BAD_TOKEN, f"Unknown adapter_id {adapter_id!r}")
+        return _reject(
+            ERR_BAD_TOKEN,
+            f"Unknown adapter_id {adapter_id!r}",
+            protocol_version=negotiated_version,
+        )
     if adapter_id in connected_ids:
-        return _reject(ERR_DUPLICATE_ID, f"Duplicate adapter_id {adapter_id!r}")
+        return _reject(
+            ERR_DUPLICATE_ID,
+            f"Duplicate adapter_id {adapter_id!r}",
+            protocol_version=negotiated_version,
+        )
 
     caps = msg.get("capabilities")
     try:
         validate_capability_traits(caps)
+        oblique_clip = _validate_oblique_clip(caps)
     except ProtocolError as exc:
-        return _reject(exc.code, exc.detail)
+        return _reject(exc.code, exc.detail, protocol_version=negotiated_version)
+
+    raw_depth_plane = caps.get("depth_plane", False)
+    if not isinstance(raw_depth_plane, bool):
+        return _reject(
+            ERR_FORMAT_UNSUPPORTED,
+            "capabilities.depth_plane must be a boolean",
+            protocol_version=negotiated_version,
+        )
 
     active_compositors = (
         registered_compositor_transports()
@@ -140,11 +185,11 @@ def negotiate_hello(
         )
     except ProtocolError as exc:
         detail = mismatch_reason if exc.code == ERR_ADAPTER_MISMATCH and mismatch_reason else exc.detail
-        return _reject(exc.code, detail)
+        return _reject(exc.code, detail, protocol_version=negotiated_version)
 
     selected_features: dict[str, Any] = {
-        "depth_plane": False,
-        "oblique_clip": [],
+        "depth_plane": bool(raw_depth_plane),
+        "oblique_clip": oblique_clip,
         "origin": caps.get("origin", "top_left"),
         "colorspace": caps.get("colorspace", "srgb_encoded_unorm"),
         "control_mode": caps.get("control_mode", "host_locomotion"),
@@ -152,7 +197,7 @@ def negotiate_hello(
 
     ack: dict[str, Any] = {
         "type": "hello_ack",
-        "protocol_version": PROTOCOL_VERSION_V02,
+        "protocol_version": negotiated_version,
         "accepted": True,
         "selected_transport": selected_transport,
         "selected_sync_kind": selected_sync_kind,
@@ -168,12 +213,99 @@ def negotiate_hello(
     return ack
 
 
+def load_adapter_manifest(path: Path) -> dict[str, Any]:
+    """Load and validate a drop-in adapter.json manifest, recording _adapter_dir."""
+    manifest_path = Path(path).resolve()
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"Unable to read adapter manifest {manifest_path}: {exc}",
+        ) from exc
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"Invalid JSON in adapter manifest {manifest_path}: {exc}",
+        ) from exc
+    if not isinstance(data, dict):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"Adapter manifest {manifest_path} root must be a JSON object",
+        )
+
+    missing = [field for field in _REQUIRED_MANIFEST_FIELDS if field not in data]
+    if missing:
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"Adapter manifest {manifest_path} missing required field(s): {', '.join(missing)}",
+        )
+
+    adapter_id = data["id"]
+    if not isinstance(adapter_id, str) or not adapter_id.strip():
+        raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "adapter.json field 'id' must be a non-empty string")
+    title = data["title"]
+    if not isinstance(title, str) or not title.strip():
+        raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "adapter.json field 'title' must be a non-empty string")
+
+    platforms = data["platforms"]
+    if (
+        not isinstance(platforms, list)
+        or not platforms
+        or not all(isinstance(p, str) and p in SUPPORTED_PLATFORMS for p in platforms)
+    ):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            f"adapter.json field 'platforms' must be a non-empty subset of {sorted(SUPPORTED_PLATFORMS)}",
+        )
+
+    command = data["command"]
+    if not isinstance(command, dict):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            "adapter.json field 'command' must be a per-platform mapping",
+        )
+    for plat in platforms:
+        plat_cmd = command.get(plat)
+        if (
+            not isinstance(plat_cmd, list)
+            or not plat_cmd
+            or not all(isinstance(arg, str) and arg for arg in plat_cmd)
+        ):
+            raise ProtocolError(
+                ERR_FORMAT_UNSUPPORTED,
+                f"adapter.json command.{plat} must be a non-empty list of non-empty strings",
+            )
+
+    caps = data["capabilities"]
+    validate_capability_traits(caps)
+    _validate_oblique_clip(caps)
+    caps_platforms = caps.get("platforms")
+    if caps_platforms is None or set(caps_platforms) != set(platforms):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            "adapter.json capabilities.platforms must match top-level platforms",
+        )
+    transports = caps.get("transports")
+    if not isinstance(transports, list) or not transports or not all(isinstance(t, str) and t for t in transports):
+        raise ProtocolError(
+            ERR_FORMAT_UNSUPPORTED,
+            "adapter.json capabilities.transports must be a non-empty list of strings",
+        )
+
+    manifest = dict(data)
+    manifest["_adapter_dir"] = str(manifest_path.parent)
+    return manifest
+
+
 def resolve_adapter_command(
     config: dict[str, Any],
     platform_name: str | None = None,
     template_vars: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Resolve v0.1 list commands or v0.2 per-platform command maps."""
+    """Resolve v0.1 list commands or v0.2/v1.0 per-platform command maps."""
     adapter_id = config.get("id", "<unknown>")
     raw_cmd = config.get("command")
     if isinstance(raw_cmd, list):
@@ -203,7 +335,9 @@ def resolve_adapter_command(
         raise ProtocolError(ERR_FORMAT_UNSUPPORTED, f"Adapter {adapter_id!r} command list is empty")
 
     fmt_vars: dict[str, Any] = {"python": sys.executable}
-    if "adapter_dir" in config:
+    if "_adapter_dir" in config:
+        fmt_vars["adapter_dir"] = str(config["_adapter_dir"])
+    elif "adapter_dir" in config:
         fmt_vars["adapter_dir"] = str(config["adapter_dir"])
     if template_vars:
         fmt_vars.update(template_vars)

@@ -1,4 +1,4 @@
-"""Modular host Session supporting legacy v0.1 NDJSON and v0.2 framed protocols."""
+"""Modular host Session supporting legacy v0.1 NDJSON and v0.2/v1.0 framed protocols."""
 
 from __future__ import annotations
 
@@ -61,8 +61,10 @@ class Session:
         host_device_uuid: str | None = None,
         request_depth: bool = False,
     ) -> None:
-        if protocol not in ("v0.1", "v0.2"):
-            raise ValueError(f"Unsupported protocol {protocol!r}; expected 'v0.1' or 'v0.2'")
+        if protocol not in ("v0.1", "v0.2", "v1.0"):
+            raise ValueError(
+                f"Unsupported protocol {protocol!r}; expected 'v0.1', 'v0.2', or 'v1.0'"
+            )
         if transport not in ("auto", "gpu", "cpu"):
             raise ValueError(f"Unsupported transport {transport!r}; expected 'auto', 'gpu', or 'cpu'")
         if compositor not in ("auto", "gpu", "cpu"):
@@ -118,7 +120,7 @@ class Session:
         self._last_sim_t: float | None = None
 
     def _is_bottom_up(self, side: int) -> bool:
-        if self.protocol == "v0.2":
+        if self.protocol in ("v0.2", "v1.0"):
             origin = self.negotiated[side]["selected_features"].get("origin")
             if origin in ("top_left", "bottom_left"):
                 return origin == "bottom_left"
@@ -455,57 +457,68 @@ class Session:
                             f"Future frame_id {frame_id} from side {side} (expected {self.serial})"
                         )
                     status = msg.get("status", "ok")
-                    if status != "ok":
+                    if status == "skipped":
+                        if side not in skip_sides:
+                            raise RuntimeError(
+                                f"Adapter side {side} returned status 'skipped' when skip_render was False"
+                            )
+                        actual_skipped_sides.add(side)
+                        bytes_rx_by_side[side] = 0
+                        color_payload = self._last_raw_frames.get(side)
+                        if color_payload is None:
+                            color_payload = bytes(expected_bytes)
+                        depth_payload = None
+                    elif status != "ok":
                         raise RuntimeError(f"Adapter side {side} returned status {status!r}")
-
-                    inline_meta = msg.get("inline_planes") or []
-                    color_payload: bytes | None = None
-                    depth_payload: bytes | None = None
-                    for entry, payload in zip(inline_meta, planes):
-                        plane_name = entry.get("plane")
-                        if plane_name == "color" and color_payload is None:
-                            if entry.get("format") != "RGB8":
+                    else:
+                        inline_meta = msg.get("inline_planes") or []
+                        color_payload = None
+                        depth_payload = None
+                        for entry, payload in zip(inline_meta, planes):
+                            plane_name = entry.get("plane")
+                            if plane_name == "color" and color_payload is None:
+                                if entry.get("format") != "RGB8":
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Expected RGB8 inline color plane, got {entry.get('format')!r}",
+                                    )
+                                color_payload = payload
+                            elif plane_name == "depth" and depth_payload is None:
+                                if entry.get("format") != "R32_SFLOAT":
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Expected R32_SFLOAT inline depth plane, got {entry.get('format')!r}",
+                                    )
+                                if (
+                                    entry.get("byte_len") != expected_depth_bytes
+                                    or len(payload) != expected_depth_bytes
+                                ):
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Depth plane byte count mismatch from side {side}: "
+                                        f"got {len(payload)}, expected {expected_depth_bytes}",
+                                    )
+                                depth_payload = payload
+                        if color_payload is None:
+                            if side in skip_sides:
+                                actual_skipped_sides.add(side)
+                                bytes_rx_by_side[side] = 0
+                                color_payload = self._last_raw_frames.get(side)
+                                if color_payload is None:
+                                    color_payload = bytes(expected_bytes)
+                            else:
                                 raise ProtocolError(
                                     ERR_FORMAT_UNSUPPORTED,
-                                    f"Expected RGB8 inline color plane, got {entry.get('format')!r}",
+                                    f"Color plane byte count mismatch from side {side}: got None, expected {expected_bytes}",
                                 )
-                            color_payload = payload
-                        elif plane_name == "depth" and depth_payload is None:
-                            if entry.get("format") != "R32_SFLOAT":
-                                raise ProtocolError(
-                                    ERR_FORMAT_UNSUPPORTED,
-                                    f"Expected R32_SFLOAT inline depth plane, got {entry.get('format')!r}",
-                                )
-                            if (
-                                entry.get("byte_len") != expected_depth_bytes
-                                or len(payload) != expected_depth_bytes
-                            ):
-                                raise ProtocolError(
-                                    ERR_FORMAT_UNSUPPORTED,
-                                    f"Depth plane byte count mismatch from side {side}: "
-                                    f"got {len(payload)}, expected {expected_depth_bytes}",
-                                )
-                            depth_payload = payload
-                    if color_payload is None:
-                        if side in skip_sides:
-                            actual_skipped_sides.add(side)
-                            bytes_rx_by_side[side] = 0
-                            color_payload = self._last_raw_frames.get(side)
-                            if color_payload is None:
-                                color_payload = bytes(expected_bytes)
-                        else:
+                        elif len(color_payload) != expected_bytes:
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"Color plane byte count mismatch from side {side}: got None, expected {expected_bytes}",
+                                f"Color plane byte count mismatch from side {side}: got {len(color_payload)}, expected {expected_bytes}",
                             )
-                    elif len(color_payload) != expected_bytes:
-                        raise ProtocolError(
-                            ERR_FORMAT_UNSUPPORTED,
-                            f"Color plane byte count mismatch from side {side}: got {len(color_payload)}, expected {expected_bytes}",
-                        )
-                    else:
-                        bytes_rx_by_side[side] = len(color_payload)
-                        self._last_raw_frames[side] = color_payload
+                        else:
+                            bytes_rx_by_side[side] = len(color_payload)
+                            self._last_raw_frames[side] = color_payload
 
                     if depth_payload is not None:
                         bytes_rx_by_side[side] += len(depth_payload)
@@ -702,7 +715,7 @@ class Session:
             bottom_up_by_side[side] = bottom_up
             if (
                 self.debug_barcode
-                and self.protocol == "v0.2"
+                and self.protocol in ("v0.2", "v1.0")
                 and side not in self._last_skipped_sides
             ):
                 arr = np.frombuffer(raw, np.uint8).reshape(self.height, self.width, 3)

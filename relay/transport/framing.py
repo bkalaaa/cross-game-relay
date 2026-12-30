@@ -1,4 +1,4 @@
-"""Length-prefixed v0.2 wire framing, inline planes, and single-writer channel."""
+"""Length-prefixed v0.2/v1.0 wire framing, inline planes, and single-writer channel."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from relay.session.supervision import SocketBuffer
 MAX_CONTROL_MSG = 1_048_576  # 1 MiB
 MAX_INLINE_BYTES = 67_108_864  # 64 MiB
 PROTOCOL_VERSION_V02 = "0.2.0"
+PROTOCOL_VERSION_V10 = "1.0.0"
 
 _HEADER_STRUCT = struct.Struct("<I")
 _HEADER_SIZE = _HEADER_STRUCT.size

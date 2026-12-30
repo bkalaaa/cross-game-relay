@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/hello_ack.schema.json",
+  "title": "Relay Hello Ack Message (v1.0)",
+  "description": "Host-to-adapter handshake reply containing negotiated protocol version, transport, and features.",
+  "type": "object",
+  "required": [
+    "type",
+    "protocol_version",
+    "accepted",
+    "selected_transport",
+    "selected_features"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "hello_ack"
+    },
+    "protocol_version": {
+      "type": "string",
+      "pattern": "^(0\\.2|1\\.0)\\.[0-9]+$"
+    },
+    "accepted": {
+      "type": "boolean"
+    },
+    "selected_transport": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "selected_sync_kind": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "selected_features": {
+      "type": "object",
+      "properties": {
+        "depth_plane": {
+          "type": "boolean"
+        },
+        "oblique_clip": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "top_left",
+            "bottom_left"
+          ]
+        },
+        "colorspace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "control_mode": {
+          "type": "string",
+          "enum": [
+            "host_locomotion",
+            "native_handoff"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "error_code": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 5999
+    },
+    "fallback_reason": {
+      "type": "string"
+    },
+    "detail": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

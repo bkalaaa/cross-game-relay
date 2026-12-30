@@ -1,0 +1,44 @@
+{
+  "id": "template_world",
+  "title": "TEMPLATE / SDK",
+  "platforms": [
+    "windows",
+    "linux"
+  ],
+  "command": {
+    "windows": [
+      "{python}",
+      "{adapter_dir}/adapter.py"
+    ],
+    "linux": [
+      "{python}",
+      "{adapter_dir}/adapter.py"
+    ]
+  },
+  "capabilities": {
+    "transports": [
+      "cpu_rgb8_tcp"
+    ],
+    "sync_kinds": [],
+    "depth_plane": true,
+    "depth_formats": [
+      "R32_SFLOAT"
+    ],
+    "oblique_clip": [],
+    "origin": "top_left",
+    "colorspace": "srgb_encoded_unorm",
+    "control_mode": "host_locomotion",
+    "platforms": [
+      "windows",
+      "linux"
+    ],
+    "native_control_handoff": false,
+    "rigid_body_transfer": false,
+    "audio_stream": false,
+    "multi_portal": false,
+    "max_resolution": [
+      1920,
+      1080
+    ]
+  }
+}

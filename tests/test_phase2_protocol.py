@@ -408,8 +408,8 @@ class HandshakeAndRegistryTests(unittest.TestCase):
             self.assertFalse(ack_tok["accepted"])
             self.assertEqual(ack_tok["error_code"], ERR_BAD_TOKEN)
 
-        # Version mismatch (including non-numeric 0.2.x patch strings)
-        for bad_ver in ("0.1.0", "1.0.0", "0.2.x", "0.2.1-alpha", "0.2.²", 2):
+        # Version mismatch (including non-numeric patch strings)
+        for bad_ver in ("0.1.0", "1.1.0", "2.0.0", "0.2.x", "0.2.1-alpha", "1.0.x", "0.2.²", 2):
             ack_ver = negotiate_hello(
                 _sample_hello(protocol_version=bad_ver),  # type: ignore[arg-type]
                 expected_token="secret-token",

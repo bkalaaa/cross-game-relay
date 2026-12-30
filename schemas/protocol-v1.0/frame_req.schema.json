@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/frame_req.schema.json",
+  "title": "Relay Frame Request Message (v1.0)",
+  "description": "Host-to-adapter per-frame simulation and render request for Relay Protocol v1.0.",
+  "type": "object",
+  "required": [
+    "type",
+    "frame_id",
+    "sim_time_s",
+    "dt_s",
+    "active",
+    "skip_render",
+    "camera"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "frame_req"
+    },
+    "frame_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sim_time_s": {
+      "type": "number"
+    },
+    "dt_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "active": {
+      "type": "boolean"
+    },
+    "skip_render": {
+      "type": "boolean"
+    },
+    "camera": {
+      "type": "object",
+      "required": [
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "pitch"
+      ],
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        },
+        "yaw": {
+          "type": "number"
+        },
+        "pitch": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "oblique_clip_plane": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "number"
+      }
+    },
+    "surface_slot": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "request_depth": {
+      "type": "boolean"
+    },
+    "telemetry": {
+      "type": "boolean"
+    },
+    "debug_barcode": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}

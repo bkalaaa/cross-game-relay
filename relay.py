@@ -206,7 +206,7 @@ def write_host_metadata(out_dir: Path, width: int, height: int, godot: str) -> N
 
 
 def _current_scores(session: Session) -> list[int]:
-    if session.protocol == "v0.2":
+    if session.protocol in ("v0.2", "v1.0"):
         return [
             int(session.hud_kv.get(i, {}).get("score", session.scores[i]))
             for i in range(len(session.adapters))
@@ -550,7 +550,7 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true", help="Short 10-frame-per-segment CI benchmark smoke run")
     parser.add_argument("--uncapped", action="store_true", help="Skip 60 FPS cap during --bench")
     parser.add_argument("--telemetry", action="store_true", help="Enable v0.1+telemetry reply tokens")
-    parser.add_argument("--protocol", choices=["v0.1", "v0.2"], default="v0.1", help="Control wire protocol version")
+    parser.add_argument("--protocol", choices=["v0.1", "v0.2", "v1.0"], default="v0.1", help="Control wire protocol version")
     parser.add_argument("--transport", choices=["auto", "gpu", "cpu"], default="cpu", help="Frame transport selection")
     parser.add_argument(
         "--compositor",
@@ -561,12 +561,12 @@ def main() -> None:
     parser.add_argument(
         "--skip-hidden-render",
         action="store_true",
-        help="Send skip_render=true on v0.2 when aperture_px == 0 (simulation keeps ticking)",
+        help="Send skip_render=true on v0.2/v1.0 when aperture_px == 0 (simulation keeps ticking)",
     )
     parser.add_argument(
         "--debug-frame-barcode",
         action="store_true",
-        help="Enable 16-bit frame_id barcode stamping and tearing/stale-frame verification on v0.2",
+        help="Enable 16-bit frame_id barcode stamping and tearing/stale-frame verification on v0.2/v1.0",
     )
     parser.add_argument(
         "--barcode-sweep",
@@ -590,10 +590,10 @@ def main() -> None:
 
     if args.barcode_frames < 0:
         parser.error("--barcode-frames must be >= 0")
-    if args.barcode_sweep and args.protocol != "v0.2":
-        parser.error("--barcode-sweep requires --protocol v0.2")
-    if args.debug_frame_barcode and args.protocol != "v0.2":
-        parser.error("--debug-frame-barcode requires --protocol v0.2")
+    if args.barcode_sweep and args.protocol not in ("v0.2", "v1.0"):
+        parser.error("--barcode-sweep requires --protocol v0.2 or v1.0")
+    if args.debug_frame_barcode and args.protocol not in ("v0.2", "v1.0"):
+        parser.error("--debug-frame-barcode requires --protocol v0.2 or v1.0")
 
     if args.bench:
         if not args.out_dir:
