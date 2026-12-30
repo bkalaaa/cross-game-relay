@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.godot/
+sol.png
+angle.png
+lune.png
+*.csv
+.DS_Store
+Thumbs.db
