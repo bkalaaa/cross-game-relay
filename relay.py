@@ -214,7 +214,43 @@ def _current_scores(session: Session) -> list[int]:
     return list(session.scores)
 
 
-def play(session: Session, frame_limit: int | None = None) -> None:
+def _parse_dump_frame(raw: list[str] | tuple[str, str] | None) -> tuple[int, Path] | None:
+    if raw is None:
+        return None
+    if len(raw) != 2:
+        raise ValueError("--dump-frame requires exactly 2 arguments: <frame_id> <path.png>")
+    try:
+        frame_id = int(raw[0])
+    except ValueError as exc:
+        raise ValueError(f"--dump-frame frame_id must be an integer, got {raw[0]!r}") from exc
+    if frame_id < 1:
+        raise ValueError(f"--dump-frame frame_id must be >= 1, got {frame_id}")
+    out_path = str(raw[1]).strip()
+    if not out_path:
+        raise ValueError("--dump-frame output path must be non-empty")
+    return frame_id, Path(out_path)
+
+
+def _maybe_dump_frame(
+    session: Session,
+    surf: pg.Surface,
+    dump_frame: tuple[int, Path] | None,
+) -> bool:
+    if dump_frame is None:
+        return False
+    target_id, target_path = dump_frame
+    if session.serial != target_id:
+        return False
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    pg.image.save(surf, str(target_path))
+    return True
+
+
+def play(
+    session: Session,
+    frame_limit: int | None = None,
+    dump_frame: tuple[int, Path] | None = None,
+) -> None:
     window = pg.display.set_mode((1152, 648))
     pg.display.set_caption("RELAY    /    Sol + Lune")
     clock = pg.time.Clock()
@@ -239,6 +275,7 @@ def play(session: Session, frame_limit: int | None = None) -> None:
         p.vx, p.vz = speed * (r * c + f * s), speed * (r * s - f * c)
         p.move(dt)
         surf = session.frame(p, time.monotonic() - start)
+        _maybe_dump_frame(session, surf, dump_frame)
         pg.transform.scale(surf.convert(window), window.get_size(), window)
         label = session.adapters[p.side]["title"]
         score = sum(_current_scores(session))
@@ -259,22 +296,30 @@ def play(session: Session, frame_limit: int | None = None) -> None:
             return
 
 
-def check(session: Session, out_dir: Path | None = None) -> None:
+def check(
+    session: Session,
+    out_dir: Path | None = None,
+    dump_frame: tuple[int, Path] | None = None,
+) -> None:
     save_root = out_dir if out_dir is not None else Path(".")
     save_root.mkdir(parents=True, exist_ok=True)
-    play(session, 8)
+    play(session, 8, dump_frame=dump_frame)
     p = Player()
     for i in range(4):
         image = session.frame(p, i * 0.25)
+        _maybe_dump_frame(session, image, dump_frame)
     pg.image.save(image, str(save_root / "sol.png"))
     p.x = 0.5
     p.yaw = -0.17
-    pg.image.save(session.frame(p, 0.9), str(save_root / "angle.png"))
+    angle_image = session.frame(p, 0.9)
+    _maybe_dump_frame(session, angle_image, dump_frame)
+    pg.image.save(angle_image, str(save_root / "angle.png"))
     p = Player()
     p.vz = -4
     for i in range(26):
         p.move(0.1)
         image = session.frame(p, 1 + i * 0.1)
+        _maybe_dump_frame(session, image, dump_frame)
     scores = _current_scores(session)
     assert p.side == 1 and scores == [0, 1], scores
     p.yaw = 0
@@ -282,13 +327,15 @@ def check(session: Session, out_dir: Path | None = None) -> None:
     for i in range(33):
         p.move(0.1)
         image = session.frame(p, 4 + i * 0.1)
+        _maybe_dump_frame(session, image, dump_frame)
         if i == 4:
             pg.image.save(image, str(save_root / "lune.png"))
     scores = _current_scores(session)
     assert p.side == 0 and scores == [1, 1], scores
     for side in (0, 1):
         for x in (0, -1.8, 1.8):
-            session.frame(Player(x, (6 if side else 7) + abs(x), side=side), 10.0)
+            image = session.frame(Player(x, (6 if side else 7) + abs(x), side=side), 10.0)
+            _maybe_dump_frame(session, image, dump_frame)
     scores = _current_scores(session)
     if scores != [3, 3]:
         raise AssertionError(scores)
@@ -428,6 +475,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     compositor = getattr(args, "compositor", "cpu")
     skip_hidden_render = bool(getattr(args, "skip_hidden_render", False))
     debug_barcode = bool(getattr(args, "debug_frame_barcode", False))
+    dump_frame = _parse_dump_frame(getattr(args, "dump_frame", None))
 
     pg.display.init()
     pg.font.init()
@@ -473,6 +521,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
                     sim_t = idx / 60.0
                     surf = session.frame(pose, sim_t)
+                    if run_id == 1:
+                        _maybe_dump_frame(session, surf, dump_frame)
                     m = session.last_metrics
                     adapter_tel = m.get("adapter_telemetry", {})
                     sun_t = adapter_tel.get("sun", {})
@@ -579,6 +629,13 @@ def main() -> None:
         default=0,
         help="Frame count for --barcode-sweep (default: 120 with --smoke, else 500)",
     )
+    parser.add_argument(
+        "--dump-frame",
+        nargs=2,
+        metavar=("FRAME_ID", "PATH"),
+        default=None,
+        help="Save the composited surface for exact FRAME_ID to PATH (PNG); creates parent directories",
+    )
     parser.add_argument("--width", type=int, default=W)
     parser.add_argument("--height", type=int, default=H)
     parser.add_argument("--runs", type=int, default=3)
@@ -587,6 +644,11 @@ def main() -> None:
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--renderer-kind", choices=["auto", "hardware", "software", "mixed"], default="auto")
     args = parser.parse_args()
+
+    try:
+        dump_frame = _parse_dump_frame(args.dump_frame)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.barcode_frames < 0:
         parser.error("--barcode-frames must be >= 0")
@@ -628,9 +690,9 @@ def main() -> None:
         pg.display.init()
         pg.font.init()
         if args.check:
-            check(session, out_dir=out_dir)
+            check(session, out_dir=out_dir, dump_frame=dump_frame)
         else:
-            play(session)
+            play(session, dump_frame=dump_frame)
     finally:
         session.close()
         pg.quit()

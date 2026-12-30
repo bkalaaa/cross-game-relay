@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import math
+import sys
 import time
 from typing import Any
 
@@ -137,6 +140,55 @@ def is_available() -> bool:
                 pass
 
 
+_GL_TEXTURE_2D = 0x0DE1
+_GL_TEXTURE0 = 0x84C0
+_GL_TEXTURE_MIN_FILTER = 0x2801
+_GL_TEXTURE_MAG_FILTER = 0x2800
+_GL_TEXTURE_WRAP_S = 0x2802
+_GL_TEXTURE_WRAP_T = 0x2803
+_GL_NEAREST = 0x2600
+_GL_CLAMP_TO_EDGE = 0x812F
+
+
+def _resolve_external_bind_procs() -> tuple[Any, Any, Any]:
+    """Resolve glActiveTexture, glBindTexture, and glTexParameteri on the active GL context."""
+    if sys.platform == "win32":
+        opengl32 = ctypes.windll.opengl32
+        get_proc = opengl32.wglGetProcAddress
+        get_proc.argtypes = [ctypes.c_char_p]
+        get_proc.restype = ctypes.c_void_p
+        invalid_ptrs = {0, 1, 2, 3, (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1}
+
+        def _load(name: str, argtypes: list[Any]) -> Any:
+            addr = int(get_proc(name.encode("ascii")) or 0)
+            if addr not in invalid_ptrs:
+                return ctypes.WINFUNCTYPE(None, *argtypes)(addr)
+            fn = getattr(opengl32, name, None)
+            if fn is None:
+                raise RuntimeError(f"Required OpenGL entry point not available: {name}")
+            fn.argtypes = argtypes
+            fn.restype = None
+            return fn
+    else:
+        lib_name = ctypes.util.find_library("GL") or "libGL.so.1"
+        libgl = ctypes.CDLL(lib_name)
+
+        def _load(name: str, argtypes: list[Any]) -> Any:
+            fn = getattr(libgl, name, None)
+            if fn is None:
+                raise RuntimeError(f"Required OpenGL entry point not available: {name}")
+            fn.argtypes = argtypes
+            fn.restype = None
+            return fn
+
+    gl_active_texture = _load("glActiveTexture", [ctypes.c_uint32])
+    gl_bind_texture = _load("glBindTexture", [ctypes.c_uint32, ctypes.c_uint32])
+    gl_tex_parameter_i = _load(
+        "glTexParameteri", [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
+    )
+    return gl_active_texture, gl_bind_texture, gl_tex_parameter_i
+
+
 class GpuShaderCompositor:
     """OpenGL 3.3 fullscreen-shader compositor replicating geometry.py on the GPU."""
 
@@ -149,6 +201,7 @@ class GpuShaderCompositor:
         self.f, self.u, self.v = make_grid(self.width, self.height)
         self.last_stats: dict[str, Any] = {}
         self._closed = False
+        self._external_gl_procs: tuple[Any, Any, Any] | None = None
 
         self._ctx: Any = None
         self._prog: Any = None
@@ -297,6 +350,81 @@ class GpuShaderCompositor:
             )
         else:
             aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
+        self.last_stats = {
+            "aperture_px": aperture_px,
+            "aperture_frac": aperture_px / float(self.width * self.height),
+            "mask_ms": 0.0,
+            "copy_blend_ms": 0.0,
+            "facade_trim_ms": (t_after_gpu - t0) / 1e6,
+        }
+        return out
+
+    def composite_external_gl_textures(
+        self,
+        tex_ids: dict[int, int],
+        p: Player,
+        bottom_up_by_side: dict[int, bool] | None = None,
+    ) -> np.ndarray:
+        """Bind externally imported GL texture IDs on units 0/1 (zero CPU upload) and composite."""
+        if self._closed:
+            raise RuntimeError("GpuShaderCompositor is closed")
+
+        t0 = time.perf_counter_ns()
+        active_side = int(p.side)
+        remote_side = 1 - active_side
+        if active_side not in tex_ids or remote_side not in tex_ids:
+            raise KeyError(
+                f"tex_ids must contain active side {active_side} and remote side {remote_side}"
+            )
+        active_tex = int(tex_ids[active_side])
+        remote_tex = int(tex_ids[remote_side])
+        if active_tex <= 0 or remote_tex <= 0:
+            raise ValueError(
+                f"External GL texture IDs must be positive, got active={active_tex}, remote={remote_tex}"
+            )
+
+        active_bu = bool(bottom_up_by_side.get(active_side, False)) if bottom_up_by_side else False
+        remote_bu = bool(bottom_up_by_side.get(remote_side, False)) if bottom_up_by_side else False
+
+        with self._ctx:
+            if self._external_gl_procs is None:
+                self._external_gl_procs = _resolve_external_bind_procs()
+            gl_active_texture, gl_bind_texture, gl_tex_parameter_i = self._external_gl_procs
+
+            try:
+                for unit, tex_id in ((0, active_tex), (1, remote_tex)):
+                    gl_active_texture(_GL_TEXTURE0 + unit)
+                    gl_bind_texture(_GL_TEXTURE_2D, tex_id)
+                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_NEAREST)
+                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_NEAREST)
+                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
+                    gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
+
+                self._prog["u_active_bottom_up"].value = 1 if active_bu else 0
+                self._prog["u_remote_bottom_up"].value = 1 if remote_bu else 0
+                self._prog["u_has_depth"].value = 0
+                self._prog["u_has_portal_z"].value = 0
+                self._prog["u_depth_epsilon"].value = 0.005
+                self._prog["u_px"].value = float(p.x)
+                self._prog["u_pz"].value = float(p.z)
+                self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
+                self._prog["u_sin_yaw"].value = float(math.sin(p.yaw))
+                self._prog["u_side"].value = active_side
+
+                self._fbo.use()
+                self._ctx.viewport = (0, 0, self.width, self.height)
+                self._vao.render(self._moderngl.TRIANGLES, vertices=3)
+
+                out = np.empty((self.height, self.width, 3), dtype=np.uint8)
+                self._fbo.read_into(out, components=3, alignment=1)
+            finally:
+                gl_active_texture(_GL_TEXTURE0 + 1)
+                gl_bind_texture(_GL_TEXTURE_2D, 0)
+                gl_active_texture(_GL_TEXTURE0)
+                gl_bind_texture(_GL_TEXTURE_2D, 0)
+        t_after_gpu = time.perf_counter_ns()
+
+        aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
         self.last_stats = {
             "aperture_px": aperture_px,
             "aperture_frac": aperture_px / float(self.width * self.height),
