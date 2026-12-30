@@ -31,7 +31,7 @@ $ErrorActionPreference = "Stop"
 $RootDir = $PSScriptRoot
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Relay — Local Windows Test Environment" -ForegroundColor Cyan
+Write-Host "  Relay - Local Windows Test Environment" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 # 1. Verify Python 3.12+ is available
