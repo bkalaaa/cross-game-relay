@@ -88,6 +88,7 @@ class Session(_CoreSession):
         debug_barcode: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
+        request_depth: bool = False,
     ) -> None:
         super().__init__(
             width=width,
@@ -102,6 +103,7 @@ class Session(_CoreSession):
             debug_barcode=debug_barcode,
             host_adapter_luid=host_adapter_luid,
             host_device_uuid=host_device_uuid,
+            request_depth=request_depth,
         )
 
     def launch(

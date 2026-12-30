@@ -13,11 +13,11 @@ $ArtifactDir = if ($env:ARTIFACT_DIR) { $env:ARTIFACT_DIR } else { Join-Path $Ro
 
 New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
 
-Write-Host "=== [Windows Env] 1/9: Geometry & Core Unit Tests ==="
+Write-Host "=== [Windows Env] 1/10: Geometry & Core Unit Tests ==="
 & $PythonExe (Join-Path $RootDir "test_geometry.py") -v
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [Windows Env] 2/9: Phase 1 Supervision & Bench Tool Tests ==="
+Write-Host "=== [Windows Env] 2/10: Phase 1 Supervision & Bench Tool Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase1_supervision.py -v
@@ -26,7 +26,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 3/9: Phase 2 Protocol & Modularity Tests ==="
+Write-Host "=== [Windows Env] 3/10: Phase 2 Protocol & Modularity Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase2_protocol.py -v
@@ -35,7 +35,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 4/9: Phase 2 GPU Compositor & Ring FSM Tests ==="
+Write-Host "=== [Windows Env] 4/10: Phase 2 GPU Compositor & Ring FSM Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase2_gpu_compositor.py -v
@@ -44,7 +44,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 5/9: Phase 2 Barcode & GPU Transport Channel Tests ==="
+Write-Host "=== [Windows Env] 5/10: Phase 2 Barcode & GPU Transport Channel Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase2_barcode.py -v
@@ -53,7 +53,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 6/9: Systematic Portal Verification Unit Tests ==="
+Write-Host "=== [Windows Env] 6/10: Systematic Portal Verification Unit Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_portal_verification_unit.py -v
@@ -62,7 +62,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 7/9: Phase 3 Portal Math & Occlusion Parity Tests ==="
+Write-Host "=== [Windows Env] 7/10: Phase 3 Portal Math & Occlusion Parity Tests ==="
 Push-Location $RootDir
 try {
     & $PythonExe -m unittest tests/test_phase3_portal_math.py -v
@@ -71,16 +71,25 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [Windows Env] 8/9: Windows-Only Platform Tests ==="
+Write-Host "=== [Windows Env] 8/10: Phase 3 Live Depth, Pitch & Clip-Plane Tests ==="
+Push-Location $RootDir
+try {
+    & $PythonExe -m unittest tests/test_phase3_live_depth.py -v
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
+Write-Host "=== [Windows Env] 9/10: Windows-Only Platform Tests ==="
 & $PythonExe -m unittest discover -s (Join-Path $RootDir "tests\windows") -v
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($SkipGpuIntegration) {
-    Write-Host "=== [Windows Env] 9/9: Skipping interactive GPU integration check (-SkipGpuIntegration) ==="
+    Write-Host "=== [Windows Env] 10/10: Skipping interactive GPU integration check (-SkipGpuIntegration) ==="
     exit 0
 }
 
-Write-Host "=== [Windows Env] 9/9: End-to-End Integration Check (Godot + Panda3D) ==="
+Write-Host "=== [Windows Env] 10/10: End-to-End Integration Check (Godot + Panda3D) ==="
 if (-not (Test-Path $GodotExe)) {
     throw "Godot binary not found at $GodotExe. Run environments\windows\setup.ps1 first."
 }

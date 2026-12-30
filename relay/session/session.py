@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import selectors
@@ -58,6 +59,7 @@ class Session:
         debug_barcode: bool = False,
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
+        request_depth: bool = False,
     ) -> None:
         if protocol not in ("v0.1", "v0.2"):
             raise ValueError(f"Unsupported protocol {protocol!r}; expected 'v0.1' or 'v0.2'")
@@ -85,6 +87,7 @@ class Session:
         self.skip_hidden_render = bool(skip_hidden_render)
         self.host_adapter_luid = host_adapter_luid
         self.host_device_uuid = host_device_uuid
+        self.request_depth = bool(request_depth)
 
         self.compositor = select_compositor(
             CPU_TRANSPORT,
@@ -113,6 +116,13 @@ class Session:
         self.scores = [0] * len(self.adapters)
         self.last_metrics: dict[str, Any] = {}
         self._last_sim_t: float | None = None
+
+    def _is_bottom_up(self, side: int) -> bool:
+        if self.protocol == "v0.2":
+            origin = self.negotiated[side]["selected_features"].get("origin")
+            if origin in ("top_left", "bottom_left"):
+                return origin == "bottom_left"
+        return bool(self.adapters[side].get("bottom_up", False))
 
     def launch(
         self,
@@ -371,11 +381,21 @@ class Session:
         self,
         timeout_s: float = 10.0,
         expected_skip_sides: set[int] | None = None,
-    ) -> tuple[dict[int, bytes], dict[int, dict[str, int]], float, float, str, int]:
+    ) -> tuple[
+        dict[int, bytes],
+        dict[int, np.ndarray],
+        dict[int, dict[str, int]],
+        float,
+        float,
+        str,
+        int,
+    ]:
         expected_bytes = self.width * self.height * 3
+        expected_depth_bytes = self.width * self.height * 4
         skip_sides = expected_skip_sides if expected_skip_sides is not None else set()
         actual_skipped_sides: set[int] = set()
         raw_frames: dict[int, bytes] = {}
+        depth_frames: dict[int, np.ndarray] = {}
         bytes_rx_by_side: dict[int, int] = {}
         adapter_tel: dict[int, dict[str, int]] = {}
         t_start = time.perf_counter_ns()
@@ -440,15 +460,32 @@ class Session:
 
                     inline_meta = msg.get("inline_planes") or []
                     color_payload: bytes | None = None
+                    depth_payload: bytes | None = None
                     for entry, payload in zip(inline_meta, planes):
-                        if entry.get("plane") == "color":
+                        plane_name = entry.get("plane")
+                        if plane_name == "color" and color_payload is None:
                             if entry.get("format") != "RGB8":
                                 raise ProtocolError(
                                     ERR_FORMAT_UNSUPPORTED,
                                     f"Expected RGB8 inline color plane, got {entry.get('format')!r}",
                                 )
                             color_payload = payload
-                            break
+                        elif plane_name == "depth" and depth_payload is None:
+                            if entry.get("format") != "R32_SFLOAT":
+                                raise ProtocolError(
+                                    ERR_FORMAT_UNSUPPORTED,
+                                    f"Expected R32_SFLOAT inline depth plane, got {entry.get('format')!r}",
+                                )
+                            if (
+                                entry.get("byte_len") != expected_depth_bytes
+                                or len(payload) != expected_depth_bytes
+                            ):
+                                raise ProtocolError(
+                                    ERR_FORMAT_UNSUPPORTED,
+                                    f"Depth plane byte count mismatch from side {side}: "
+                                    f"got {len(payload)}, expected {expected_depth_bytes}",
+                                )
+                            depth_payload = payload
                     if color_payload is None:
                         if side in skip_sides:
                             actual_skipped_sides.add(side)
@@ -469,6 +506,15 @@ class Session:
                     else:
                         bytes_rx_by_side[side] = len(color_payload)
                         self._last_raw_frames[side] = color_payload
+
+                    if depth_payload is not None:
+                        bytes_rx_by_side[side] += len(depth_payload)
+                        depth_arr = np.frombuffer(depth_payload, dtype=np.float32).reshape(
+                            self.height, self.width
+                        )
+                        if self._is_bottom_up(side):
+                            depth_arr = depth_arr[::-1].copy()
+                        depth_frames[side] = depth_arr
 
                     hud = msg.get("hud_kv")
                     if isinstance(hud, dict):
@@ -523,6 +569,7 @@ class Session:
         bytes_rx_total = sum(bytes_rx_by_side.values())
         return (
             raw_frames,
+            depth_frames,
             adapter_tel,
             host_wait_first_ms,
             host_wait_second_ms,
@@ -530,7 +577,50 @@ class Session:
             bytes_rx_total,
         )
 
-    def frame(self, p: Player, t: float) -> Any:
+    def frame(
+        self,
+        p: Player,
+        t: float,
+        oblique_clip_planes: dict[int, list[float]] | None = None,
+    ) -> Any:
+        validated_clip_planes: dict[int, list[float]] = {}
+        if oblique_clip_planes is not None:
+            for side_key, raw_plane in oblique_clip_planes.items():
+                if raw_plane is None:
+                    continue
+                if isinstance(raw_plane, (str, bytes, bytearray)):
+                    raise ValueError(
+                        f"Expected 4-float oblique clip plane for side {side_key}, got {raw_plane!r}"
+                    )
+                try:
+                    items = list(raw_plane)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"Expected 4-float oblique clip plane for side {side_key}, got {raw_plane!r}"
+                    ) from exc
+                if len(items) != 4:
+                    raise ValueError(
+                        f"Expected 4-float oblique clip plane for side {side_key}, got {len(items)} values"
+                    )
+                coeffs: list[float] = []
+                for val in items:
+                    if isinstance(val, bool):
+                        raise ValueError(
+                            f"Invalid oblique clip plane coefficient for side {side_key}: {val!r}"
+                        )
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        raise ValueError(
+                            f"Non-finite oblique clip plane coefficient for side {side_key}: {val!r}"
+                        )
+                    coeffs.append(fval)
+                nx, ny, nz, _ = coeffs
+                if nx * nx + ny * ny + nz * nz <= 1e-12:
+                    raise ValueError(
+                        f"Degenerate zero-normal oblique clip plane for side {side_key}: {coeffs!r}"
+                    )
+                validated_clip_planes[side_key] = coeffs
+
         t_frame_start = time.perf_counter_ns()
         self.serial += 1
         dt_s = 0.0 if self._last_sim_t is None else max(0.0, t - self._last_sim_t)
@@ -547,6 +637,7 @@ class Session:
             )
             skip_hidden = aperture_est == 0
 
+        depth_frames: dict[int, np.ndarray] = {}
         if self.protocol == "v0.1":
             self._last_skipped_sides = set()
             for side, sbuf in self.links.items():
@@ -561,6 +652,7 @@ class Session:
             bytes_rx_total = sum(len(b) for b in raw_frames.values())
         else:
             expected_skip_sides: set[int] = set()
+            pitch = float(getattr(p, "pitch", 0.0))
             for side, channel in self.channels.items():
                 view = p.view(side)
                 skip_this_side = bool(skip_hidden and not view["active"])
@@ -578,9 +670,13 @@ class Session:
                         "y": 1.6,
                         "z": view["z"],
                         "yaw": view["yaw"],
-                        "pitch": 0.0,
+                        "pitch": pitch,
                     },
                 }
+                if self.request_depth:
+                    req["request_depth"] = True
+                if side in validated_clip_planes:
+                    req["oblique_clip_plane"] = list(validated_clip_planes[side])
                 if self.telemetry:
                     req["telemetry"] = True
                 if self.debug_barcode:
@@ -589,6 +685,7 @@ class Session:
             t_after_dispatch = time.perf_counter_ns()
             (
                 raw_frames,
+                depth_frames,
                 adapter_tel,
                 wait_first_ms,
                 wait_second_ms,
@@ -601,14 +698,7 @@ class Session:
         bottom_up_by_side: dict[int, bool] = {}
         barcode_this_frame: dict[int, dict[str, Any]] = {}
         for side, raw in raw_frames.items():
-            if self.protocol == "v0.2":
-                origin = self.negotiated[side]["selected_features"].get("origin")
-                if origin in ("top_left", "bottom_left"):
-                    bottom_up = origin == "bottom_left"
-                else:
-                    bottom_up = bool(self.adapters[side].get("bottom_up", False))
-            else:
-                bottom_up = bool(self.adapters[side].get("bottom_up", False))
+            bottom_up = self._is_bottom_up(side)
             bottom_up_by_side[side] = bottom_up
             if (
                 self.debug_barcode
@@ -629,14 +719,20 @@ class Session:
             images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
 
+        z_local_m = depth_frames.get(p.side)
         if isinstance(self.compositor, GpuShaderCompositor):
             out, comp_stats = self.compositor.composite_with_stats(
                 images,
                 p,
                 bottom_up_by_side=bottom_up_by_side,
+                z_local_m=z_local_m,
             )
         else:
-            out, comp_stats = self.compositor.composite(images, p)
+            out, comp_stats = self.compositor.composite(
+                images,
+                p,
+                z_local_m=z_local_m,
+            )
         t_after_composite = time.perf_counter_ns()
 
         surf = self.compositor.to_surface(out)
@@ -679,6 +775,7 @@ class Session:
             "facade_trim_ms": comp_stats["facade_trim_ms"],
             "surf_ms": (t_after_surf - t_after_composite) / 1e6,
             "t_frame_start_ns": t_frame_start,
+            "has_depth": bool(depth_frames),
         }
         if self.debug_barcode:
             self.last_metrics["barcode"] = barcode_this_frame

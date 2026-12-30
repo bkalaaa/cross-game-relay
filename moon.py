@@ -14,12 +14,21 @@ from panda3d.core import (
     loadPrcFileData,
     Texture,
     GraphicsOutput,
+    GraphicsPipe,
+    FrameBufferProperties,
+    WindowProperties,
+    Plane,
+    PlaneNode,
     DirectionalLight,
     AmbientLight,
 )
 
+from relay.portal.depth import linearize_depth_std
+
 MAX_CONTROL_MSG = 1_048_576
 _HDR_STRUCT = struct.Struct("<I")
+NEAR_M = 0.025
+FAR_M = 200.0
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--width", type=int, default=640)
@@ -51,9 +60,14 @@ app.disableMouse()
 app.setBackgroundColor(0.045, 0.051, 0.16)
 aspect = W / H
 app.camLens.setFov(math.degrees(2 * math.atan(aspect * math.tan(math.pi / 6))), 60)
-app.camLens.setNearFar(0.025, 200)
+app.camLens.setNearFar(NEAR_M, FAR_M)
 tex = Texture()
 app.win.addRenderTexture(tex, GraphicsOutput.RTMCopyRam, GraphicsOutput.RTPColor)
+depth_buf = None
+depth_tex = None
+depth_cam = None
+clip_node = None
+clip_np = None
 
 if meta_out:
     gsg = app.win.getGsg()
@@ -151,9 +165,9 @@ for j in range(3):
 gems = [box(x, 1, 6 + abs(x), 0.48, 0.48, 0.48, "ffac41") for x in (-1.8, 0, 1.8)]
 
 
-def _tick_scene(x, z, yaw, t, active, score):
+def _tick_scene(x, z, yaw, t, active, score, pitch=0.0):
     app.camera.setPos(x, -z, 1.6)
-    app.camera.setHpr(-math.degrees(yaw), 0, 0)
+    app.camera.setHpr(-math.degrees(yaw), math.degrees(pitch), 0)
     for j, ring in enumerate(rings):
         ring.setHpr(28 * math.sin(t + j), 18 * math.cos(t + j), t * 23)
     for gem in gems:
@@ -167,6 +181,97 @@ def _tick_scene(x, z, yaw, t, active, score):
             score += 1
             gem.hide()
     return score
+
+
+def _ensure_depth_buffer():
+    global depth_buf, depth_tex, depth_cam
+    if depth_buf is not None:
+        return
+    # Panda3D glxGraphicsBuffer returns cleared 1.0 depth for RTMCopyRam on app.win;
+    # attach RTPDepth to a dedicated offscreen GraphicsBuffer sharing app.camLens/app.camera.
+    wp = WindowProperties.size(W, H)
+    for rgb_color in (False, True):
+        fb = FrameBufferProperties()
+        fb.setRgbColor(rgb_color)
+        if not rgb_color:
+            fb.setAlphaBits(0)
+        fb.setDepthBits(24)
+        buf = app.graphicsEngine.makeOutput(
+            app.pipe,
+            "depth_buf",
+            -2,
+            fb,
+            wp,
+            GraphicsPipe.BFRefuseWindow,
+            app.win.getGsg(),
+            app.win,
+        )
+        if buf is not None:
+            depth_buf = buf
+            break
+    if depth_buf is None:
+        raise RuntimeError("Failed to create offscreen depth buffer for R32_SFLOAT readback")
+    depth_tex = Texture()
+    depth_tex.setFormat(Texture.F_depth_component24)
+    depth_buf.addRenderTexture(depth_tex, GraphicsOutput.RTMCopyRam, GraphicsOutput.RTPDepth)
+    depth_cam = app.makeCamera(depth_buf, lens=app.camLens)
+    depth_cam.reparentTo(app.camera)
+
+
+def _read_depth_r32f():
+    import numpy as np
+
+    ram = memoryview(depth_tex.getRamImage())
+    comp_type = depth_tex.getComponentType()
+    comp_width = depth_tex.getComponentWidth()
+    expected_len = W * H * comp_width
+    if len(ram) != expected_len:
+        raise RuntimeError(
+            f"Unexpected depth buffer size: got {len(ram)} bytes, expected {expected_len} "
+            f"(w={W}, h={H}, component_type={comp_type}, component_width={comp_width})"
+        )
+    if comp_type == Texture.T_float and comp_width == 4:
+        d_norm = np.frombuffer(ram, dtype=np.float32).reshape(H, W).astype(np.float64)
+    elif comp_type == Texture.T_unsigned_int_24_8 and comp_width == 4:
+        d_norm = (
+            np.frombuffer(ram, dtype=np.uint32).reshape(H, W) >> 8
+        ).astype(np.float64) / 16777215.0
+    elif comp_type == Texture.T_unsigned_int and comp_width == 4:
+        d_norm = np.frombuffer(ram, dtype=np.uint32).reshape(H, W).astype(np.float64) / 4294967295.0
+    elif comp_type == Texture.T_unsigned_short and comp_width == 2:
+        d_norm = np.frombuffer(ram, dtype=np.uint16).reshape(H, W).astype(np.float64) / 65535.0
+    else:
+        raise RuntimeError(
+            f"Unsupported depth texture component layout: type={comp_type}, width={comp_width}"
+        )
+    # Sampled depth is already in [0, 1]; never apply d * 0.5 + 0.5.
+    d_norm = np.clip(d_norm, 0.0, 1.0)
+    z_m = linearize_depth_std(d_norm, near_m=NEAR_M, far_m=FAR_M)
+    return np.ascontiguousarray(z_m, dtype=np.float32).tobytes()
+
+
+def _apply_oblique_clip(plane_vals):
+    global clip_node, clip_np
+    if plane_vals is None:
+        if clip_np is not None:
+            app.render.clearClipPlane(clip_np)
+        return
+    if not isinstance(plane_vals, (list, tuple)) or len(plane_vals) != 4:
+        raise ValueError(f"Expected 4-element oblique_clip_plane, got {plane_vals!r}")
+    nx, ny, nz, d = (float(v) for v in plane_vals)
+    n2 = nx * nx + ny * ny + nz * nz
+    if not all(math.isfinite(v) for v in (nx, ny, nz, d)) or n2 <= 1e-12:
+        raise ValueError(f"Invalid oblique_clip_plane coefficients: {plane_vals!r}")
+    inv_len = 1.0 / math.sqrt(n2)
+    # Map Relay view space (RH +X right, +Y up, -Z forward) to Panda3D camera local (x, -z, y).
+    # Plane(a, b, c, d) evaluates a*x + b*y + c*z + d >= 0 (unlike Plane(LVector3, float)).
+    panda_plane = Plane(nx * inv_len, -nz * inv_len, ny * inv_len, d * inv_len)
+    if clip_np is None:
+        clip_node = PlaneNode("oblique_clip", panda_plane)
+        clip_np = app.camera.attachNewNode(clip_node)
+    else:
+        clip_node.setPlane(panda_plane)
+    app.render.setClipPlane(clip_np)
 
 
 def _send_v02(sock, msg, payload=b""):
@@ -227,9 +332,9 @@ def _run_v02():
                     "sync_kinds": [],
                     "origin": "bottom_left",
                     "colorspace": "srgb_encoded_unorm",
-                    "depth_plane": False,
-                    "depth_formats": [],
-                    "oblique_clip": [],
+                    "depth_plane": True,
+                    "depth_formats": ["R32_SFLOAT"],
+                    "oblique_clip": ["clip_plane"],
                     "control_mode": "host_locomotion",
                     "platforms": ["windows", "linux"],
                     "max_resolution": [1920, 1080],
@@ -272,10 +377,13 @@ def _run_v02():
             x = float(cam.get("x", 0.0))
             z = float(cam.get("z", 0.0))
             yaw = float(cam.get("yaw", 0.0))
+            pitch = float(cam.get("pitch", 0.0))
 
-            score = _tick_scene(x, z, yaw, sim_t, active, score)
+            score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch)
 
             if skip_render:
+                if depth_buf is not None:
+                    depth_buf.setActive(False)
                 _send_v02(
                     sock,
                     {
@@ -288,6 +396,14 @@ def _run_v02():
                     },
                 )
                 continue
+
+            request_depth = bool(msg.get("request_depth", False))
+            _apply_oblique_clip(msg.get("oblique_clip_plane"))
+            if request_depth:
+                _ensure_depth_buffer()
+                depth_buf.setActive(True)
+            elif depth_buf is not None:
+                depth_buf.setActive(False)
 
             app.graphicsEngine.renderFrame()
             t1 = time.perf_counter_ns()
@@ -303,6 +419,14 @@ def _run_v02():
                 arr = np.frombuffer(rgb, dtype=np.uint8).reshape(H, W, 3).copy()
                 stamp_barcode(arr, frame_id)
                 rgb = arr.tobytes()
+            inline_planes = [{"plane": "color", "format": "RGB8", "byte_len": len(rgb)}]
+            payload = rgb
+            if request_depth:
+                depth_bytes = _read_depth_r32f()
+                inline_planes.append(
+                    {"plane": "depth", "format": "R32_SFLOAT", "byte_len": len(depth_bytes)}
+                )
+                payload = rgb + depth_bytes
             t3 = time.perf_counter_ns()
             resp = {
                 "type": "frame_resp",
@@ -310,9 +434,7 @@ def _run_v02():
                 "status": "ok",
                 "hud_kv": {"score": score},
                 "events": [],
-                "inline_planes": [
-                    {"plane": "color", "format": "RGB8", "byte_len": len(rgb)}
-                ],
+                "inline_planes": inline_planes,
             }
             if msg.get("telemetry"):
                 resp["telemetry"] = {
@@ -322,7 +444,7 @@ def _run_v02():
                     "ipc_send_us": last_ipc_send_us,
                 }
             t4 = time.perf_counter_ns()
-            _send_v02(sock, resp, rgb)
+            _send_v02(sock, resp, payload)
             last_ipc_send_us = (time.perf_counter_ns() - t4) // 1000
     finally:
         sock.close()
@@ -339,7 +461,15 @@ else:
     for line in s.makefile("rb"):
         r = json.loads(line)
         t0 = time.perf_counter_ns()
-        score = _tick_scene(r["x"], r["z"], r["yaw"], r["t"], r["active"], score)
+        score = _tick_scene(
+            r["x"],
+            r["z"],
+            r["yaw"],
+            r["t"],
+            r["active"],
+            score,
+            pitch=float(r.get("pitch", 0.0)),
+        )
         app.graphicsEngine.renderFrame()
         t1 = time.perf_counter_ns()
         ram = tex.getRamImageAs("RGB")

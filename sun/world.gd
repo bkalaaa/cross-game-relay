@@ -178,9 +178,9 @@ func _stamp_barcode_rgb8(data: PackedByteArray, width: int, height: int, frame_i
                 data[bot_off + px + 2] = val
     return data
 
-func _tick_scene(cx: float, cy: float, cz: float, cyaw: float, t_sim: float, is_active: bool) -> void:
+func _tick_scene(cx: float, cy: float, cz: float, cyaw: float, t_sim: float, is_active: bool, cpitch: float = 0.0) -> void:
     camera.position = Vector3(cx, cy, cz)
-    camera.rotation.y = -cyaw
+    camera.rotation = Vector3(cpitch, -cyaw, 0.0)
     for i in range(spinning.size()):
         spinning[i].rotation.z = t_sim * 0.32 + i * 0.38
         spinning[i].position.z = 15 - i * 0.26
@@ -360,10 +360,11 @@ func _process(_dt):
             var cy = float(cam.get("y", 1.6))
             var cz = float(cam.get("z", 0.0))
             var cyaw = float(cam.get("yaw", 0.0))
+            var cpitch = float(cam.get("pitch", 0.0))
             var t_sim = float(msg.get("sim_time_s", 0.0))
             var is_active = bool(msg.get("active", false))
             var skip_render = bool(msg.get("skip_render", false))
-            _tick_scene(cx, cy, cz, cyaw, t_sim, is_active)
+            _tick_scene(cx, cy, cz, cyaw, t_sim, is_active, cpitch)
             if skip_render:
                 var skip_resp = {
                     "type": "frame_resp",
@@ -398,7 +399,7 @@ func _process(_dt):
     serial=int(req.id)
     req_telemetry = bool(req.get("telemetry", false))
     req_debug_barcode = false
-    _tick_scene(float(req.x), 1.6, float(req.z), float(req.yaw), float(req.t), bool(req.active))
+    _tick_scene(float(req.x), 1.6, float(req.z), float(req.yaw), float(req.t), bool(req.active), float(req.get("pitch", 0.0)))
     ready_to_render=false
     RenderingServer.frame_post_draw.connect(reply,CONNECT_ONE_SHOT)
     return false
