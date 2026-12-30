@@ -55,7 +55,7 @@ flowchart LR
 | **2** | Keep frames on the GPU | **Active** (`W2.1` complete; `W2.2`/`W2.3` in progress) | Zero-copy host-allocated textures matching CPU ref (same backend) + length-prefixed framing | Framing v0.2 + `hello`/`hello_ack`, modular `relay/` split + trait registry, GPU shader compositor, ring FSM, Step 2A `moon` → Step 2B `sun`, barcode test |
 | **3** | Make the doorway convincing | **In progress** (core math, live `R32_SFLOAT` depth, pitch & clip-plane wiring landed) | Depth occlusion, exit-plane clip, rigid `SE(3)` doors, pitch, oblique & backward crossing | `R32_SFLOAT` depth, corrected Lengyel clip, string-ID portals, 90° door |
 | **4A** | Prove the adapter model (pairs) | **In progress** (Protocol `v1.0.0`, JSON Schemas, SDK template, LH-basis mock & conformance harness landed) | Godot ↔ Unity and Panda3D ↔ Unity using same Unity adapter, zero host/peer edits | Protocol v1.0 freeze, JSON Schemas, SDK template, conformance suite, pair matrix |
-| **4B** | Three-world uninterrupted trip | Planned | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
+| **4B** | Three-world uninterrupted trip | **In progress** (`relay/graph.py` N-node graph, depth-1 `skip_render` culling & 3-process RH+LH CPU trip landed) | Single uninterrupted trip across Godot, Unity & Panda3D simultaneously running | Non-recursive depth-1 3-world portal graph, visibility culling, live 3-engine demo |
 | **5** | Transfer control between actual games | Planned | Native controls on both sides, backward crossing, single input owner, crash rollback | Game rubric, `freeze`+2PC handoff FSM, `input_epoch` + OS input suppression, fault tests |
 | **6** | Optional experiments | Gated *(see note)* | Deferred until Phases 4A, 4B & 5 exit criteria pass | Rigid-body 2PC, spatial audio, multi-actor, LAN, scaled/tilted portals |
 
@@ -692,7 +692,9 @@ Freeze and publish **Adapter Protocol v1.0** (building on Phase 2's framing `v0.
 
 ---
 
-## 8. Phase 4B — Three-World Uninterrupted Live Trip
+## 8. Phase 4B — Three-World Uninterrupted Live Trip *(In Progress)*
+
+> **Status:** `relay/graph.py` (`WorldNode`, `PortalGraph`, `load_portal_graph`, `MultiWorldSession`) and `tests/test_phase4b_three_world.py` (depth-1 `skip_render` culling, INV-06 multi-hop traversal, and live 3-process RH+LH CPU trip) landed; live 3-engine `[HW: RTX 3060 Ti]` `Godot ↔ Unity ↔ Panda3D` trip, `configs/triple_sol_vespera_lune.json`, and multi-portal compositor remain pending.
 
 ### Goal
 

@@ -1,0 +1,896 @@
+"""Multi-world N-node portal graph, depth-1 visibility culling, and Protocol v1.0 orchestrator."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import secrets
+import selectors
+import socket
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+from relay.compositor.registry import registered_compositor_transports
+from relay.portal.geometry import H, W
+from relay.portal.transforms import (
+    CameraPose,
+    PortalFrame,
+    PortalLink,
+    PortalProjector,
+    swept_portal_crossing,
+)
+from relay.session.handshake import (
+    load_adapter_manifest,
+    negotiate_hello,
+    resolve_adapter_command,
+)
+from relay.session.supervision import ProcessSupervisor, SocketBuffer
+from relay.transport.framing import (
+    ERR_FORMAT_UNSUPPORTED,
+    FrameChannel,
+    ProtocolError,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _as_finite_float(val: Any, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{field_name} must be finite, got {val!r}")
+    return out
+
+
+def _parse_portal_frame(raw: Any, label: str) -> PortalFrame:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    for req in ("world_id", "portal_id", "x", "z", "yaw"):
+        if req not in raw:
+            raise ValueError(f"{label} missing required field {req!r}")
+    world_id = raw["world_id"]
+    portal_id = raw["portal_id"]
+    if not isinstance(world_id, str) or not world_id.strip():
+        raise ValueError(f"{label}.world_id must be a non-empty string")
+    if not isinstance(portal_id, str) or not portal_id.strip():
+        raise ValueError(f"{label}.portal_id must be a non-empty string")
+    return PortalFrame(
+        world_id=world_id,
+        portal_id=portal_id,
+        x=_as_finite_float(raw["x"], f"{label}.x"),
+        y=_as_finite_float(raw.get("y", 0.0), f"{label}.y"),
+        z=_as_finite_float(raw["z"], f"{label}.z"),
+        yaw=_as_finite_float(raw["yaw"], f"{label}.yaw"),
+        width_m=_as_finite_float(raw.get("width_m", 3.3), f"{label}.width_m"),
+        height_m=_as_finite_float(raw.get("height_m", 3.5), f"{label}.height_m"),
+    )
+
+
+@dataclass(frozen=True)
+class WorldNode:
+    """Declarative graph node representing one independently simulated world process."""
+
+    world_id: str
+    manifest_path: str | None = None
+    config: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.world_id, str) or not self.world_id.strip():
+            raise ValueError(f"world_id must be a non-empty string, got {self.world_id!r}")
+        if self.manifest_path is not None and (
+            not isinstance(self.manifest_path, str) or not self.manifest_path.strip()
+        ):
+            raise ValueError(
+                f"manifest_path must be a non-empty string or None, got {self.manifest_path!r}"
+            )
+        if self.config is not None and not isinstance(self.config, dict):
+            raise ValueError(f"config must be a dict or None, got {type(self.config).__name__}")
+
+
+class PortalGraph:
+    """N-world bidirectional portal graph with non-recursive depth-1 visibility routing (INV-10)."""
+
+    def __init__(
+        self,
+        worlds: dict[str, WorldNode],
+        links: list[PortalLink],
+        *,
+        _base_dir: Path | None = None,
+    ) -> None:
+        if not isinstance(worlds, dict) or not worlds:
+            raise ValueError("PortalGraph requires a non-empty worlds mapping")
+
+        validated_worlds: dict[str, WorldNode] = {}
+        for world_id, node in worlds.items():
+            if not isinstance(world_id, str) or not world_id.strip():
+                raise ValueError(f"Invalid world_id key {world_id!r}")
+            if not isinstance(node, WorldNode):
+                raise ValueError(f"World entry for {world_id!r} must be a WorldNode")
+            if node.world_id != world_id:
+                raise ValueError(
+                    f"World key {world_id!r} does not match WorldNode.world_id {node.world_id!r}"
+                )
+            validated_worlds[world_id] = node
+
+        seen_link_ids: set[str] = set()
+        seen_portals: set[tuple[str, str]] = set()
+        adj: dict[str, list[tuple[PortalLink, bool]]] = {wid: [] for wid in validated_worlds}
+        validated_links: list[PortalLink] = []
+
+        for link in links:
+            if not isinstance(link, PortalLink):
+                raise ValueError(f"Expected PortalLink, got {type(link).__name__}")
+            if not isinstance(link.link_id, str) or not link.link_id.strip():
+                raise ValueError(f"Invalid link_id {link.link_id!r}")
+            if link.link_id in seen_link_ids:
+                raise ValueError(f"Duplicate link_id {link.link_id!r}")
+            seen_link_ids.add(link.link_id)
+
+            pa = link.portal_a
+            pb = link.portal_b
+            if not isinstance(pa.portal_id, str) or not pa.portal_id.strip():
+                raise ValueError(f"Link {link.link_id!r} portal_a has invalid portal_id {pa.portal_id!r}")
+            if not isinstance(pb.portal_id, str) or not pb.portal_id.strip():
+                raise ValueError(f"Link {link.link_id!r} portal_b has invalid portal_id {pb.portal_id!r}")
+            if pa.world_id not in validated_worlds:
+                raise ValueError(f"Link {link.link_id!r} references unknown world_id {pa.world_id!r}")
+            if pb.world_id not in validated_worlds:
+                raise ValueError(f"Link {link.link_id!r} references unknown world_id {pb.world_id!r}")
+            if pa.world_id == pb.world_id and pa.portal_id == pb.portal_id:
+                raise ValueError(
+                    f"Link {link.link_id!r} forms a self-loop on ({pa.world_id!r}, {pa.portal_id!r})"
+                )
+
+            key_a = (pa.world_id, pa.portal_id)
+            if key_a in seen_portals:
+                raise ValueError(f"Duplicate portal endpoint {key_a!r} in link {link.link_id!r}")
+            seen_portals.add(key_a)
+
+            key_b = (pb.world_id, pb.portal_id)
+            if key_b in seen_portals:
+                raise ValueError(f"Duplicate portal endpoint {key_b!r} in link {link.link_id!r}")
+            seen_portals.add(key_b)
+
+            adj[pa.world_id].append((link, False))
+            adj[pb.world_id].append((link, True))
+            validated_links.append(link)
+
+        self.worlds: dict[str, WorldNode] = validated_worlds
+        self.links: list[PortalLink] = validated_links
+        self._adj: dict[str, list[tuple[PortalLink, bool]]] = adj
+        self._projector_cache: dict[tuple[int, int, float], PortalProjector] = {}
+        self._base_dir: Path | None = _base_dir
+
+    def _require_world(self, world_id: str) -> None:
+        if world_id not in self.worlds:
+            raise ValueError(f"Unknown world_id {world_id!r}")
+
+    def _get_projector(self, width: int, height: int, fov_y_deg: float) -> PortalProjector:
+        key = (int(width), int(height), float(fov_y_deg))
+        proj = self._projector_cache.get(key)
+        if proj is None:
+            if len(self._projector_cache) >= 8:
+                self._projector_cache.clear()
+            proj = PortalProjector(key[0], key[1], fov_y_deg=key[2])
+            self._projector_cache[key] = proj
+        return proj
+
+    def _hop_distances(self, active_world_id: str) -> dict[str, int]:
+        dist: dict[str, int] = {active_world_id: 0}
+        queue: deque[str] = deque([active_world_id])
+        while queue:
+            cur = queue.popleft()
+            next_d = dist[cur] + 1
+            for link, reverse in self._adj[cur]:
+                _, dst = link.endpoints(reverse=reverse)
+                if dst.world_id not in dist:
+                    dist[dst.world_id] = next_d
+                    queue.append(dst.world_id)
+        return dist
+
+    def adjacent_links(self, world_id: str) -> list[tuple[PortalLink, bool]]:
+        """Return (link, reverse) pairs attached to world_id.
+
+        reverse=False when world_id == link.portal_a.world_id,
+        reverse=True when world_id == link.portal_b.world_id.
+        """
+        self._require_world(world_id)
+        return list(self._adj[world_id])
+
+    def plan_frame(
+        self,
+        active_world_id: str,
+        cam: CameraPose,
+        width: int,
+        height: int,
+        fov_y_deg: float = 60.0,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute non-recursive depth-1 render plan for all worlds in the graph (INV-10).
+
+        - Active world: depth 0, always rendered.
+        - Adjacent worlds (1 hop): rendered only when at least one linking doorway has
+          aperture_px > 0 (picking the nearest visible link); otherwise skip_render=True.
+        - Non-adjacent worlds (>= 2 hops or unreachable): always skip_render=True with
+          camera=None so zero portal-inside-portal rendering occurs while simulation ticks.
+        """
+        self._require_world(active_world_id)
+        projector = self._get_projector(width, height, fov_y_deg)
+        hop_dist = self._hop_distances(active_world_id)
+
+        visible_portals: list[dict[str, Any]] = []
+        best_by_neighbor: dict[str, tuple[float, int, str, PortalLink, bool, int]] = {}
+
+        for link, reverse in self._adj[active_world_id]:
+            src, dst = link.endpoints(reverse=reverse)
+            aperture_mask, _, z_hit = projector.project(cam, src)
+            aperture_px = int(np.count_nonzero(aperture_mask))
+            if aperture_px <= 0:
+                continue
+
+            min_depth_m = float(np.min(z_hit[aperture_mask]))
+            visible_portals.append(
+                {
+                    "link_id": link.link_id,
+                    "portal_id": src.portal_id,
+                    "target_world_id": dst.world_id,
+                    "target_portal_id": dst.portal_id,
+                    "reverse": reverse,
+                    "aperture_px": aperture_px,
+                    "min_depth_m": min_depth_m,
+                }
+            )
+            if dst.world_id == active_world_id:
+                continue
+            rank = (min_depth_m, -aperture_px, link.link_id)
+            prev = best_by_neighbor.get(dst.world_id)
+            if prev is None or rank < prev[:3]:
+                best_by_neighbor[dst.world_id] = (
+                    min_depth_m,
+                    -aperture_px,
+                    link.link_id,
+                    link,
+                    reverse,
+                    aperture_px,
+                )
+
+        visible_portals.sort(key=lambda item: (item["min_depth_m"], -item["aperture_px"], item["link_id"]))
+
+        plan: dict[str, dict[str, Any]] = {}
+        unreachable_depth = max(2, len(self.worlds))
+        for world_id in self.worlds:
+            if world_id == active_world_id:
+                plan[world_id] = {
+                    "active": True,
+                    "skip_render": False,
+                    "camera": cam,
+                    "depth": 0,
+                    "visible_portals": visible_portals,
+                }
+                continue
+
+            depth = hop_dist.get(world_id, unreachable_depth)
+            if depth == 1 and world_id in best_by_neighbor:
+                _, _, link_id, link, reverse, aperture_px = best_by_neighbor[world_id]
+                plan[world_id] = {
+                    "active": False,
+                    "skip_render": False,
+                    "camera": link.transform_pose(cam, reverse=reverse),
+                    "depth": 1,
+                    "via_link_id": link_id,
+                    "aperture_px": aperture_px,
+                }
+            else:
+                plan[world_id] = {
+                    "active": False,
+                    "skip_render": True,
+                    "camera": None,
+                    "depth": depth,
+                    "via_link_id": None,
+                    "aperture_px": 0,
+                }
+        return plan
+
+    def step_crossing(
+        self,
+        active_world_id: str,
+        prev_pos: np.ndarray | Sequence[float],
+        next_pos: np.ndarray | Sequence[float],
+        vel: np.ndarray | Sequence[float],
+        yaw: float,
+        pitch: float,
+        player_radius_m: float = 0.14,
+        hysteresis_m: float = 0.05,
+    ) -> dict[str, Any]:
+        """Test swept crossing across all portals of active_world_id (forward or backward, INV-06)."""
+        self._require_world(active_world_id)
+        p_prev = np.asarray(prev_pos, dtype=np.float64)
+        p_next = np.asarray(next_pos, dtype=np.float64)
+        vel_arr = np.asarray(vel, dtype=np.float64)
+        if p_prev.shape != (3,) or p_next.shape != (3,) or vel_arr.shape != (3,):
+            raise ValueError("prev_pos, next_pos, and vel must each have shape (3,)")
+
+        best_crossing: tuple[float, str, dict[str, Any], PortalFrame, PortalFrame, bool] | None = None
+        for link, reverse in self._adj[active_world_id]:
+            src, dst = link.endpoints(reverse=reverse)
+            res = swept_portal_crossing(
+                p_prev,
+                p_next,
+                vel_arr,
+                yaw,
+                pitch,
+                link,
+                reverse=reverse,
+                player_radius_m=player_radius_m,
+                hysteresis_m=hysteresis_m,
+            )
+            if res["crossed"]:
+                d_prev = src.signed_distance(p_prev)
+                d_next = src.signed_distance(p_next)
+                denom = d_prev - d_next
+                t_hit = (d_prev / denom) if denom != 0.0 else 0.0
+                if best_crossing is None or (t_hit, link.link_id) < (
+                    best_crossing[0],
+                    best_crossing[1],
+                ):
+                    best_crossing = (t_hit, link.link_id, res, src, dst, reverse)
+
+        if best_crossing is not None:
+            _, link_id, res, src, dst, reverse = best_crossing
+            return {
+                "crossed": True,
+                "pos": res["pos"],
+                "vel": res["vel"],
+                "yaw": res["yaw"],
+                "pitch": res["pitch"],
+                "world_id": res["world_id"],
+                "link_id": link_id,
+                "portal_id": src.portal_id,
+                "target_portal_id": dst.portal_id,
+                "reverse": reverse,
+            }
+
+        cur_pos = p_next.copy()
+        cur_vel = vel_arr.copy()
+        for link, reverse in self._adj[active_world_id]:
+            res = swept_portal_crossing(
+                p_prev,
+                cur_pos,
+                cur_vel,
+                yaw,
+                pitch,
+                link,
+                reverse=reverse,
+                player_radius_m=player_radius_m,
+                hysteresis_m=hysteresis_m,
+            )
+            if not res["crossed"]:
+                cur_pos = res["pos"]
+                cur_vel = res["vel"]
+
+        return {
+            "crossed": False,
+            "pos": cur_pos,
+            "vel": cur_vel,
+            "yaw": float(yaw),
+            "pitch": float(pitch),
+            "world_id": active_world_id,
+            "link_id": None,
+            "portal_id": None,
+            "target_portal_id": None,
+            "reverse": False,
+        }
+
+
+def load_portal_graph(path: Path) -> PortalGraph:
+    """Load and validate a declarative JSON portal graph manifest (worlds[], links[])."""
+    graph_path = Path(path).resolve()
+    raw_text = graph_path.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError(f"Portal graph manifest {graph_path} root must be a JSON object")
+
+    raw_worlds = data.get("worlds")
+    raw_links = data.get("links")
+    if not isinstance(raw_worlds, list) or not raw_worlds:
+        raise ValueError(f"Portal graph manifest {graph_path} 'worlds' must be a non-empty list")
+    if not isinstance(raw_links, list):
+        raise ValueError(f"Portal graph manifest {graph_path} 'links' must be a list")
+
+    worlds: dict[str, WorldNode] = {}
+    for idx, entry in enumerate(raw_worlds):
+        if not isinstance(entry, dict):
+            raise ValueError(f"worlds[{idx}] must be a JSON object")
+        if "world_id" not in entry:
+            raise ValueError(f"worlds[{idx}] missing required field 'world_id'")
+        world_id = entry["world_id"]
+        if world_id in worlds:
+            raise ValueError(f"Duplicate world_id {world_id!r} in {graph_path}")
+        worlds[world_id] = WorldNode(
+            world_id=world_id,
+            manifest_path=entry.get("manifest_path"),
+            config=entry.get("config"),
+        )
+
+    links: list[PortalLink] = []
+    for idx, entry in enumerate(raw_links):
+        if not isinstance(entry, dict):
+            raise ValueError(f"links[{idx}] must be a JSON object")
+        for req in ("link_id", "portal_a", "portal_b"):
+            if req not in entry:
+                raise ValueError(f"links[{idx}] missing required field {req!r}")
+        links.append(
+            PortalLink(
+                link_id=entry["link_id"],
+                portal_a=_parse_portal_frame(entry["portal_a"], f"links[{idx}].portal_a"),
+                portal_b=_parse_portal_frame(entry["portal_b"], f"links[{idx}].portal_b"),
+            )
+        )
+
+    return PortalGraph(worlds, links, _base_dir=graph_path.parent)
+
+
+class MultiWorldSession:
+    """Lightweight Protocol v1.0 orchestrator for N independent OS world processes (INV-01)."""
+
+    def __init__(
+        self,
+        graph: PortalGraph,
+        *,
+        width: int = W,
+        height: int = H,
+        fov_y_deg: float = 60.0,
+        out_dir: Path | None = None,
+        transport: str = "cpu",
+        request_depth: bool = False,
+        telemetry: bool = False,
+        adapters: dict[str, dict[str, Any]] | None = None,
+        host_adapter_luid: str | None = None,
+        host_device_uuid: str | None = None,
+    ) -> None:
+        if len(graph.worlds) < 2:
+            raise ValueError(f"MultiWorldSession requires at least 2 worlds, got {len(graph.worlds)}")
+        if transport not in ("auto", "gpu", "cpu"):
+            raise ValueError(f"Unsupported transport {transport!r}; expected 'auto', 'gpu', or 'cpu'")
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Resolution must be positive, got ({width}, {height})")
+
+        self.graph = graph
+        self.width = int(width)
+        self.height = int(height)
+        self.fov_y_deg = float(fov_y_deg)
+        self.out_dir = out_dir.resolve() if out_dir is not None else None
+        self.requested_transport = transport
+        self.request_depth = bool(request_depth)
+        self.telemetry = bool(telemetry)
+        self._adapters = adapters
+        self.host_adapter_luid = host_adapter_luid
+        self.host_device_uuid = host_device_uuid
+
+        log_dir = (self.out_dir / "logs") if self.out_dir is not None else None
+        self.supervisor = ProcessSupervisor(log_dir=log_dir)
+        self.channels: dict[str, FrameChannel] = {}
+        self.negotiated: dict[str, dict[str, Any]] = {}
+        self.hud_kv: dict[str, dict[str, Any]] = {}
+        self.pids: dict[str, int] = {}
+        self.reported_pids: dict[str, int] = {}
+        self.bytes_rx_by_world: dict[str, int] = {wid: 0 for wid in self.graph.worlds}
+        self.total_bytes_rx_by_world: dict[str, int] = {wid: 0 for wid in self.graph.worlds}
+        self.last_plan: dict[str, dict[str, Any]] = {}
+        self.last_skipped_worlds: set[str] = set()
+        self.serial = 0
+        self._last_sim_t: float | None = None
+
+    def __enter__(self) -> MultiWorldSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _resolve_world_config(self, world_id: str) -> dict[str, Any]:
+        if self._adapters is not None and world_id in self._adapters:
+            cfg = dict(self._adapters[world_id])
+        else:
+            node = self.graph.worlds[world_id]
+            if node.config is not None and "command" in node.config:
+                cfg = dict(node.config)
+            elif node.manifest_path is not None:
+                raw_path = Path(node.manifest_path)
+                if not raw_path.is_absolute() and self.graph._base_dir is not None:
+                    raw_path = self.graph._base_dir / raw_path
+                cfg = load_adapter_manifest(raw_path)
+            else:
+                raise ValueError(
+                    f"No adapter command or manifest_path configured for world {world_id!r}"
+                )
+        cfg.setdefault("id", world_id)
+        return cfg
+
+    def _is_bottom_up(self, world_id: str) -> bool:
+        ack = self.negotiated.get(world_id)
+        if ack is not None:
+            origin = ack.get("selected_features", {}).get("origin")
+            if origin in ("top_left", "bottom_left"):
+                return origin == "bottom_left"
+        return False
+
+    def launch(
+        self,
+        connect_timeout_s: float = 25.0,
+        command_vars: dict[str, Any] | None = None,
+    ) -> None:
+        """Spawn all N independent world processes and complete v1.0 hello/hello_ack."""
+        token = secrets.token_hex(12)
+        template_vars: dict[str, Any] = {"root": _REPO_ROOT, "python": sys.executable}
+        if command_vars:
+            template_vars.update(command_vars)
+
+        world_ids = list(self.graph.worlds.keys())
+        resolved_cmds: list[tuple[str, list[str]]] = []
+        for world_id in world_ids:
+            cfg = self._resolve_world_config(world_id)
+            cmd = resolve_adapter_command(cfg, template_vars=template_vars)
+            resolved_cmds.append((world_id, cmd))
+
+        try:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(0.25)
+                port = str(listener.getsockname()[1])
+
+                for world_id, cmd in resolved_cmds:
+                    # Auth token travels strictly via environment variable, never argv.
+                    extra = [
+                        "--port",
+                        port,
+                        "--width",
+                        str(self.width),
+                        "--height",
+                        str(self.height),
+                    ]
+                    env = dict(os.environ)
+                    env["RELAY_AUTH_TOKEN"] = token
+                    env["RELAY_HOST"] = "127.0.0.1"
+                    env["RELAY_PORT"] = port
+                    env["RELAY_ADAPTER_ID"] = world_id
+                    if self.out_dir is not None:
+                        self.out_dir.mkdir(parents=True, exist_ok=True)
+                        env["RELAY_META_OUT"] = str(self.out_dir / f"env_{world_id}.json")
+                    proc = self.supervisor.spawn(cmd + extra, adapter_id=world_id, env=env)
+                    self.pids[world_id] = proc.pid
+
+                deadline = time.monotonic() + connect_timeout_s
+                allowed_ids = set(world_ids)
+                connected_ids: set[str] = set()
+                available_compositors = registered_compositor_transports()
+
+                while len(self.channels) < len(world_ids):
+                    dead = self.supervisor.check_alive()
+                    if dead is not None:
+                        idx, rc = dead
+                        raise RuntimeError(
+                            f"World '{world_ids[idx]}' exited early during launch with code {rc}"
+                        )
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"Timed out after {connect_timeout_s}s waiting for worlds "
+                            f"({len(self.channels)}/{len(world_ids)} connected)"
+                        )
+                    try:
+                        conn, _ = listener.accept()
+                    except socket.timeout:
+                        continue
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.setblocking(False)
+                    channel = FrameChannel(SocketBuffer(conn))
+                    try:
+                        msg, _ = channel.recv_frame(timeout_s=5.0)
+                    except ProtocolError as exc:
+                        try:
+                            channel.send_frame(
+                                {
+                                    "type": "error",
+                                    "code": exc.code,
+                                    "fatal": True,
+                                    "detail": exc.detail,
+                                },
+                                timeout_s=1.0,
+                            )
+                        except Exception:
+                            pass
+                        channel.close()
+                        continue
+                    except Exception:
+                        channel.close()
+                        continue
+
+                    ack = negotiate_hello(
+                        msg,
+                        expected_token=token,
+                        connected_ids=connected_ids,
+                        allowed_ids=allowed_ids,
+                        requested_transport=self.requested_transport,
+                        host_adapter_luid=self.host_adapter_luid,
+                        host_device_uuid=self.host_device_uuid,
+                        available_compositors=available_compositors,
+                    )
+                    try:
+                        channel.send_frame(ack, timeout_s=5.0)
+                    except Exception:
+                        channel.close()
+                        continue
+                    if not ack["accepted"]:
+                        channel.close()
+                        continue
+
+                    world_id = str(msg["adapter_id"])
+                    connected_ids.add(world_id)
+                    self.channels[world_id] = channel
+                    self.negotiated[world_id] = ack
+                    if isinstance(msg.get("pid"), int) and not isinstance(msg.get("pid"), bool):
+                        self.reported_pids[world_id] = msg["pid"]
+        except BaseException:
+            self.close()
+            raise
+
+    def frame(
+        self,
+        active_world_id: str,
+        cam: CameraPose,
+        sim_time_s: float,
+        *,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Plan depth-1 visibility, dispatch frame_req to all N worlds, and collect responses."""
+        if len(self.channels) != len(self.graph.worlds):
+            raise RuntimeError(
+                f"MultiWorldSession is not launched ({len(self.channels)}/{len(self.graph.worlds)} worlds)"
+            )
+
+        plan = self.graph.plan_frame(
+            active_world_id,
+            cam,
+            self.width,
+            self.height,
+            fov_y_deg=self.fov_y_deg,
+        )
+        self.serial += 1
+        sim_t = float(sim_time_s)
+        dt_s = 0.0 if self._last_sim_t is None else max(0.0, sim_t - self._last_sim_t)
+        self._last_sim_t = sim_t
+
+        skip_worlds: set[str] = set()
+        for world_id, channel in self.channels.items():
+            entry = plan[world_id]
+            skip_render = bool(entry["skip_render"])
+            if skip_render:
+                skip_worlds.add(world_id)
+            req_cam = entry["camera"]
+            if req_cam is None:
+                cam_dict = {"x": 0.0, "y": 1.6, "z": 0.0, "yaw": 0.0, "pitch": 0.0}
+            else:
+                cam_dict = {
+                    "x": req_cam.x,
+                    "y": req_cam.y,
+                    "z": req_cam.z,
+                    "yaw": req_cam.yaw,
+                    "pitch": req_cam.pitch,
+                }
+            req: dict[str, Any] = {
+                "type": "frame_req",
+                "frame_id": self.serial,
+                "sim_time_s": sim_t,
+                "dt_s": dt_s,
+                "active": bool(entry["active"]),
+                "skip_render": skip_render,
+                "camera": cam_dict,
+            }
+            if self.request_depth and not skip_render:
+                req["request_depth"] = True
+            if self.telemetry:
+                req["telemetry"] = True
+            channel.send_frame(req, timeout_s=timeout_s)
+
+        expected_color_bytes = self.width * self.height * 3
+        expected_depth_bytes = self.width * self.height * 4
+        raw_frames: dict[str, bytes | None] = {}
+        depth_frames: dict[str, np.ndarray] = {}
+        bytes_rx_by_world: dict[str, int] = {}
+        actual_skipped_worlds: set[str] = set()
+        world_ids = list(self.graph.worlds.keys())
+
+        sel = selectors.DefaultSelector()
+        try:
+            for world_id, channel in self.channels.items():
+                sel.register(channel.sock, selectors.EVENT_READ, data=world_id)
+
+            deadline = time.monotonic() + timeout_s
+            while len(raw_frames) < len(self.channels):
+                progressed = False
+                for world_id in list(self.channels.keys()):
+                    if world_id in raw_frames:
+                        continue
+                    channel = self.channels[world_id]
+                    decoded = channel.pop_frame()
+                    if decoded is None:
+                        continue
+                    progressed = True
+                    msg, planes = decoded
+                    mtype = msg.get("type")
+                    if mtype == "heartbeat":
+                        channel.send_frame(
+                            {
+                                "type": "heartbeat_ack",
+                                "seq": msg.get("seq", 0),
+                                "monotonic_ms": int(time.monotonic() * 1000),
+                            },
+                            timeout_s=1.0,
+                        )
+                        continue
+                    if mtype == "error":
+                        raise ProtocolError(
+                            int(msg.get("code", ERR_FORMAT_UNSUPPORTED)),
+                            str(msg.get("detail", "Adapter reported error")),
+                        )
+                    if mtype != "frame_resp":
+                        raise ProtocolError(
+                            ERR_FORMAT_UNSUPPORTED,
+                            f"Unexpected message type {mtype!r} from world {world_id!r}",
+                        )
+                    frame_id = msg.get("frame_id")
+                    if isinstance(frame_id, bool) or not isinstance(frame_id, int):
+                        raise ProtocolError(
+                            ERR_FORMAT_UNSUPPORTED,
+                            f"Invalid frame_id {frame_id!r} from world {world_id!r}",
+                        )
+                    if frame_id < self.serial:
+                        continue
+                    if frame_id > self.serial:
+                        raise ValueError(
+                            f"Future frame_id {frame_id} from world {world_id!r} (expected {self.serial})"
+                        )
+
+                    status = msg.get("status", "ok")
+                    bytes_rx = 0
+                    color_payload: bytes | None = None
+                    depth_payload: bytes | None = None
+
+                    if status == "skipped":
+                        if world_id not in skip_worlds:
+                            raise RuntimeError(
+                                f"World {world_id!r} returned status 'skipped' when skip_render was False"
+                            )
+                        actual_skipped_worlds.add(world_id)
+                    elif status != "ok":
+                        raise RuntimeError(f"World {world_id!r} returned status {status!r}")
+                    else:
+                        inline_meta = msg.get("inline_planes") or []
+                        for entry, payload in zip(inline_meta, planes):
+                            plane_name = entry.get("plane")
+                            bytes_rx += len(payload)
+                            if plane_name == "color" and color_payload is None:
+                                if entry.get("format") != "RGB8":
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Expected RGB8 color plane from world {world_id!r}, "
+                                        f"got {entry.get('format')!r}",
+                                    )
+                                color_payload = payload
+                            elif plane_name == "depth" and depth_payload is None:
+                                if entry.get("format") != "R32_SFLOAT":
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Expected R32_SFLOAT depth plane from world {world_id!r}, "
+                                        f"got {entry.get('format')!r}",
+                                    )
+                                if (
+                                    entry.get("byte_len") != expected_depth_bytes
+                                    or len(payload) != expected_depth_bytes
+                                ):
+                                    raise ProtocolError(
+                                        ERR_FORMAT_UNSUPPORTED,
+                                        f"Depth plane byte mismatch from world {world_id!r}: "
+                                        f"got {len(payload)}, expected {expected_depth_bytes}",
+                                    )
+                                depth_payload = payload
+
+                        if color_payload is None:
+                            if world_id in skip_worlds:
+                                actual_skipped_worlds.add(world_id)
+                            else:
+                                raise ProtocolError(
+                                    ERR_FORMAT_UNSUPPORTED,
+                                    f"Missing RGB8 color plane from world {world_id!r}",
+                                )
+                        elif len(color_payload) != expected_color_bytes:
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"Color plane byte mismatch from world {world_id!r}: "
+                                f"got {len(color_payload)}, expected {expected_color_bytes}",
+                            )
+
+                    if depth_payload is not None:
+                        depth_arr = np.frombuffer(depth_payload, dtype=np.float32).reshape(
+                            self.height, self.width
+                        )
+                        if self._is_bottom_up(world_id):
+                            depth_arr = depth_arr[::-1].copy()
+                        depth_frames[world_id] = depth_arr
+
+                    hud = msg.get("hud_kv")
+                    if isinstance(hud, dict):
+                        self.hud_kv[world_id] = dict(hud)
+
+                    bytes_rx_by_world[world_id] = bytes_rx
+                    self.total_bytes_rx_by_world[world_id] += bytes_rx
+                    raw_frames[world_id] = color_payload
+                    sel.unregister(channel.sock)
+
+                if len(raw_frames) == len(self.channels):
+                    break
+                if progressed:
+                    continue
+
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"Timed out waiting for frame {self.serial} from worlds")
+                events = sel.select(timeout=min(0.25, rem))
+                if not events:
+                    dead = self.supervisor.check_alive()
+                    if dead is not None:
+                        idx, rc = dead
+                        raise RuntimeError(
+                            f"World '{world_ids[idx]}' crashed mid-session (rc={rc})"
+                        )
+                    continue
+                for key, _ in events:
+                    world_id = key.data
+                    try:
+                        n = self.channels[world_id].recv_some(262144)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    if n == 0:
+                        raise RuntimeError(f"World {world_id!r} disconnected")
+        finally:
+            sel.close()
+
+        self.bytes_rx_by_world = dict(bytes_rx_by_world)
+        self.last_plan = plan
+        self.last_skipped_worlds = actual_skipped_worlds
+
+        return {
+            "frame_id": self.serial,
+            "active_world_id": active_world_id,
+            "plan": plan,
+            "frames": raw_frames,
+            "depth_frames": depth_frames,
+            "hud_kv": {wid: dict(val) for wid, val in self.hud_kv.items()},
+            "bytes_rx_by_world": bytes_rx_by_world,
+            "skipped_worlds": actual_skipped_worlds,
+        }
+
+    def close(self) -> None:
+        """Send shutdown to all connected worlds and terminate subprocesses cleanly."""
+        for channel in self.channels.values():
+            try:
+                channel.send_frame(
+                    {"type": "shutdown", "reason": "session_close"},
+                    timeout_s=0.5,
+                )
+            except Exception:
+                pass
+            channel.close()
+        self.channels.clear()
+        self.negotiated.clear()
+        self.hud_kv.clear()
+        self.pids.clear()
+        self.reported_pids.clear()
+        self.supervisor.close()
