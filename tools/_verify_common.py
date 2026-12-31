@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import ctypes
 import heapq
 import math
 import os
 import statistics
 import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, Sequence
 
 from tools._process_metrics import (
     CounterUnavailable,
     dedicated_vram_by_pid,
     process_handle_count,
+    process_handle_types,
     process_private_bytes,
     process_tree,
     terminate_process_tree,
@@ -26,6 +30,8 @@ SLOWEST_FRAMES_KEPT = 5
 
 MIB = 1024.0 * 1024.0
 MAX_HANDLE_DELTA = 16
+# A rise between two samples above this is reported, with a breakdown of the handles by type.
+HANDLE_RISE_NOTED = 4
 # ROADMAP Phase 2 exit criterion for the 10,000-frame soak.
 MAX_VRAM_GROWTH_MB = 16.0
 # 64 MB over 10,000 frames is 6.7 KB per frame. The leak this gate was added for was about 120 KB per
@@ -52,6 +58,60 @@ PRESENT_PLAY_FRAMES = 120
 PRESENT_WARMUP_FRAMES = 10
 MAX_KILL_RECOVERY_MS = 500.0
 POST_KILL_FRAMES = 60
+
+
+_ENABLE_QUICK_EDIT_MODE = 0x40
+_ENABLE_EXTENDED_FLAGS = 0x80
+
+
+def _load_console_api() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, dword = ctypes.c_void_p, ctypes.c_uint32
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, dword, dword, handle, dword, dword, handle]
+    k32.CreateFileW.restype = handle
+    k32.GetConsoleMode.argtypes = [handle, ctypes.POINTER(dword)]
+    k32.SetConsoleMode.argtypes = [handle, dword]
+    k32.CloseHandle.argtypes = [handle]
+    return k32
+
+
+@contextlib.contextmanager
+def quick_edit_off(k32: Any = None) -> Iterator[bool]:
+    """Turn off QuickEdit in this process's Windows console, and restore the previous mode afterwards.
+
+    With QuickEdit, a click into the console selects text, and the next ``print`` then blocks until the
+    selection ends (Esc). A hardware run once stood still like that. Yields whether it was turned off.
+    Does nothing without a console; Windows Terminal has its own selection, which this does not affect.
+    """
+    if k32 is None:
+        if sys.platform != "win32":
+            yield False
+            return
+        k32 = _load_console_api()
+    # CONIN$ is this process's console even if stdin is redirected. Read and write access, shared.
+    console = k32.CreateFileW("CONIN$", 0xC0000000, 0x3, None, 3, 0, None)
+    if console in (None, ctypes.c_void_p(-1).value):
+        yield False
+        return
+    try:
+        mode = ctypes.c_uint32(0)
+        known = _ENABLE_EXTENDED_FLAGS | _ENABLE_QUICK_EDIT_MODE
+        # Without the extended flag the console does not say whether QuickEdit is on, so the previous
+        # mode could not be restored.
+        changed = (
+            bool(k32.GetConsoleMode(console, ctypes.byref(mode)))
+            and mode.value & known == known
+            and bool(k32.SetConsoleMode(console, mode.value & ~_ENABLE_QUICK_EDIT_MODE))
+        )
+        if mode.value and not mode.value & _ENABLE_EXTENDED_FLAGS:
+            print("[INFO] This console does not report QuickEdit. If output stops after a click, press Esc.")
+        try:
+            yield changed
+        finally:
+            if changed:
+                k32.SetConsoleMode(console, mode.value)
+    finally:
+        k32.CloseHandle(console)
 
 
 def git_state(root: Path) -> dict[str, Any]:
@@ -201,7 +261,9 @@ class SoakResources:
         self.samples: list[dict[str, Any]] = []
         self.vram_error = ""
         self._gpu_pids: set[int] = set()  # every pid that had a VRAM reading in some sample
-        # The first performance-counter query loads libraries into the host for good.
+        self._block_ends: list[int] = []  # index of the last sample of each finished block
+        # The first queries load libraries into the host for good.
+        self._handle_types([os.getpid()])
         self._read(0, vram_attempts=1)
         self.vram_error = ""
 
@@ -224,9 +286,25 @@ class SoakResources:
         self.vram_error = error or self.vram_error
         return vram
 
-    def _read(self, frame: int, vram_attempts: int) -> dict[str, Any]:
+    def _trees(self) -> dict[str, list[int]]:
         trees = {"host": [os.getpid()]}
         trees.update({aid: process_tree(root) for aid, root in self._adapter_roots.items()})
+        return trees
+
+    @staticmethod
+    def _handle_types(pids: list[int]) -> dict[str, int] | str:
+        """Open handles by object type, or why they are unknown. Diagnostic: never fails the soak."""
+        total: dict[str, int] = {}
+        try:
+            for pid in pids:
+                for kind, n in process_handle_types(pid).items():
+                    total[kind] = total.get(kind, 0) + n
+        except Exception as exc:  # an unexpected layout of the NT structures must not end the soak
+            return f"{type(exc).__name__}: {exc}"
+        return total
+
+    def _read(self, frame: int, vram_attempts: int) -> dict[str, Any]:
+        trees = self._trees()
         vram = self._read_vram(trees, vram_attempts)
 
         def _or_zero(read: Callable[[int], int], pid: int) -> int:
@@ -250,31 +328,49 @@ class SoakResources:
             }
         return {"frame": frame, "processes": processes, "vram_pids": sorted(vram.keys() & _pids_of(trees))}
 
-    def sample(self, frame: int) -> None:
+    def sample(self, frame: int, *, block_end: bool = False) -> None:
         # One unmeasured sample fails the soak anyway, so do not wait again in the later ones.
         lost = any(p["vram_mb"] is None for s in self.samples for p in s["processes"].values())
         sample = self._read(frame, vram_attempts=1 if lost else VRAM_ATTEMPTS)
         self._gpu_pids.update(sample.pop("vram_pids"))
+        for name, p in sample["processes"].items():
+            risen = self.samples and (
+                p["handles"] - self.samples[-1]["processes"][name]["handles"] > HANDLE_RISE_NOTED
+            )
+            if block_end or risen or not self.samples:
+                p["handle_types"] = self._handle_types(list(p["handles_by_pid"]))
         self.samples.append(sample)
+        if block_end:
+            self._block_ends.append(len(self.samples) - 1)
 
     def evaluate(self) -> dict[str, Any]:
         """Growth per process and the reasons to fail the soak (none if ``failures`` is empty).
 
-        Memory growth is the highest later sample minus the first one, so that memory which the OS
-        evicted or trimmed just before the last sample cannot hide a leak.
+        Growth is the highest later sample minus the first one, so that memory which the OS evicted or
+        trimmed just before the last sample cannot hide a leak, nor a handle count that fell again.
+
+        ``needs_confirmation``: nothing but the handle limit is exceeded, in the first block of frames.
+        A second block then decides whether that was one settled step or a leak (ADR-018).
         """
         failures: list[str] = []
+        over_limit: list[str] = []
+        steps: list[str] = []
         processes: dict[str, Any] = {}
         if len(self.samples) < 2:
             failures.append("fewer than two resource samples")
+        first_end = self._block_ends[0] if self._block_ends else len(self.samples) - 1
+        confirmed = len(self._block_ends) > 1
         for name in self.samples[0]["processes"] if self.samples else ():
             series = [s["processes"][name] for s in self.samples]
             first, last = series[0], series[-1]
             private = [s["private_mb"] for s in series]
             vram = [s["vram_mb"] for s in series]
-            handle_delta = last["handles"] - first["handles"]
+            handles = [s["handles"] for s in series]
             private_growth = _peak_growth(private)
             vram_growth = _peak_growth(vram)
+            handle_growth = max(0, _peak_growth(handles[: first_end + 1]) or 0)
+            second = handles[first_end:]
+            second_growth = max(0, _peak_growth(second) or 0) if len(second) > 1 else None
 
             # A live process never has 0 handles.
             exited = sorted(
@@ -283,8 +379,14 @@ class SoakResources:
             )
             if exited:
                 failures.append(f"INVALID: {name} process had exited (pid {', '.join(map(str, exited))})")
-            if handle_delta > MAX_HANDLE_DELTA:
-                failures.append(f"{name} handles grew by {handle_delta} (max {MAX_HANDLE_DELTA})")
+            if handle_growth > MAX_HANDLE_DELTA:
+                steps.append(self._describe_rise(name, handles, first_end, second_growth if confirmed else None))
+                over_limit.append(f"{name} handles grew by {handle_growth} (max {MAX_HANDLE_DELTA})")
+            if (second_growth or 0) > MAX_HANDLE_DELTA:
+                failures.append(
+                    f"{name} handles grew by {second_growth} (max {MAX_HANDLE_DELTA}) in the confirmation "
+                    f"block (frames {self.samples[first_end]['frame']} to {self.samples[-1]['frame']})"
+                )
             if private_growth is None:
                 failures.append(f"{name} private memory not measured")
             elif private_growth > MAX_PRIVATE_GROWTH_MB:
@@ -302,7 +404,9 @@ class SoakResources:
                 "pids": list(first["handles_by_pid"]),
                 "handles_before": first["handles"],
                 "handles_after": last["handles"],
-                "handle_delta": handle_delta,
+                "handle_delta": last["handles"] - first["handles"],
+                "handle_growth": handle_growth,
+                "handle_growth_confirmation": second_growth,
                 "private_mb_before": first["private_mb"],
                 "private_mb_after": last["private_mb"],
                 "private_mb_growth": private_growth,
@@ -311,11 +415,38 @@ class SoakResources:
                 "vram_mb_growth": vram_growth,
             }
         return {
-            "failures": failures,
+            # Exceeding the limit in the first block is only forgiven by a complete second one.
+            "failures": failures + ([] if confirmed else over_limit),
+            "needs_confirmation": bool(over_limit) and not failures and len(self._block_ends) == 1,
+            "handle_steps": steps,
             "processes": processes,
             "samples": self.samples,
             "thresholds": soak_thresholds(),
         }
+
+    def _describe_rise(self, name: str, handles: list[int], end: int, later: int | None) -> str:
+        """Where the handles rose in the first block, and what they did in the confirmation block."""
+        frames = [s["frame"] for s in self.samples]
+        rises = [(handles[i + 1] - handles[i], i) for i in range(end) if handles[i + 1] > handles[i]]
+        large = [(n, i) for n, i in rises if n > HANDLE_RISE_NOTED]
+        if len(large) == 1:
+            n, i = large[0]
+            text = f"{name}: one step of +{n} handles between frames {frames[i]} and {frames[i + 1]}"
+        else:
+            text = (
+                f"{name}: +{sum(n for n, _ in rises)} handles in {len(rises)} rises between frames "
+                f"{frames[rises[0][1]]} and {frames[rises[-1][1] + 1]}"
+            )
+        fall = max(handles[: end + 1]) - handles[end]
+        if fall > HANDLE_RISE_NOTED:
+            text += f", {fall} of them gone again by frame {frames[end]}"
+        if later is not None:
+            settled = "flat" if later <= HANDLE_RISE_NOTED else "within the limit"
+            text += (
+                f", {settled if later <= MAX_HANDLE_DELTA else 'rising again'} over the next "
+                f"{frames[-1] - frames[end]} frames (at most +{later})"
+            )
+        return text
 
 
 def soak_thresholds() -> dict[str, float]:
@@ -326,7 +457,7 @@ def soak_thresholds() -> dict[str, float]:
     }
 
 
-def _peak_growth(series: list[float | None]) -> float | None:
+def _peak_growth(series: Sequence[Any]) -> Any:
     """Highest later value minus the first one, or None if any value is missing."""
     known = [value for value in series if value is not None]
     if len(known) != len(series):
@@ -340,13 +471,21 @@ def _mb_range(before: float | None, after: float | None, growth: float | None) -
     return f"{growth:+.1f} MB ({before:.1f}->{after:.1f})"
 
 
+def _handle_range(p: dict[str, Any]) -> str:
+    text = f"{p['handle_delta']:+d} ({p['handles_before']}->{p['handles_after']})"
+    if p["handle_growth"] > max(0, p["handle_delta"]):
+        text += f", peak +{p['handle_growth']}"
+    return text
+
+
 def soak_summary(resources: dict[str, Any]) -> str:
     parts = [
-        f"{name}: handles {p['handle_delta']:+d} ({p['handles_before']}->{p['handles_after']}), "
+        f"{name}: handles {_handle_range(p)}, "
         f"private {_mb_range(p['private_mb_before'], p['private_mb_after'], p['private_mb_growth'])}, "
         f"VRAM {_mb_range(p['vram_mb_before'], p['vram_mb_after'], p['vram_mb_growth'])}"
         for name, p in resources["processes"].items()
     ]
+    parts += resources["handle_steps"]
     if resources["failures"]:
         parts.append("FAILED: " + ", ".join(resources["failures"]))
     return "; ".join(parts)
@@ -396,8 +535,18 @@ class PresentCount:
         return failures
 
 
+def _frames_drawn(session: Any) -> dict[str, int]:
+    """Frames drawn so far by every adapter that reports its engine's own counter (ADR-022)."""
+    telemetry = getattr(session, "last_metrics", {}).get("adapter_telemetry", {})
+    return {aid: tel["frames_drawn"] for aid, tel in telemetry.items() if "frames_drawn" in tel}
+
+
 def run_soak(session: Any, player: Any, *, spec_id: str, name: str, frames: int) -> dict[str, Any]:
-    """Drive a launched, presented session for ``frames`` measured frames and return the gate result."""
+    """Drive a launched, presented session for ``frames`` measured frames and return the gate result.
+
+    If the handle limit, and nothing else, is exceeded, the same session runs a second block of as many
+    frames. The gate then passes only if no process gains more than the limit within that block.
+    """
     timings = FrameTimings()
 
     def _step(i: int) -> None:
@@ -412,36 +561,80 @@ def run_soak(session: Any, player: Any, *, spec_id: str, name: str, frames: int)
     sample_after = {math.ceil(frames * k / SOAK_SAMPLES) for k in range(1, SOAK_SAMPLES + 1)}
     resources.sample(0)
     count = PresentCount(session)
+    drawn_before = _frames_drawn(session)
+
+    def _block(start: int) -> int:
+        for i in range(1, frames + 1):
+            t0 = time.perf_counter_ns()
+            _step(SOAK_WARMUP_FRAMES + start + i - 1)
+            timings.add(session, (time.perf_counter_ns() - t0) / 1e6)
+            if i in sample_after:
+                resources.sample(start + i, block_end=i == frames)
+        require_peers_active(session, spec_id)
+        return start + frames
+
     try:
         with timings:
-            for i in range(1, frames + 1):
-                t0 = time.perf_counter_ns()
-                _step(SOAK_WARMUP_FRAMES + i - 1)
-                timings.add(session, (time.perf_counter_ns() - t0) / 1e6)
-                if i in sample_after:
-                    resources.sample(i)
-            require_peers_active(session, spec_id)
+            measured = _block(0)
+            usage = resources.evaluate()
+            if usage["needs_confirmation"] and not count.failures(measured):
+                print(
+                    f"[{spec_id}] {'; '.join(usage['handle_steps'])}. Running {frames} more frames to "
+                    "tell a settled step from a leak.",
+                    flush=True,
+                )
+                measured = _block(measured)
     except Exception as exc:
         exc.soak_resources = resources.evaluate()  # type: ignore[attr-defined]
         raise
 
     usage = resources.evaluate()
-    usage["failures"] += count.failures(frames)
+    usage["failures"] += count.failures(measured)
+    drawn = {aid: n - drawn_before[aid] for aid, n in _frames_drawn(session).items() if aid in drawn_before}
     return {
         "id": spec_id,
         "name": name,
         "passed": not usage["failures"],
         "metrics": {
-            "frames": frames,
+            "frames": measured,
             **count.metrics(),
+            "engine_frames_drawn": drawn,
             "resources": usage,
             "frame_timing": timings.metrics(),
         },
         "summary": (
             f"{soak_summary(usage)}; presented={count.metrics()['presented_frames']}, "
-            f"readbacks={count.metrics()['readbacks']}; {timings.summary()}"
+            f"readbacks={count.metrics()['readbacks']}"
+            + "".join(f", {aid} drew {n} frames for {measured} requests" for aid, n in drawn.items())
+            + f"; {timings.summary()}"
         ),
     }
+
+
+def _handle_types_markdown(usage: dict[str, Any]) -> list[str]:
+    """Handles by object type wherever they were broken down, with the growth between the ends."""
+    lines = ["Handles by object type (diagnostic, never a reason to fail):", ""]
+    for name in usage["processes"]:
+        taken = [
+            (s["frame"], s["processes"][name]["handle_types"])
+            for s in usage["samples"]
+            if "handle_types" in s["processes"][name]
+        ]
+        unknown = [types for _, types in taken if isinstance(types, str)]
+        known = [(frame, types) for frame, types in taken if isinstance(types, dict)]
+        if unknown:
+            lines.append(f"- {name}: not available ({unknown[0]})")
+        if not known:
+            continue
+        (first_frame, first), (last_frame, last) = known[0], known[-1]
+        kinds = sorted(set(first) | set(last))
+        growth = [f"{k} {last.get(k, 0) - first.get(k, 0):+d}" for k in kinds if last.get(k, 0) != first.get(k, 0)]
+        lines.append(f"- {name}, change from frame {first_frame} to {last_frame}: {', '.join(growth) or 'none'}")
+        lines += [
+            f"  - frame {frame}: {', '.join(f'{k} {n}' for k, n in sorted(types.items()))}"
+            for frame, types in known
+        ]
+    return lines
 
 
 def soak_markdown(gates: list[dict[str, Any]]) -> list[str]:
@@ -457,8 +650,10 @@ def soak_markdown(gates: list[dict[str, Any]]) -> list[str]:
             "",
             f"Limits: handles +{limits['max_handle_delta']}, private memory "
             f"+{limits['max_private_growth_mb']:.0f} MB, dedicated VRAM < +{limits['max_vram_growth_mb']:.0f} MB. "
-            "Memory growth is the highest later sample minus the first. Adapters are measured as whole "
-            "process trees.",
+            "Growth is judged by the highest later sample minus the first. Adapters are measured as whole "
+            "process trees. If only the handle limit is exceeded, a second block of as many frames runs, "
+            "and no process may gain more than the limit within it.",
+            *(f"\n- {step}" for step in usage["handle_steps"]),
             "",
             "| Process | PIDs | Handles | Private memory | Dedicated VRAM |",
             "| :--- | :--- | :--- | :--- | :--- |",
@@ -466,14 +661,14 @@ def soak_markdown(gates: list[dict[str, Any]]) -> list[str]:
         for name, p in usage["processes"].items():
             lines.append(
                 f"| {name} | {', '.join(map(str, p['pids']))} "
-                f"| {p['handle_delta']:+d} ({p['handles_before']}->{p['handles_after']}) "
+                f"| {_handle_range(p)} "
                 f"| {_mb_range(p['private_mb_before'], p['private_mb_after'], p['private_mb_growth'])} "
                 f"| {_mb_range(p['vram_mb_before'], p['vram_mb_after'], p['vram_mb_growth'])} |"
             )
         names = list(usage["processes"])
         lines += [
             "",
-            "Private memory / dedicated VRAM in MB after each block of measured frames:",
+            "Handles / private memory in MB / dedicated VRAM in MB after each block of measured frames:",
             "",
             f"| Frame | {' | '.join(names)} |",
             f"| ---: |{' ---: |' * len(names)}",
@@ -483,10 +678,11 @@ def soak_markdown(gates: list[dict[str, Any]]) -> list[str]:
             for name in names:
                 p = sample["processes"][name]
                 cells.append(
-                    " / ".join("-" if mb is None else f"{mb:.1f}" for mb in (p["private_mb"], p["vram_mb"]))
+                    f"{p['handles']} / "
+                    + " / ".join("-" if mb is None else f"{mb:.1f}" for mb in (p["private_mb"], p["vram_mb"]))
                 )
             lines.append(f"| {sample['frame']} | {' | '.join(cells)} |")
-        lines.append("")
+        lines += ["", *_handle_types_markdown(usage), ""]
     return lines
 
 

@@ -1606,6 +1606,8 @@ class Session:
             total = sum(entry.values())
             if total > max_adapter_ms:
                 max_adapter_ms = total
+            if "frames_drawn" in tel:  # optional: frames the engine has drawn so far (ADR-022)
+                entry["frames_drawn"] = tel["frames_drawn"]
         total_wait_ms = wait_first_ms + wait_second_ms
 
         self.last_metrics = {

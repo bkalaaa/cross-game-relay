@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import ctypes
+import io
 import json
 import os
 import re
@@ -32,7 +34,9 @@ from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
 from tests.verifier_stubs import (
     StubPresenter,
     StubVerifySession,
+    assert_runner_guards_the_console,
     fake_process_metrics,
+    follows,
     grows_by,
     load_root_cli,
     stub_label,
@@ -217,7 +221,7 @@ class GdextStaticContractTests(unittest.TestCase):
         for token in (
             "SubViewport.new()",
             "scene_viewport.size = Vector2i(target_width, target_height)",
-            "SubViewport.UPDATE_ALWAYS",
+            "SubViewport.UPDATE_ONCE",
             "scene_viewport.add_child(camera)",
             "root.disable_3d = true",
             "preview.texture = scene_viewport.get_texture()",
@@ -226,7 +230,7 @@ class GdextStaticContractTests(unittest.TestCase):
             "scene_viewport.get_texture().get_image()",
         ):
             self.assertIn(token, gd, f"Missing SubViewport contract token: {token!r}")
-        for token in ("root.get_texture()", "window_set_size", "root.size ="):
+        for token in ("root.get_texture()", "window_set_size", "root.size =", "UPDATE_ALWAYS"):
             self.assertNotIn(token, gd)
         # The source state the copy relies on is documented for both D3D12 barrier models.
         design = (ROOT / "docs" / "SYSTEM_DESIGN_AGENTS.md").read_text(encoding="utf-8")
@@ -1445,7 +1449,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
             "| sun | 3100 | +0 (120->120) | +0.0 MB (200.0->200.0) | +0.0 MB (50.0->50.0) |", text
         )
         self.assertIn("| moon | 3200 | +0 (120->120) | +0.0 MB (200.0->200.0) | not measured |", text)
-        self.assertIn("| 4 | 200.0 / 50.0 | 200.0 / 50.0 | 200.0 / - |", text)
+        self.assertIn("| 4 | 120 / 200.0 / 50.0 | 120 / 200.0 / 50.0 | 120 / 200.0 / - |", text)
         for res in ("640x360", "1920x1080"):
             for ends_at in (r"presented \| 0", r"composited \| -"):
                 self.assertRegex(
@@ -1584,6 +1588,243 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertIn("checked=6/12", barcode["summary"])
 
 
+# Host handles after every 1,000 frames of the Step 2A soak on the RTX 3060 Ti, commit 04e5a01.
+ARCHIVED_HOST_HANDLES = [717, 717, 717, 714, 714, 714, 714, 735, 734, 734, 734]
+ARCHIVED_SUN_HANDLES = [523] * 9 + [517, 519]
+ARCHIVED_MOON_HANDLES = [2694] * 5 + [2682] * 4 + [2680] * 2
+
+
+class SoakConfirmationTests(unittest.TestCase):
+    """A second block of frames tells one settled handle step from a leak (ADR-018)."""
+
+    def _soak(
+        self,
+        host: list[int],
+        *,
+        sun: list[int] | None = None,
+        moon: list[int] | None = None,
+        frames: int = 10,
+        knobs: dict[str, Any] | None = None,
+        **process_metrics: Any,
+    ) -> dict[str, Any]:
+        from tools import _verify_common as common
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        series = {os.getpid(): host, 3100: sun, 3200: moon}
+        reads = {pid: follows(values) for pid, values in series.items() if values}
+        presenter = StubPresenter()
+        session = type("_Sess", (StubVerifySession,), dict(knobs or {}))(presenter=presenter)
+        with fake_process_metrics(
+            verify_mod,
+            handle_count=lambda pid: reads[pid]() if pid in reads else 120,
+            **process_metrics,
+        ):
+            return common.run_gate(
+                {"id": "handle_soak", "name": "Soak"},
+                lambda: common.run_soak(session, Player, spec_id="handle_soak", name="Soak", frames=frames),
+            )
+
+    def _assert(self, soak: dict[str, Any], *, passed: bool, frames: int) -> None:
+        self.assertEqual(soak["passed"], passed, soak["summary"])
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], frames)
+
+    def test_archived_step_passes_only_after_a_flat_second_block(self) -> None:
+        settled = ARCHIVED_HOST_HANDLES + [734] * 10
+        soak = self._soak(
+            settled,
+            sun=ARCHIVED_SUN_HANDLES + [519] * 10,
+            moon=ARCHIVED_MOON_HANDLES + [2680] * 10,
+            frames=10000,
+        )
+        self._assert(soak, passed=True, frames=20000)
+        self.assertEqual(soak["metrics"]["presented_frames"], 20000)
+        self.assertIn("host: handles +17 (717->734), peak +18", soak["summary"])
+        self.assertIn(
+            "host: one step of +21 handles between frames 6000 and 7000, flat over the next 10000 frames "
+            "(at most +0)",
+            soak["summary"],
+        )
+        # The falling counts of the adapters are no growth.
+        self.assertEqual(soak["summary"].count("step of"), 1)
+
+        # The archived run alone, without that block, is a failure.
+        from tools import _verify_common as common
+
+        cut = self._soak(ARCHIVED_HOST_HANDLES + [734] * 10, knobs={"raise_at_frame": 50 + 11})
+        self._assert(cut, passed=False, frames=10)
+        self.assertIn("FAILED: host handles grew by 18 (max 16)", cut["summary"])
+        self.assertEqual(common.MAX_HANDLE_DELTA, 16)
+
+    def test_leaks_and_recurring_steps_still_fail(self) -> None:
+        for title, host in {
+            "steady slow leak": [700 + 2 * i for i in range(21)],
+            "recurring step": [700] * 7 + [721] * 10 + [742] * 4,
+            "recurring spike": [700] * 4 + [730] + [700] * 10 + [730] + [700] * 5,
+            "larger drift after the step": [700] * 7 + [721] * 4 + [721 + 2 * i for i in range(1, 11)],
+        }.items():
+            with self.subTest(title):
+                soak = self._soak(host)
+                self._assert(soak, passed=False, frames=20)
+                self.assertRegex(
+                    soak["summary"],
+                    r"FAILED: host handles grew by \d+ \(max 16\) in the confirmation block \(frames 10 to 20\)",
+                )
+                self.assertIn("rising again over the next 10 frames", soak["summary"])
+
+    def test_every_process_is_held_to_the_limit_in_the_second_block(self) -> None:
+        soak = self._soak([700] * 7 + [721] * 14, sun=[500] * 15 + [520] * 6)
+        self._assert(soak, passed=False, frames=20)
+        self.assertIn("FAILED: sun handles grew by 20 (max 16) in the confirmation block", soak["summary"])
+
+    def test_a_spike_that_returns_is_not_missed(self) -> None:
+        soak = self._soak([700] * 4 + [730] + [700] * 16)
+        self._assert(soak, passed=True, frames=20)
+        self.assertIn("host: handles +0 (700->700), peak +30", soak["summary"])
+        self.assertIn(
+            "host: one step of +30 handles between frames 3 and 4, 30 of them gone again by frame 10, "
+            "flat over the next 10 frames (at most +0)",
+            soak["summary"],
+        )
+
+    def test_small_rises_that_stop_are_not_called_one_step(self) -> None:
+        soak = self._soak([700 + 2 * i for i in range(11)] + [720] * 10)
+        self._assert(soak, passed=True, frames=20)
+        self.assertIn("host: +20 handles in 10 rises between frames 0 and 10, flat over", soak["summary"])
+
+    def test_a_normal_run_has_no_second_block(self) -> None:
+        for host in ([700] * 11, [700] * 5 + [716] * 6, [700, 600] + [610] * 9):
+            soak = self._soak(host)
+            self._assert(soak, passed=True, frames=10)
+            self.assertNotIn("rises", soak["summary"])
+            self.assertNotIn("step of", soak["summary"])
+
+    def test_other_failures_get_no_second_block(self) -> None:
+        step = [700] * 7 + [721] * 14
+        exited = [500] * 9 + [0] * 12
+        growing = {"private_mb": (lambda read: lambda p: read() if p == 3200 else 200.0)(grows_by(10.0))}
+        for reason, soak in {
+            "private memory grew by 100.0 MB": self._soak(step, **growing),
+            "VRAM not measured": self._soak(step, vram_mb=lambda p: None if p == 3200 else 50.0),
+            "sun process had exited": self._soak(step, sun=exited),
+            "10 CPU readbacks": self._soak(step, knobs={"readbacks_per_present": 1}),
+            "moon=SEALED_FALLBACK": self._soak(step, knobs={"seal_at_frame": 55, "seal_side": 1}),
+        }.items():
+            with self.subTest(reason):
+                self._assert(soak, passed=False, frames=10)
+                self.assertIn(reason, soak["summary"])
+                self.assertIn("host handles grew by 21 (max 16)", soak["summary"])
+
+    def test_other_limits_hold_over_both_blocks(self) -> None:
+        step = [700] * 7 + [721] * 14
+        # 4 MB per sample: 40 MB in each block, but 80 MB since the very first sample.
+        read = grows_by(4.0)
+        soak = self._soak(step, private_mb=lambda p: read() if p == 3200 else 200.0)
+        self._assert(soak, passed=False, frames=20)
+        self.assertIn("moon private memory grew by 80.0 MB", soak["summary"])
+        for reason, soak in {
+            "sun process had exited": self._soak(step, sun=[500] * 15 + [0] * 6),
+            "moon=SEALED_FALLBACK": self._soak(step, knobs={"seal_at_frame": 65, "seal_side": 1}),
+        }.items():
+            self._assert(soak, passed=False, frames=20)
+            self.assertIn(reason, soak["summary"])
+
+    def test_report_shows_every_handle_count_and_the_types_around_a_rise(self) -> None:
+        from tools import _verify_common as common
+
+        def _types(pid: int) -> dict[str, int]:
+            if pid == 3200:
+                raise common.CounterUnavailable("no such query")
+            host_reads.append(pid)
+            return {"Event": 100 + len(host_reads), "File": 7}
+
+        host_reads: list[int] = []
+        soak = self._soak([700] * 7 + [721] * 14, handle_types=_types)
+        self._assert(soak, passed=True, frames=20)
+        samples = soak["metrics"]["resources"]["samples"]
+        self.assertEqual([s["frame"] for s in samples], list(range(21)))
+        self.assertEqual(
+            {name: [s["frame"] for s in samples if "handle_types" in s["processes"][name]]
+             for name in ("host", "sun", "moon")},
+            {"host": [0, 7, 10, 20], "sun": [0, 10, 20], "moon": [0, 10, 20]},
+        )
+        text = "\n".join(common.soak_markdown([soak]))
+        self.assertIn("- host: one step of +21 handles between frames 6 and 7, flat over", text)
+        self.assertIn("| 6 | 700 / 200.0 / 50.0 | 120 / 200.0 / 50.0 | 120 / 200.0 / 50.0 |", text)
+        self.assertIn("| 7 | 721 / 200.0 / 50.0 |", text)
+        self.assertRegex(text, r"- host, change from frame 0 to 20: Event \+\d+\n  - frame 0: Event \d+, File 7\n")
+        self.assertIn("- moon: not available (CounterUnavailable: no such query)", text)
+
+    def test_soak_reports_the_frames_the_engine_drew(self) -> None:
+        soak = self._soak([700] * 11)
+        self.assertEqual(soak["metrics"]["engine_frames_drawn"], {"sun": 10})
+        self.assertIn("sun drew 10 frames for 10 requests", soak["summary"])
+
+
+class QuickEditTests(unittest.TestCase):
+    """The console guard of the hardware runners, against a fake console on every OS."""
+
+    class _Console:
+        def __init__(self, mode: int | None, handle: int | None = 44) -> None:
+            self.mode, self.handle = mode, handle
+            self.set_modes: list[int] = []
+            self.closed: list[int | None] = []
+
+        def CreateFileW(self, name: str, *_args: Any) -> int | None:
+            assert name == "CONIN$"
+            return self.handle
+
+        def GetConsoleMode(self, _handle: int, mode: Any) -> int:
+            if self.mode is None:
+                return 0
+            mode._obj.value = self.mode
+            return 1
+
+        def SetConsoleMode(self, _handle: int, mode: int) -> int:
+            self.set_modes.append(mode)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            self.closed.append(handle)
+            return 1
+
+    def test_quick_edit_is_off_inside_and_restored_after_any_exit(self) -> None:
+        from tools._verify_common import quick_edit_off
+
+        for error in (None, RuntimeError, KeyboardInterrupt):
+            console = self._Console(0x1F7)
+            with self.subTest(error=error), contextlib.suppress(RuntimeError, KeyboardInterrupt):
+                with quick_edit_off(console) as changed:
+                    self.assertTrue(changed)
+                    self.assertEqual(console.set_modes, [0x1B7])
+                    if error is not None:
+                        raise error
+            self.assertEqual(console.set_modes, [0x1B7, 0x1F7])
+            self.assertEqual(console.closed, [44])
+
+    def test_console_is_left_alone_when_there_is_nothing_to_restore(self) -> None:
+        from tools._verify_common import quick_edit_off
+
+        for title, console in {
+            "no console": self._Console(None, handle=ctypes.c_void_p(-1).value),
+            "not a console": self._Console(None),
+            "already off": self._Console(0x1B7),
+            "state unknown": self._Console(0x007),
+        }.items():
+            printed = io.StringIO()
+            with self.subTest(title), contextlib.redirect_stdout(printed), quick_edit_off(console) as changed:
+                self.assertFalse(changed)
+            self.assertEqual("press Esc" in printed.getvalue(), title == "state unknown", title)
+            self.assertEqual(console.set_modes, [])
+        with quick_edit_off():  # the real one: a test run may or may not have a console
+            pass
+
+    def test_runner_restores_the_console_after_ctrl_c(self) -> None:
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        with mock.patch.object(verify_mod, "_default_gdext_dll", lambda: Path(__file__)):
+            assert_runner_guards_the_console(self, verify_mod, [])
+
+
 class ProcessMetricsTests(unittest.TestCase):
     """The counters behind the soak gate, on real processes (Linux and Windows)."""
 
@@ -1681,12 +1922,76 @@ class ProcessMetricsTests(unittest.TestCase):
         self.assertEqual(pm.pdh_instance_values(r"\X(*)\Y", pdh=pdh), [("pid_7_a", 5 << 33)])
         self.assertEqual(set(formats), {0x400 | 0x1000})  # PDH_FMT_LARGE | PDH_FMT_NOSCALE
 
+    def test_handle_types_of_a_real_process(self) -> None:
+        from tools._process_metrics import CounterUnavailable, process_handle_types
+
+        kind = "pipe" if sys.platform != "win32" else "File"
+        try:
+            before = process_handle_types(os.getpid())
+        except CounterUnavailable as exc:
+            self.skipTest(str(exc))
+        pipes = [os.pipe() for _ in range(5)]
+        try:
+            after = process_handle_types(os.getpid())
+        finally:
+            for fd in (fd for pair in pipes for fd in pair):
+                os.close(fd)
+        self.assertEqual(after.get(kind, 0) - before.get(kind, 0), 10, (before, after))
+
+    def test_win32_handle_table_is_counted_by_type_name(self) -> None:
+        from tools import _process_metrics as pm
+
+        names = [(2, "Event"), (5, "File"), (9, "Mutant")]
+        table = [2] * 3000 + [5] * 7 + [77]
+        keep = []
+
+        def _types(_handle: Any, _cls: int, buffer: Any, _size: int, _needed: Any) -> int:
+            ctypes.c_uint32.from_buffer(buffer).value = len(names)
+            offset = 8
+            for index, name in names:
+                info = pm._ObjectTypeInformation.from_buffer(buffer, offset)
+                keep.append(ctypes.create_string_buffer(name.encode("utf-16-le")))
+                info.TypeIndex = index
+                info.TypeName.Length = 2 * len(name)
+                info.TypeName.MaximumLength = 2 * len(name) + 2
+                info.TypeName.Buffer = ctypes.addressof(keep[-1])
+                offset += ctypes.sizeof(info) + info.TypeName.MaximumLength
+                offset += -offset % 8
+            return 0
+
+        def _handles(_handle: Any, _cls: int, buffer: Any, size: int, needed: Any) -> int:
+            needed._obj.value = 16 + 40 * len(table)
+            if size < needed._obj.value:
+                return pm._STATUS_INFO_LENGTH_MISMATCH
+            ctypes.c_size_t.from_buffer(buffer).value = len(table)
+            for i, index in enumerate(table):
+                pm._ProcessHandleEntry.from_buffer(buffer, 16 + 40 * i).ObjectTypeIndex = index
+            return 0
+
+        ntdll = SimpleNamespace(NtQueryObject=_types, NtQueryInformationProcess=_handles)
+        opened = mock.MagicMock()
+        with (
+            mock.patch.object(pm.sys, "platform", "win32"),
+            mock.patch.object(pm, "_load_ntdll", lambda: ntdll),
+            mock.patch.object(pm, "_load_kernel32"),
+            mock.patch.object(pm, "_OpenedProcess", opened),
+        ):
+            self.assertEqual(pm.process_handle_types(1), {"Event": 3000, "File": 7, "type 77": 1})
+            self.assertEqual(opened.call_args.args[1:], (1, 0x400))
+            ntdll.NtQueryInformationProcess = lambda *_a: 0xC0000003
+            with self.assertRaisesRegex(pm.CounterUnavailable, "0xC0000003"):
+                pm.process_handle_types(1)
+
     def test_win32_structures_match_the_x64_abi(self) -> None:
         from tools import _process_metrics as pm
 
         self.assertEqual(ctypes.sizeof(pm._ProcessMemoryCountersEx), 80)
         self.assertEqual(pm._ProcessMemoryCountersEx.PrivateUsage.offset, 72)
         self.assertEqual(ctypes.sizeof(pm._ProcessEntry32W), 568)
+        self.assertEqual(ctypes.sizeof(pm._ObjectTypeInformation), 104)
+        self.assertEqual(pm._ObjectTypeInformation.TypeIndex.offset, 90)
+        self.assertEqual(ctypes.sizeof(pm._ProcessHandleEntry), 40)
+        self.assertEqual(pm._ProcessHandleEntry.ObjectTypeIndex.offset, 28)
         self.assertEqual(ctypes.sizeof(pm._PdhCounterValueItemW), 24)
         self.assertEqual(pm._PdhCounterValueItemW.FmtValue.offset, 8)
         self.assertEqual(pm._PdhCounterValue.value.offset, 8)

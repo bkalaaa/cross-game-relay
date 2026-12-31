@@ -18,11 +18,17 @@ from pathlib import Path
 from typing import Any
 
 _PROCESS_TERMINATE = 0x1
+_PROCESS_QUERY_INFORMATION = 0x400
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x100000
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess: no such pid
 _TH32CS_SNAPPROCESS = 0x2
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_PROCESS_HANDLE_INFORMATION = 51  # NtQueryInformationProcess, since Windows 8
+_OBJECT_TYPES_INFORMATION = 3  # NtQueryObject
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+_MAX_NT_BUFFER = 64 << 20
 
 _GPU_DEDICATED_COUNTER = r"\GPU Process Memory(*)\Dedicated Usage"
 _GPU_INSTANCE_RE = re.compile(r"pid_(\d+)_", re.IGNORECASE)
@@ -85,6 +91,52 @@ class _PdhCounterValue(ctypes.Structure):
 
 class _PdhCounterValueItemW(ctypes.Structure):
     _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PdhCounterValue)]
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_uint16),
+        ("MaximumLength", ctypes.c_uint16),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class _ObjectTypeInformation(ctypes.Structure):
+    _fields_ = [
+        ("TypeName", _UnicodeString),
+        ("Counters", ctypes.c_uint32 * 12),
+        ("InvalidAttributes", ctypes.c_uint32),
+        ("GenericMapping", ctypes.c_uint32 * 4),
+        ("ValidAccessMask", ctypes.c_uint32),
+        ("SecurityRequired", ctypes.c_uint8),
+        ("MaintainHandleCount", ctypes.c_uint8),
+        ("TypeIndex", ctypes.c_uint8),
+        ("ReservedByte", ctypes.c_uint8),
+        ("PoolType", ctypes.c_uint32),
+        ("DefaultPagedPoolCharge", ctypes.c_uint32),
+        ("DefaultNonPagedPoolCharge", ctypes.c_uint32),
+    ]
+
+
+class _ProcessHandleEntry(ctypes.Structure):
+    _fields_ = [
+        ("HandleValue", ctypes.c_void_p),
+        ("HandleCount", ctypes.c_size_t),
+        ("PointerCount", ctypes.c_size_t),
+        ("GrantedAccess", ctypes.c_uint32),
+        ("ObjectTypeIndex", ctypes.c_uint32),
+        ("HandleAttributes", ctypes.c_uint32),
+        ("Reserved", ctypes.c_uint32),
+    ]
+
+
+def _load_ntdll() -> Any:
+    ntdll = ctypes.WinDLL("ntdll")
+    handle, ulong = ctypes.c_void_p, ctypes.c_uint32
+    for fn in (ntdll.NtQueryInformationProcess, ntdll.NtQueryObject):
+        fn.argtypes = [handle, ulong, ctypes.c_void_p, ulong, ctypes.POINTER(ulong)]
+        fn.restype = ulong  # NTSTATUS, read as unsigned
+    return ntdll
 
 
 def _load_kernel32() -> Any:
@@ -165,6 +217,68 @@ def process_handle_count(pid: int) -> int:
         if not k32.GetProcessHandleCount(handle, ctypes.byref(count)):
             raise ctypes.WinError(ctypes.get_last_error())
         return int(count.value)
+
+
+def _nt_query(query: Any, handle: Any, info_class: int, what: str) -> Any:
+    """Buffer filled by an NtQuery* function, which says how much room it needs only by failing."""
+    size = 1 << 16
+    while True:
+        buffer, needed = ctypes.create_string_buffer(size), ctypes.c_uint32(0)
+        status = int(query(handle, info_class, buffer, size, ctypes.byref(needed))) & 0xFFFFFFFF
+        if status == 0:
+            return buffer
+        if status != _STATUS_INFO_LENGTH_MISMATCH or size >= _MAX_NT_BUFFER:
+            raise CounterUnavailable(f"{what} failed: 0x{status:08X}", status)
+        size = min(max(2 * size, needed.value + 4096), _MAX_NT_BUFFER)
+
+
+def _win32_object_type_names(ntdll: Any) -> dict[int, str]:
+    buffer = _nt_query(ntdll.NtQueryObject, None, _OBJECT_TYPES_INFORMATION, "NtQueryObject(types)")
+    align = ctypes.sizeof(ctypes.c_void_p)
+    names: dict[int, str] = {}
+    offset = align  # after the number of types
+    for _ in range(ctypes.c_uint32.from_buffer(buffer).value):
+        info = _ObjectTypeInformation.from_buffer(buffer, offset)
+        name = ctypes.string_at(info.TypeName.Buffer, info.TypeName.Length)
+        names[info.TypeIndex] = name.decode("utf-16-le")
+        # The name follows the structure, and the next structure starts aligned after the name.
+        end = offset + ctypes.sizeof(info) + info.TypeName.MaximumLength
+        offset = -(-end // align) * align
+    return names
+
+
+def process_handle_types(pid: int) -> dict[str, int]:
+    """Open handles of one process by object type (Windows: Event, File, Thread, ...).
+
+    Diagnostic only: it relies on NT calls that Microsoft does not document fully. Raises OSError if
+    the process has exited and CounterUnavailable if this system cannot tell.
+    """
+    counts: dict[str, int] = {}
+    if sys.platform != "win32":
+        root = f"/proc/{int(pid)}/fd"
+        for fd in os.listdir(root):
+            try:
+                target = os.readlink(f"{root}/{fd}")
+            except OSError:
+                continue  # closed since, like the one that lists this directory
+            kind = target if target.startswith("anon_inode:") else target.split(":", 1)[0]
+            if target.startswith("/"):
+                kind = "device" if target.startswith("/dev/") else "file"
+            counts[kind] = counts.get(kind, 0) + 1
+        return counts
+    ntdll = _load_ntdll()
+    with _OpenedProcess(_load_kernel32(), pid, _PROCESS_QUERY_INFORMATION) as handle:
+        buffer = _nt_query(
+            ntdll.NtQueryInformationProcess, handle, _PROCESS_HANDLE_INFORMATION,
+            "NtQueryInformationProcess(handles)",
+        )
+    names = _win32_object_type_names(ntdll)
+    number = ctypes.c_size_t.from_buffer(buffer).value
+    entries = (_ProcessHandleEntry * number).from_buffer(buffer, 2 * ctypes.sizeof(ctypes.c_size_t))
+    for entry in entries:
+        kind = names.get(entry.ObjectTypeIndex, f"type {entry.ObjectTypeIndex}")
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
 
 
 def process_private_bytes(pid: int) -> int:

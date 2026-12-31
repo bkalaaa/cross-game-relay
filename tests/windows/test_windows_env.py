@@ -134,6 +134,60 @@ class ProcessMetricsWin32Tests(unittest.TestCase):
             return
         self.assertTrue(all(pid >= 0 and value >= 0 for pid, value in usage.items()), usage)
 
+    def test_handles_are_counted_by_type_and_add_up(self):
+        from tools._process_metrics import process_handle_count, process_handle_types
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.CreateEventW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        process_handle_types(os.getpid())  # settle what the first query loads
+        before = process_handle_types(os.getpid())
+        events = [kernel32.CreateEventW(None, True, False, None) for _ in range(20)]
+        try:
+            after = process_handle_types(os.getpid())
+            total = process_handle_count(os.getpid())
+        finally:
+            for event in events:
+                kernel32.CloseHandle(event)
+        self.assertEqual(after["Event"] - before["Event"], 20, (before, after))
+        self.assertLessEqual(abs(sum(after.values()) - total), 2, (after, total))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows-only test suite")
+class QuickEditWin32Tests(unittest.TestCase):
+    CHILD = """
+import ctypes, sys
+sys.path.insert(0, sys.argv[1])
+from tools._verify_common import _load_console_api, quick_edit_off
+k32 = _load_console_api()
+console = k32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
+def mode():
+    value = ctypes.c_uint32(0)
+    assert k32.GetConsoleMode(console, ctypes.byref(value)), ctypes.get_last_error()
+    return value.value
+assert k32.SetConsoleMode(console, mode() | 0xC0)
+seen = [mode()]
+try:
+    with quick_edit_off() as changed:
+        seen += [int(changed), mode()]
+        raise KeyboardInterrupt
+except KeyboardInterrupt:
+    seen.append(mode())
+print(*seen)
+"""
+
+    def test_a_real_console_loses_quick_edit_only_inside(self):
+        # A console of its own, because this test run may have none. Its output is redirected.
+        child = subprocess.run(
+            [sys.executable, "-c", self.CHILD, str(ROOT)],
+            capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        before, changed, inside, after = map(int, child.stdout.split())
+        self.assertEqual(before & 0xC0, 0xC0)
+        self.assertEqual((changed, inside), (1, before & ~0x40))
+        self.assertEqual(after, before)
+
 
 if __name__ == "__main__":
     unittest.main()

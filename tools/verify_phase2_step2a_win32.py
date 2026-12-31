@@ -8,6 +8,8 @@ Executes the 8 Step 2A hardware exit gates:
   3. 10,000-frame leak soak in a window presented from the GPU, on the host and the process tree of every adapter: handles <= +16,
      private memory <= +64 MB, dedicated VRAM < +16 MB. An unmeasured value or an exited process
      fails the gate, and so does a CPU readback.
+     If only the handle limit is exceeded, a second block of 10,000 frames decides: no process may
+     gain more than 16 handles within it (ADR-018).
   4. Mid-frame adapter kill / bounded watchdog test (TerminateProcess -> host survives < 500 ms,
      SEALED_FALLBACK, handle delta <= 16, 0 stale frames over 60 more frames).
   5. Direct present (W2.3): the window equals the surface output, HUD included, and 120 more
@@ -63,6 +65,7 @@ from tools._verify_common import (
     kill_adapter,
     open_window,
     parity_poses,
+    quick_edit_off,
     require_peers_active,
     run_bench_frames,
     run_gate,
@@ -692,6 +695,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    with quick_edit_off():
+        return _run_hardware_gates(args, plan)
+
+
+def _run_hardware_gates(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     from tools.probe_win32_gl_interop import run_probe
 
     probe = run_probe()

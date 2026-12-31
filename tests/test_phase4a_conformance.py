@@ -50,6 +50,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "heartbeat",
     "axis_markers",
     "skip_render",
+    "render_on_request",
     "memory_growth",
     "clean_shutdown",
 )
@@ -379,6 +380,19 @@ class ConformanceHarnessTests(unittest.TestCase):
         checks = self._run_template_with("HOARD.append(b'x' * (40 << 20 if sim_ticks == 100 else 0))")
         self.assertTrue(checks["memory_growth"]["passed"], checks)
         self.assertEqual(len(self._growth(checks)), 2, checks)
+
+    def test_render_on_request_fails_an_engine_that_draws_more_frames(self) -> None:
+        # One more frame per request, skipped or not, like a main loop that draws on its own.
+        checks = self._run_template_with("frames_drawn += 1")
+        self.assertEqual([n for n, c in checks.items() if not c["passed"]], ["render_on_request"], checks)
+        self.assertIn("the engine draws frames nobody requested", checks["render_on_request"]["detail"])
+
+    def test_render_on_request_admits_what_it_cannot_check(self) -> None:
+        from tools.relay_conformance import run_conformance
+
+        check = run_conformance(MOCK_LH_MANIFEST)["checks"]["render_on_request"]
+        self.assertTrue(check["passed"], check)
+        self.assertIn("not checked: the adapter does not report telemetry.frames_drawn", check["detail"])
 
     def test_mock_lh_adapter_passes_conformance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

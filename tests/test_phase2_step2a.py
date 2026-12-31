@@ -32,7 +32,9 @@ from tests.verifier_stubs import (
     STUB_ADAPTERS,
     StubPresenter,
     StubVerifySession,
+    assert_runner_guards_the_console,
     fake_process_metrics,
+    follows,
     grows_by,
     load_root_cli,
     stub_label,
@@ -1229,7 +1231,7 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
             self.assertEqual(text.count("### Slowest frames: "), tables, text)
             for word, count in frames.items():
                 self.assertRegex(text, rf"### Slowest frames: .*{word}.*\n\n{count} frames, ")
-            self.assertRegex(text, r"\| 51 \| [\d.]+ \| sun \| 0\.0 / 0\.0 \| - \| - \|(?: 0\.0 \|){5} 0\.0 / 0\.\d \| [\d.]+ \|")
+            self.assertRegex(text, r"\| 51 \| [\d.]+ \| sun \| 0\.0 / 0\.0 \| - \| sun=0\.0 \|(?: 0\.0 \|){5} 0\.0 / 0\.\d \| [\d.]+ \|")
 
     def test_soak_fails_on_the_archived_exited_process_handle_counts(self) -> None:
         # Commit 79fc03a archived moon's handles as "137 -> 0" and passed.
@@ -1249,6 +1251,21 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
         soak = self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0)["handle_soak"]
         self.assertFalse(soak["passed"], soak)
         self.assertIn("moon VRAM not measured", soak["summary"])
+
+    def test_soak_confirms_a_handle_step_in_a_second_block(self) -> None:
+        for later, passed in ((140, True), (160, False)):
+            read = follows([120, 120, 140, 140, 140, 140, later, later, later])
+            soak = self._run_all_gates(
+                handle_count=lambda p: read() if p == os.getpid() and self.stub.terminated_pids == [] else 120
+            )["handle_soak"]
+            self.assertEqual(soak["passed"], passed, soak)
+            self.assertEqual(soak["metrics"]["frames"], 8)
+            self.assertIn("host: one step of +20 handles between frames 1 and 2", soak["summary"])
+
+    def test_runner_restores_the_console_after_ctrl_c(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        assert_runner_guards_the_console(self, verify_mod, [])
 
     def test_kill_gate_times_the_recovery_up_to_the_sealed_frame(self) -> None:
         kill = self._run_all_gates(frames_before_death=3)["watchdog_kill"]

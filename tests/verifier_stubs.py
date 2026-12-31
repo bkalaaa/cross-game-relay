@@ -38,6 +38,7 @@ def fake_process_metrics(
     verify_mod: Any,
     *,
     handle_count: Callable[[int], int] = lambda _pid: 120,
+    handle_types: Callable[[int], dict[str, int]] = lambda _pid: {"Event": 100, "File": 20},
     private_mb: Callable[[int], float] = lambda _pid: 200.0,
     vram_mb: Callable[[int], float | None] = lambda _pid: 50.0,
     trees: dict[int, list[int]] | None = None,
@@ -68,6 +69,7 @@ def fake_process_metrics(
         mock.patch.object(common, "terminate_process_tree", side_effect=_terminate),
         mock.patch.object(common, "process_tree", side_effect=lambda pid: (trees or {}).get(pid, [pid])),
         mock.patch.object(common, "process_handle_count", side_effect=handle_count),
+        mock.patch.object(common, "process_handle_types", side_effect=handle_types),
         mock.patch.object(
             common, "process_private_bytes", side_effect=lambda pid: int(private_mb(pid) * common.MIB)
         ),
@@ -87,6 +89,12 @@ def grows_by(mb_per_read: float, start: float = 200.0) -> Callable[[], float]:
         return value
 
     return _read
+
+
+def follows(series: list[int]) -> Callable[[], int]:
+    """A counter that reads ``series``, whose first value the soak also reads once to prime itself."""
+    values = iter([series[0], *series])
+    return lambda: next(values)
 
 
 class StubPresenter:
@@ -250,7 +258,7 @@ class StubVerifySession:
         self.last_metrics = {
             "bytes_rx_total": 0,
             "t_frame_start_ns": time.perf_counter_ns(),
-            "adapter_telemetry": {},
+            "adapter_telemetry": {"sun": {"frames_drawn": 1 + self.serial}},
             "frame_id": self.serial,
             "side": p.side,
             "straggler_id": "sun",
@@ -293,3 +301,29 @@ class StubVerifySession:
 
     def close(self) -> None:
         pass
+
+
+def assert_runner_guards_the_console(case: Any, verify_mod: Any, argv: list[str]) -> None:
+    """The hardware gates run inside ``quick_edit_off``, which ends even on Ctrl+C."""
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _guard() -> Iterator[bool]:
+        events.append("off")
+        try:
+            yield True
+        finally:
+            events.append("restored")
+
+    def _gates(*_args: Any) -> int:
+        events.append("gates")
+        raise KeyboardInterrupt
+
+    with (
+        mock.patch.object(verify_mod.sys, "platform", "win32"),
+        mock.patch.object(verify_mod, "quick_edit_off", _guard),
+        mock.patch.object(verify_mod, "_run_hardware_gates", _gates),
+        case.assertRaises(KeyboardInterrupt),
+    ):
+        verify_mod.main(argv)
+    case.assertEqual(events, ["off", "gates", "restored"])
