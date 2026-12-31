@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import shutil
@@ -52,6 +54,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "skip_render",
     "memory_growth",
     "clean_shutdown",
+    "depth_plane",
 )
 
 
@@ -379,6 +382,57 @@ class ConformanceHarnessTests(unittest.TestCase):
         checks = self._run_template_with("HOARD.append(b'x' * (40 << 20 if sim_ticks == 100 else 0))")
         self.assertTrue(checks["memory_growth"]["passed"], checks)
         self.assertEqual(len(self._growth(checks)), 2, checks)
+
+    def _run_edited_template(self, *edits: tuple[str, str]) -> dict[str, Any]:
+        """Conformance report of the template with text edits to its script."""
+        from tools.relay_conformance import run_conformance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            copied_dir = Path(tmp) / "adapter_template"
+            shutil.copytree(SDK_DIR, copied_dir)
+            script = copied_dir / "adapter.py"
+            source = script.read_text(encoding="utf-8")
+            for old, new in edits:
+                self.assertEqual(source.count(old), 1, old)
+                source = source.replace(old, new)
+            script.write_text(source, encoding="utf-8")
+            return run_conformance(copied_dir / "adapter.json")
+
+    def test_adapter_that_allows_one_instance_passes(self) -> None:
+        # The lock file exists exactly as long as an instance runs.
+        report = self._run_edited_template(
+            (
+                "    sock = socket.create_connection(",
+                "    lock = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'running.lock')\n"
+                "    try:\n"
+                "        os.close(os.open(lock, os.O_CREAT | os.O_EXCL))\n"
+                "    except FileExistsError:\n"
+                "        return 3\n"
+                "    sock = socket.create_connection(",
+            ),
+            ("    finally:\n        sock.close()\n", "    finally:\n        sock.close()\n        os.remove(lock)\n"),
+        )
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["unverified"], [])
+
+    def test_adapter_that_drops_a_silent_host_passes(self) -> None:
+        # It takes longer to start than it waits for the host, so no check may leave it idle meanwhile.
+        report = self._run_edited_template(
+            ("    sock = socket.create_connection(", "    time.sleep(2.0)\n    sock = socket.create_connection("),
+            ("sock.settimeout(None)", "sock.settimeout(1.5)"),
+        )
+        self.assertTrue(report["passed"], report)
+
+    def test_world_without_the_pillar_passes_as_not_verified(self) -> None:
+        from tools.relay_conformance import _print_table
+
+        report = self._run_edited_template(('"RELAY_SCENE_VARIANT", ""', '"OTHER", ""'))
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["unverified"], ["depth_plane"])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            _print_table(report)
+        self.assertRegex(out.getvalue(), r"depth_plane +PARTIAL +content not verified")
+        self.assertIn("OVERALL: PASS (content not verified: depth_plane)", out.getvalue())
 
     def test_mock_lh_adapter_passes_conformance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

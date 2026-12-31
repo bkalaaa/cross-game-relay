@@ -175,6 +175,11 @@
         }
       },
       "additionalProperties": true
+    },
+    "scene_variant": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Test variant named by RELAY_SCENE_VARIANT, echoed only if this adapter's scene has it."
     }
   },
   "additionalProperties": true

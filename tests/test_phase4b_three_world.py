@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -437,6 +440,37 @@ class LiveThreeProcessTripTests(unittest.TestCase):
             for proc in spawned_procs:
                 self.assertIsNotNone(proc.poll())
                 self.assertEqual(proc.returncode, 0)
+
+    def test_only_the_active_world_sends_depth(self) -> None:
+        color, depth = 64 * 36 * 3, 64 * 36 * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            # world_a sends depth without reporting its camera planes.
+            silent = Path(tmp) / "silent"
+            shutil.copytree(SDK_MANIFEST.parent, silent)
+            script = silent / "adapter.py"
+            source = script.read_text(encoding="utf-8")
+            self.assertEqual(source.count(" if include_depth else {}"), 1)
+            script.write_text(source.replace(" if include_depth else {}", " if False else {}"), encoding="utf-8")
+            graph = _make_three_world_chain(
+                manifest_a=str(silent / "adapter.json"),
+                manifest_b=str(MOCK_LH_MANIFEST),
+                manifest_c=str(SDK_MANIFEST),
+            )
+            session = MultiWorldSession(graph, width=64, height=36, transport="cpu", request_depth=True)
+            err = io.StringIO()
+            try:
+                session.launch(connect_timeout_s=15.0)
+                with contextlib.redirect_stderr(err):
+                    for active, neighbour, yaw in (("world_a", "world_b", 0.0), ("world_b", "world_c", math.pi)) * 2:
+                        cam = CameraPose(0.0, 1.6, 4.0, yaw=yaw, pitch=0.0, world_id=active)
+                        res = session.frame(active, cam, sim_time_s=0.0)
+                        self.assertEqual(set(res["depth_frames"]), {active})
+                        self.assertEqual(res["bytes_rx_by_world"][active], color + depth)
+                        self.assertEqual(res["bytes_rx_by_world"][neighbour], color)
+            finally:
+                session.close()
+        self.assertEqual(err.getvalue().count("they were not checked"), 1, err.getvalue())
+        self.assertIn("'world_a'", err.getvalue())
 
 
 if __name__ == "__main__":

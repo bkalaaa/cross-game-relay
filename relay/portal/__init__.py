@@ -1,6 +1,9 @@
 """Portal geometry, rigid SE(3) transforms, oblique clipping, and depth helpers."""
 
 from relay.portal.depth import (
+    DEFAULT_FAR_M,
+    DEFAULT_NEAR_M,
+    ProjectionRange,
     compute_visible_aperture,
     linearize_depth,
     linearize_depth_rev_finite,
@@ -59,6 +62,9 @@ __all__ = [
     "oblique_projection",
     "frustum_straddle_distance",
     "should_disable_oblique_clip",
+    "DEFAULT_NEAR_M",
+    "DEFAULT_FAR_M",
+    "ProjectionRange",
     "linearize_depth_std",
     "linearize_depth_rev_finite",
     "linearize_depth_rev_inf",

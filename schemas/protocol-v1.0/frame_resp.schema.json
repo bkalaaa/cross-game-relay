@@ -93,6 +93,25 @@
         },
         "additionalProperties": false
       }
+    },
+    "projection": {
+      "type": "object",
+      "required": [
+        "near_m",
+        "far_m"
+      ],
+      "properties": {
+        "near_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": true,
+      "description": "Camera near and far planes in metres that the engine really used. Sent with every depth plane."
     }
   },
   "additionalProperties": true

@@ -227,7 +227,8 @@ flowchart TD
   - **Vulkan / D3D `[0, 1]` standard:** `Q_clip = (sgn(C'_x), sgn(C'_y), +1, 1)` → `M_2' = C · (1 / (C' · Q_clip))`
   - **Vulkan / D3D `[1, 0]` reversed-Z:** `Q_clip = (sgn(C'_x), sgn(C'_y), 0, 1)` → `M_2' = M_3 - C · (1 / (C' · Q_clip))`
 - **No OpenGL `[0, 1]` double-remap:** Sampled OpenGL depth textures are already in `[0, 1]`; never apply `d * 0.5 + 0.5`.
-- **Occlusion independence:** Foreground occlusion always compares the **local** camera's unmodified depth buffer against `z_portal_hit_m` — never the remote camera's oblique-clipped depth buffer.
+- **Occlusion independence:** Foreground occlusion always compares the **local** camera's unmodified depth buffer against `z_portal_hit_m` — never the remote camera's oblique-clipped depth buffer. The host therefore asks only the active world for depth.
+- **Depth path today:** depth is an inline `R32_SFLOAT` plane on every transport (a readback, not zero-copy); the shared GPU depth plane shown in the sequence diagram is not built yet. All worlds of a session with depth use one `near_m`/`far_m`, sent in `hello_ack` and reported back with each depth plane (ADR-019).
 - **Backward crossing invariance:** Because `T_AtoB` transforms both camera orientation and linear velocity by `R_y(π)` (paired with the portal frames), running backward through any upright doorway emerges still facing the original world at identical speed `‖v_B‖ = ‖v_A‖`.
 
 ---
@@ -392,9 +393,9 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 | Contract | Plane | Key Fields | Defined In |
 | :--- | :--- | :--- | :--- |
 | **Control Frame (`v0.2` / `v1.0`)** | Control | `uint32_le payload_len` + UTF-8 JSON (`<= 1 MiB`), followed by ordered `inline_planes[]` (`<= 64 MiB`) on CPU fallback only | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
-| **`hello` / `hello_ack`** | Control | `protocol_version`, `adapter_id`, `RELAY_AUTH_TOKEN` proof, `pid`, `adapter_luid`/`device_uuid`, `capabilities` (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`), `theme`, `selected_transport` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
+| **`hello` / `hello_ack`** | Control | `protocol_version`, `adapter_id`, `RELAY_AUTH_TOKEN` proof, `pid`, `adapter_luid`/`device_uuid`, `capabilities` (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`), `theme`, `selected_transport`, `projection?` (`near_m`, `far_m`) | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
 | **`SharedSurfaceDesc` (`surface_init`)** | Control + OS Handle | `surface_id`, `plane` (`color` \| `depth`), `transport`, `format` (`R8G8B8A8_UNORM` \| `R32_SFLOAT`), `colorspace` (`srgb_encoded_unorm`), `origin`, `handoff_layout`, `slot_count=3`, `slots[]`, `sync_kind`, depth metadata (`depth_range`, `reversed_z`, `infinite_far`, `near_m`, `far_m`) | [`ROADMAP.md` §5, §6](../ROADMAP.md) |
-| **`frame_req` / `frame_resp` / `slot_release`** | Control | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera` (`pos`, `rot_quat`, `vel`, `ang_vel`, `fov_v_deg`, `near_m`, `far_m`), `oblique_clip_plane?`, `surface_slot`, `fence_value`, `release_fence_value`, `hud_kv`, `telemetry?` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
+| **`frame_req` / `frame_resp` / `slot_release`** | Control | `frame_id`, `sim_time_s`, `dt_s`, `active`, `skip_render`, `camera` (`pos`, `rot_quat`, `vel`, `ang_vel`, `fov_v_deg`, `near_m`, `far_m`), `oblique_clip_plane?`, `surface_slot`, `fence_value`, `release_fence_value`, `hud_kv`, `telemetry?`, `request_depth?`, `projection?` | [`ROADMAP.md` §5, §7](../ROADMAP.md) |
 | **Handoff Messages (`v1.1` / `v1.0` ext)** | Control | `handoff_prepare`, `handoff_ready`, `handoff_freeze` / `handoff_freeze_ack`, `handoff_commit`, `handoff_ack`, `handoff_finalize`, `handoff_abort` (`reservation_id`, `crossing_seq`, `input_epoch`, `held_actions[]`) | [`ROADMAP.md` §9](../ROADMAP.md) |
 
 > For detailed engineering milestones, ADRs, risk mitigations, and exit criteria, see [`ROADMAP.md`](../ROADMAP.md). For agent execution protocols, invariants, and module handoff contracts, see [`docs/SYSTEM_DESIGN_AGENTS.md`](SYSTEM_DESIGN_AGENTS.md).

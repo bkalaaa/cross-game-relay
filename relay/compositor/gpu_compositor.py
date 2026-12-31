@@ -12,7 +12,17 @@ from typing import Any
 import numpy as np
 
 from relay.portal.depth import compute_visible_aperture
-from relay.portal.geometry import HALF, H, W, Player, count_aperture_pixels, make_grid, mask
+from relay.portal.geometry import (
+    HALF,
+    H,
+    W,
+    Player,
+    camera_pitch,
+    count_aperture_pixels,
+    make_grid,
+    mask,
+    plane_hits,
+)
 
 _VERT_SHADER = """#version 330
 
@@ -46,6 +56,8 @@ uniform float u_px;
 uniform float u_pz;
 uniform float u_cos_yaw;
 uniform float u_sin_yaw;
+uniform float u_cos_pitch;
+uniform float u_sin_pitch;
 uniform int u_side;
 
 out vec4 fragColor;
@@ -57,11 +69,12 @@ void main() {
     float u = (col + 0.5 - u_res.x * 0.5) / u_focal;
     float v = (u_res.y * 0.5 - row - 0.5) / u_focal;
 
-    float fwd = u_cos_yaw - u * u_sin_yaw;
+    float level = u_cos_pitch - v * u_sin_pitch;
+    float fwd = u_cos_yaw * level - u * u_sin_yaw;
     float dist = u_pz / max(fwd, 1e-9);
-    float hit_x = u_px + dist * (u_sin_yaw + u * u_cos_yaw);
+    float hit_x = u_px + dist * (u_sin_yaw * level + u * u_cos_yaw);
     float abs_x = abs(hit_x);
-    float hit_y = 1.6 + v * dist;
+    float hit_y = 1.6 + (u_sin_pitch + v * u_cos_pitch) * dist;
 
     bool fwd_pos = fwd > 0.0;
     bool inside_x = fwd_pos && (abs_x < u_half);
@@ -349,6 +362,8 @@ class GpuShaderCompositor:
             self._prog["u_pz"].value = float(p.z)
             self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
             self._prog["u_sin_yaw"].value = float(math.sin(p.yaw))
+            self._prog["u_cos_pitch"].value = float(math.cos(camera_pitch(p)))
+            self._prog["u_sin_pitch"].value = float(math.sin(camera_pitch(p)))
             self._prog["u_side"].value = active_side
 
             self._fbo.use()
@@ -364,10 +379,9 @@ class GpuShaderCompositor:
             if portal_z_arr is not None:
                 z_hit = portal_z_arr
             else:
-                fwd = math.cos(p.yaw) - self.u * math.sin(p.yaw)
-                dist = p.z / np.maximum(fwd, 1e-9)
+                fwd, dist, _, _ = plane_hits(p, self.u, self.v)
                 z_hit = np.broadcast_to(
-                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
+                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32),
                     (self.height, self.width),
                 )
             aperture_px = int(
@@ -483,6 +497,8 @@ class GpuShaderCompositor:
                 self._prog["u_pz"].value = float(p.z)
                 self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
                 self._prog["u_sin_yaw"].value = float(math.sin(p.yaw))
+                self._prog["u_cos_pitch"].value = float(math.cos(camera_pitch(p)))
+                self._prog["u_sin_pitch"].value = float(math.sin(camera_pitch(p)))
                 self._prog["u_side"].value = active_side
 
                 self._fbo.use()
@@ -505,10 +521,9 @@ class GpuShaderCompositor:
             if portal_z_arr is not None:
                 z_hit = portal_z_arr
             else:
-                fwd = math.cos(p.yaw) - self.u * math.sin(p.yaw)
-                dist = p.z / np.maximum(fwd, 1e-9)
+                fwd, dist, _, _ = plane_hits(p, self.u, self.v)
                 z_hit = np.broadcast_to(
-                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
+                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32),
                     (self.height, self.width),
                 )
             aperture_px = int(

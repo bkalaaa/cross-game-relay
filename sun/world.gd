@@ -49,6 +49,63 @@ var barcode_top_rects: Array[ColorRect] = []
 var barcode_bot_rects: Array[ColorRect] = []
 var barcode_w = 0
 var barcode_h = 0
+# Test variant of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Section 5.4.
+const FOREGROUND_PILLAR = "foreground_pillar"
+var scene_variant = ""
+# Depth pass, created only in sessions that use depth. depth_view renders the scene again and
+# writes linear depth; depth_out packs it into bytes. Godot cannot read a depth buffer back directly.
+const DEPTH_QUAD_LAYER = 1 << 19
+var req_depth = false
+var depth_out: SubViewport = null
+var depth_view: SubViewport = null
+var depth_camera: Camera3D = null
+var depth_quad_material: ShaderMaterial = null
+var depth_pack_material: ShaderMaterial = null
+# An RGBA16F channel holds only 11 bits, so the depth is stored as a 24-bit fraction of far_m in three
+# base-256 digits. Digits lie in [1, 2), where they are 4 float16 steps apart, so rounding on the way
+# through the renderer cannot change them.
+const DEPTH_QUAD_SHADER = """
+shader_type spatial;
+render_mode unshaded, fog_disabled, shadows_disabled, cull_disabled, depth_draw_never, depth_test_disabled;
+uniform sampler2D depth_tex : hint_depth_texture, repeat_disable, filter_nearest;
+uniform float near_m;
+uniform float far_m;
+void vertex() {
+    POSITION = vec4(VERTEX.xy, 1.0, 1.0);
+}
+void fragment() {
+    // Reversed Z in [0, 1] with a finite far plane, in every renderer since Godot 4.3.
+    float d = textureLod(depth_tex, SCREEN_UV, 0.0).r;
+    float z = (near_m * far_m) / (near_m + d * (far_m - near_m));
+    uint n = uint(round(clamp(z / far_m, 0.0, 1.0) * 16777215.0));
+    vec3 digits = 1.0 + vec3(uvec3(n >> 16u, n >> 8u, n) & uvec3(255u)) / 256.0;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    // This renderer converts albedo to linear and the result back to sRGB, with two approximations that
+    // do not cancel. Undo them: invert its linear_to_srgb(), then its cubic srgb_to_linear() (Newton).
+    vec3 linear = pow((digits + 0.055) / 1.055, vec3(2.4));
+    vec3 x = digits;
+    for (int i = 0; i < 4; i++) {
+        vec3 f = x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878) - linear;
+        x -= f / (x * (x * 0.915918033 + 1.364342222) + 0.012522878);
+    }
+    digits = x;
+#endif
+    ALBEDO = digits;
+}
+"""
+# Writes the float32 bits of the depth into RGBA8, so the viewport image already is an R32_SFLOAT plane.
+const DEPTH_PACK_SHADER = """
+shader_type canvas_item;
+render_mode unshaded, blend_disabled;
+uniform sampler2D encoded : repeat_disable, filter_nearest;
+uniform float far_m;
+void fragment() {
+    uvec3 digits = uvec3((textureLod(encoded, UV, 0.0).rgb - 1.0) * 256.0 + 0.5);
+    uint n = (digits.r << 16u) | (digits.g << 8u) | digits.b;
+    uint bits = floatBitsToUint(float(n) / 16777215.0 * far_m);
+    COLOR = vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & uvec4(255u)) / 255.0;
+}
+"""
 # Root viewport settings that project.godot controls; the SubViewport must render with the same ones.
 const MIRRORED_VIEWPORT_PROPS = [
     "msaa_2d", "msaa_3d", "screen_space_aa", "use_taa", "use_debanding",
@@ -254,6 +311,73 @@ func _create_scene_viewport() -> void:
     preview.set_anchors_preset(Control.PRESET_FULL_RECT)
     root.add_child(preview)
 
+func _projection() -> Dictionary:
+    # What the camera really uses; the host compares it with what it asked for.
+    return {"near_m": camera.near, "far_m": camera.far}
+
+func _create_depth_pass() -> void:
+    depth_out = SubViewport.new()
+    depth_out.disable_3d = true
+    depth_out.transparent_bg = true # Keeps the alpha channel, which holds the top byte.
+    depth_out.use_hdr_2d = false
+    depth_out.size = Vector2i(target_width, target_height)
+    depth_out.render_target_update_mode = SubViewport.UPDATE_DISABLED
+    # A child viewport is drawn before its parent, so depth_out always packs this frame's depth.
+    depth_view = SubViewport.new()
+    depth_view.use_hdr_2d = true # Linear RGBA16F, without the sRGB conversion.
+    depth_view.debug_draw = Viewport.DEBUG_DRAW_UNSHADED # Only the depth matters, so skip the lighting.
+    depth_view.size = depth_out.size
+    depth_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+    depth_out.add_child(depth_view)
+    depth_camera = Camera3D.new()
+    var env = Environment.new()
+    env.background_mode = Environment.BG_COLOR
+    env.background_color = Color.BLACK
+    depth_camera.environment = env
+    depth_view.add_child(depth_camera)
+    var quad = MeshInstance3D.new()
+    quad.mesh = QuadMesh.new()
+    quad.mesh.size = Vector2(2, 2)
+    quad.custom_aabb = AABB(Vector3.ONE * -1e4, Vector3.ONE * 2e4)
+    quad.layers = DEPTH_QUAD_LAYER
+    quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    depth_quad_material = ShaderMaterial.new()
+    depth_quad_material.shader = Shader.new()
+    depth_quad_material.shader.code = DEPTH_QUAD_SHADER
+    depth_quad_material.render_priority = Material.RENDER_PRIORITY_MAX
+    quad.material_override = depth_quad_material
+    depth_camera.add_child(quad)
+    camera.cull_mask &= ~DEPTH_QUAD_LAYER
+    var pack = ColorRect.new()
+    pack.size = Vector2(target_width, target_height)
+    depth_pack_material = ShaderMaterial.new()
+    depth_pack_material.shader = Shader.new()
+    depth_pack_material.shader.code = DEPTH_PACK_SHADER
+    depth_pack_material.set_shader_parameter("encoded", depth_view.get_texture())
+    pack.material = depth_pack_material
+    depth_out.add_child(pack)
+    root.add_child(depth_out)
+
+func _request_depth_pass() -> void:
+    if depth_out == null:
+        _create_depth_pass()
+    depth_camera.global_transform = camera.global_transform
+    depth_camera.fov = camera.fov
+    depth_camera.near = camera.near
+    depth_camera.far = camera.far
+    depth_quad_material.set_shader_parameter("near_m", camera.near)
+    depth_quad_material.set_shader_parameter("far_m", camera.far)
+    depth_pack_material.set_shader_parameter("far_m", camera.far)
+    depth_view.render_target_update_mode = SubViewport.UPDATE_ONCE
+    depth_out.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+func _read_depth_r32f() -> PackedByteArray:
+    var im = depth_out.get_texture().get_image()
+    if im == null or im.get_format() != Image.FORMAT_RGBA8:
+        push_error("Unexpected depth readback format")
+        return PackedByteArray()
+    return im.get_data()
+
 func _initialize():
     var positional = _parse_user_args()
     if OS.has_environment("RELAY_AUTH_TOKEN") and OS.get_environment("RELAY_AUTH_TOKEN") != "":
@@ -306,6 +430,9 @@ func _initialize():
     for x in [-1.8,0,1.8]:
         var gem=box(Vector3(x,1,7+abs(x)),Vector3.ONE*.48,"00f6d8")
         gems.append(gem)
+    if v02_mode and OS.get_environment("RELAY_SCENE_VARIANT") == FOREGROUND_PILLAR:
+        scene_variant = FOREGROUND_PILLAR
+        box(Vector3(0.7, 1.3, 2.0), Vector3(0.4, 2.6, 0.4), "2f9e8f")
     if v02_mode:
         call_deferred("hello_v02")
     else:
@@ -578,8 +705,8 @@ func hello_v02():
             "sync_kinds": sync_kinds,
             "origin": "top_left",
             "colorspace": "srgb_encoded_unorm",
-            "depth_plane": false,
-            "depth_formats": [],
+            "depth_plane": true,
+            "depth_formats": ["R32_SFLOAT"],
             "oblique_clip": [],
             "control_mode": "host_locomotion",
             "platforms": ["windows", "linux"],
@@ -589,6 +716,8 @@ func hello_v02():
     }
     if gpu_capable and gpu_adapter_luid != "":
         hello_msg["adapter_luid"] = gpu_adapter_luid
+    if scene_variant != "":
+        hello_msg["scene_variant"] = scene_variant
     if not _send_v02(hello_msg):
         quit(1)
         return
@@ -610,6 +739,15 @@ func hello_v02():
     if not bool(ack.get("accepted", false)):
         quit(1)
         return
+    var projection = ack.get("projection")
+    if projection is Dictionary:
+        camera.near = float(projection["near_m"])
+        camera.far = float(projection["far_m"])
+        # The host sends the planes when it may use depth (or when they were set explicitly, in which
+        # case the pass can go unused). Build and draw the depth pass now,
+        # so that the first crossing into this world does not wait for its shaders.
+        if bool(ack.get("selected_features", {}).get("depth_plane", false)):
+            _request_depth_pass()
     selected_transport = str(ack.get("selected_transport", "cpu_rgb8_tcp"))
     if selected_transport != "gpu_win32_nt":
         gpu_active = false
@@ -693,6 +831,9 @@ func _process(_dt):
                 _update_barcode_overlay(serial, req_debug_barcode)
             elif barcode_layer != null:
                 barcode_layer.visible = false
+            req_depth = bool(msg.get("request_depth", false))
+            if req_depth:
+                _request_depth_pass()
             ready_to_render = false
             RenderingServer.frame_post_draw.connect(reply, CONNECT_ONE_SHOT)
             return false
@@ -817,16 +958,24 @@ func reply():
             "hud_kv": {"score": int(score)},
             "events": [],
         }
+        var depth_data := PackedByteArray()
+        var t_depth_start_us = Time.get_ticks_usec()
+        if req_depth:
+            # Depth has no shared GPU plane yet: it is read back and sent inline, which stalls the GPU.
+            depth_data = _read_depth_r32f()
+        if not depth_data.is_empty():
+            gpu_resp["inline_planes"] = [{"plane": "depth", "format": "R32_SFLOAT", "byte_len": depth_data.size()}]
+            gpu_resp["projection"] = _projection()
         if req_telemetry:
             gpu_resp["telemetry"] = {
                 "render_us": int(t_render_us),
-                "readback_us": 0,
+                "readback_us": int(Time.get_ticks_usec() - t_depth_start_us) if req_depth else 0,
                 "convert_us": int(t_copy_us),
                 "ipc_send_us": int(last_ipc_send_us)
             }
         # GPU submit + Queue::Signal(shared_fence, write_fence) executed strictly above.
         var t_gpu_send_start_us = Time.get_ticks_usec()
-        var ok_gpu_send = _send_v02(gpu_resp)
+        var ok_gpu_send = _send_v02(gpu_resp, depth_data)
         last_ipc_send_us = Time.get_ticks_usec() - t_gpu_send_start_us
         if not ok_gpu_send:
             _cleanup_gpu_ring()
@@ -853,6 +1002,14 @@ func reply():
             "events": [],
             "inline_planes": [{"plane": "color", "format": "RGB8", "byte_len": int(data.size())}]
         }
+        if req_depth:
+            var t_depth_start_us = Time.get_ticks_usec()
+            var depth_data = _read_depth_r32f()
+            t_readback_us += Time.get_ticks_usec() - t_depth_start_us
+            if not depth_data.is_empty():
+                resp["inline_planes"].append({"plane": "depth", "format": "R32_SFLOAT", "byte_len": depth_data.size()})
+                resp["projection"] = _projection()
+                data.append_array(depth_data)
         if req_telemetry:
             resp["telemetry"] = {
                 "render_us": int(t_render_us),

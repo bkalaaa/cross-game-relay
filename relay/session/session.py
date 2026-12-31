@@ -21,7 +21,8 @@ from relay.compositor.registry import (
     registered_compositor_transports,
     select_compositor,
 )
-from relay.portal.geometry import H, W, Player, count_aperture_pixels
+from relay.portal.depth import ProjectionRange, depth_without_background
+from relay.portal.geometry import H, W, Player, camera_pitch, count_aperture_pixels
 from relay.session.handshake import apply_gpu_args, negotiate_hello, resolve_adapter_command
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.barcode import (
@@ -79,7 +80,18 @@ class Session:
         host_gl_ring_factory: Callable[[], Any] | None = None,
         gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
+        near_m: float | None = None,
+        far_m: float | None = None,
+        scene_variant: str = "",
     ) -> None:
+        """Create a session.
+
+        ``request_depth`` turns on foreground occlusion: the active world's depth decides which of its
+        objects are drawn in front of the doorway. ``near_m`` and ``far_m`` are the camera planes that
+        every world must use; without them and without depth each world keeps its own.
+        ``scene_variant`` names a test variant of the scenes; the host only passes the name on. All of
+        these need protocol v0.2 or later.
+        """
         if protocol not in ("v0.1", "v0.2", "v1.0"):
             raise ValueError(
                 f"Unsupported protocol {protocol!r}; expected 'v0.1', 'v0.2', or 'v1.0'"
@@ -95,6 +107,16 @@ class Session:
         ):
             raise ValueError(
                 f"gpu_watchdog_timeout_ms must be finite and in (0, 2000.0], got {gpu_watchdog_timeout_ms!r}"
+            )
+
+        self.projection = ProjectionRange.resolve(near_m, far_m, bool(request_depth))
+        self.scene_variant = str(scene_variant)
+        if protocol == "v0.1" and (
+            request_depth or self.scene_variant or self.projection is not None
+        ):
+            raise ValueError(
+                "request_depth, scene_variant, near_m and far_m need protocol 'v0.2' or 'v1.0'; "
+                "protocol 'v0.1' cannot carry them"
             )
 
         self.width = int(width)
@@ -148,6 +170,10 @@ class Session:
         self.channels: dict[int, FrameChannel] = {}
         self.negotiated: dict[int, dict[str, Any]] = {}
         self.hud_kv: dict[int, dict[str, Any]] = {}
+        # Sides that can still deliver depth, and how many depth planes each has delivered.
+        self.depth_sides: set[int] = set()
+        self.depth_frames_rx: dict[int, int] = {}
+        self._depth_warned: set[tuple[int, str]] = set()
         self._gpu_surfaces: dict[int, dict[str, Any]] = {}
         self._last_gpu_ready_slots: dict[int, tuple[int, int]] = {}
         self._quarantined_sides: set[int] = set()
@@ -296,6 +322,9 @@ class Session:
                         env["RELAY_HOST"] = "127.0.0.1"
                         env["RELAY_PORT"] = port
                         env["RELAY_ADAPTER_ID"] = str(config["id"])
+                        env.pop("RELAY_SCENE_VARIANT", None)
+                        if self.scene_variant:
+                            env["RELAY_SCENE_VARIANT"] = self.scene_variant
                         if self.out_dir is not None:
                             self.out_dir.mkdir(parents=True, exist_ok=True)
                             env["RELAY_META_OUT"] = str(self.out_dir / f"env_{config['id']}.json")
@@ -391,6 +420,7 @@ class Session:
                             host_device_uuid=self.host_device_uuid,
                             platform_name=self._platform_name,
                             available_compositors=avail_compositors,
+                            projection=self.projection,
                         )
 
                         adapter_id = msg.get("adapter_id", "")
@@ -595,9 +625,61 @@ class Session:
                         self.channels[side] = channel
                         self.negotiated[side] = ack
                         self.peer_states[side] = "ACTIVE"
+                        if self.scene_variant and msg.get("scene_variant") != self.scene_variant:
+                            print(
+                                f"[relay] World {adapter_id!r} does not have the scene variant "
+                                f"{self.scene_variant!r}; it shows its normal scene",
+                                file=sys.stderr,
+                            )
+            if self.request_depth:
+                self._select_depth_sides()
         except BaseException:
             self.close()
             raise
+
+    def _select_depth_sides(self) -> None:
+        """Record which worlds can send depth and say so once."""
+        self.depth_sides = {
+            side
+            for side, ack in self.negotiated.items()
+            if ack["selected_features"].get("depth_plane")
+        }
+        ids = [a["id"] for a in self.adapters]
+        have = [ids[s] for s in sorted(self.depth_sides)]
+        lack = [ids[s] for s in sorted(set(self.negotiated) - self.depth_sides)]
+        text = f"[relay] Foreground occlusion: on in {', '.join(have) or 'no world'}"
+        if lack:
+            text += (
+                f"; off in {', '.join(lack)} (adapter has no depth plane, so the doorway is drawn "
+                "over its foreground objects)"
+            )
+        print(text, file=sys.stderr)
+
+    def _warn_depth(self, side: int, reason: str) -> None:
+        if (side, reason) not in self._depth_warned:
+            self._depth_warned.add((side, reason))
+            print(f"[relay] World {self.adapters[side]['id']!r}: {reason}", file=sys.stderr)
+
+    def _accept_depth(self, side: int, msg: dict[str, Any]) -> bool:
+        """Check the near and far planes reported with a depth plane; a mismatch rejects the depth.
+
+        The world itself stays usable. Only its foreground occlusion is switched off, because its
+        depth may be scaled or clipped differently from what the host expects.
+        """
+        if not self.request_depth or side not in self.depth_sides:
+            return False
+        reported = msg.get("projection")
+        if reported is None:
+            self._warn_depth(
+                side, "sent depth without reporting its near and far planes; they were not checked"
+            )
+            return True
+        problem = self.projection.mismatch(reported)
+        if problem:
+            self.depth_sides.discard(side)
+            self._warn_depth(side, f"depth rejected, foreground occlusion is off there: {problem}")
+            return False
+        return True
 
     def _receive_all_frames_v01(
         self,
@@ -1074,6 +1156,8 @@ class Session:
 
                     if depth_payload is not None:
                         bytes_rx_by_side[side] += len(depth_payload)
+                    if depth_payload is not None and self._accept_depth(side, msg):
+                        self.depth_frames_rx[side] = self.depth_frames_rx.get(side, 0) + 1
                         depth_arr = np.frombuffer(depth_payload, dtype=np.float32).reshape(
                             self.height, self.width
                         )
@@ -1266,6 +1350,9 @@ class Session:
         depth_frames: dict[int, np.ndarray] = {}
         pending_gpu_slots: dict[int, int] = {}
         if self.protocol == "v0.1":
+            if camera_pitch(p) != 0.0:
+                # v0.1 cannot send pitch, so the doorway must be drawn without it too.
+                p = Player(p.x, p.z, p.yaw, p.side)
             self._last_skipped_sides = set()
             self._last_gpu_ready_slots = {}
             for side, sbuf in self.links.items():
@@ -1280,7 +1367,7 @@ class Session:
             bytes_rx_total = sum(len(b) for b in raw_frames.values())
         else:
             expected_skip_sides: set[int] = set()
-            pitch = float(getattr(p, "pitch", 0.0))
+            pitch = camera_pitch(p)
             for side in list(self.channels.keys()):
                 if side in self._quarantined_sides:
                     continue
@@ -1311,7 +1398,9 @@ class Session:
                     req["surface_id"] = surf_info["surface_id"]
                     req["surface_slot"] = slot_idx
                     pending_gpu_slots[side] = slot_idx
-                if self.request_depth:
+                # Occlusion only compares the active world's own depth with the doorway plane, so
+                # the world behind the doorway does not have to send any.
+                if view["active"] and side in self.depth_sides:
                     req["request_depth"] = True
                 if side in validated_clip_planes:
                     req["oblique_clip_plane"] = list(validated_clip_planes[side])
@@ -1379,6 +1468,10 @@ class Session:
         t_after_flip = time.perf_counter_ns()
 
         z_local_m = depth_frames.get(p.side)
+        if z_local_m is not None:
+            z_local_m = depth_without_background(z_local_m, self.projection.far_m)
+        elif p.side in self.depth_sides and p.side not in self._quarantined_sides:
+            self._warn_depth(p.side, "advertises depth but sent none when asked")
         if gpu_ready_slots and isinstance(self.compositor, GpuShaderCompositor):
             ext_tex_ids: dict[int, int] = {}
             release_plan: list[tuple[int, int, int]] = []
@@ -1540,6 +1633,7 @@ class Session:
         self.channels.clear()
         self.negotiated.clear()
         self.hud_kv.clear()
+        self.depth_sides.clear()
         self._last_raw_frames.clear()
         self._last_skipped_sides.clear()
         close_comp = getattr(self.compositor, "close", None)

@@ -2,7 +2,76 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
+
+# Used by every world of a session with depth unless the session or portal config overrides them.
+DEFAULT_NEAR_M = 0.025
+DEFAULT_FAR_M = 200.0
+
+# Engines store the camera planes as float32, so a reported value never matches the JSON double exactly.
+_PROJECTION_REL_TOL = 1e-5
+
+
+@dataclass(frozen=True)
+class ProjectionRange:
+    """Camera near and far planes (metres) that every world of a session must use."""
+
+    near_m: float = DEFAULT_NEAR_M
+    far_m: float = DEFAULT_FAR_M
+
+    def __post_init__(self) -> None:
+        for name in ("near_m", "far_m"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{name} must be a finite number, got {val!r}")
+            object.__setattr__(self, name, float(val))
+        if not 0.0 < self.near_m < self.far_m:
+            raise ValueError(f"Expected 0 < near_m < far_m, got near_m={self.near_m}, far_m={self.far_m}")
+
+    @classmethod
+    def resolve(
+        cls, near_m: float | None, far_m: float | None, depth: bool
+    ) -> "ProjectionRange | None":
+        """Return the range to send to the adapters, or None to let each keep its own planes.
+
+        Worlds must share the planes once depth is compared. Without depth the planes only move single
+        pixels, so they are left alone unless they were set explicitly.
+        """
+        if near_m is None and far_m is None and not depth:
+            return None
+        return cls(
+            DEFAULT_NEAR_M if near_m is None else near_m, DEFAULT_FAR_M if far_m is None else far_m
+        )
+
+    def to_wire(self) -> dict[str, float]:
+        """Return the protocol's ``projection`` object."""
+        return {"near_m": self.near_m, "far_m": self.far_m}
+
+    def mismatch(self, reported: Any) -> str:
+        """Compare an adapter's reported ``projection`` with this one; return "" if they agree."""
+        if not isinstance(reported, dict):
+            return f"invalid projection report {reported!r}"
+        for name, expected in self.to_wire().items():
+            got = reported.get(name)
+            if isinstance(got, bool) or not isinstance(got, (int, float)) or not math.isfinite(got):
+                return f"invalid {name} {got!r}"
+            if not math.isclose(got, expected, rel_tol=_PROJECTION_REL_TOL):
+                return f"{name} is {got:g} m, expected {expected:g} m"
+        return ""
+
+
+def depth_without_background(z_local_m: np.ndarray, far_m: float) -> np.ndarray:
+    """Return local depth with background pixels (at the far plane) moved to infinity.
+
+    Nothing was drawn there, so they must not occlude a doorway plane seen at a grazing angle, whose
+    planar depth can exceed ``far_m``.
+    """
+    z = np.asarray(z_local_m, dtype=np.float32)
+    return np.where(z >= np.float32(far_m * (1.0 - 1e-3)), np.float32(np.inf), z)
 
 
 def linearize_depth_std(

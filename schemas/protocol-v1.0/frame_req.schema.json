@@ -76,7 +76,8 @@
       "minimum": 0
     },
     "request_depth": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Send an inline R32_SFLOAT depth plane: planar camera-space -z in metres, in the negotiated row order."
     },
     "telemetry": {
       "type": "boolean"

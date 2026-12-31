@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
 import time
 from typing import Any
 
 import numpy as np
 
 from relay.portal.depth import compute_visible_aperture
-from relay.portal.geometry import HALF, H, W, Player, facade, make_grid, mask
+from relay.portal.geometry import HALF, H, W, Player, facade, make_grid, mask, plane_hits
 
 
 class CpuRgbCompositor:
@@ -45,18 +44,10 @@ class CpuRgbCompositor:
             if z_local.shape != expected:
                 raise ValueError(f"Expected z_local_m shape {expected}, got {z_local.shape}")
 
-            c, s = math.cos(p.yaw), math.sin(p.yaw)
-            fwd = c - self.u * s
-            dist = p.z / np.maximum(fwd, 1e-9)
-            hit_x = p.x + dist * (s + self.u * c)
-            hit_y = 1.6 + self.v[:, None] * dist
-            wall = (
-                (fwd[None, :] > 0.0)
-                & (hit_y >= 0.0)
-                & ((np.abs(hit_x[None, :]) > HALF) | (hit_y >= 3.5))
-            )
+            fwd, dist, hit_x, hit_y = plane_hits(p, self.u, self.v)
+            wall = (fwd > 0.0) & (hit_y >= 0.0) & ((np.abs(hit_x) > HALF) | (hit_y >= 3.5))
             plane_z = np.broadcast_to(
-                np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
+                np.where(fwd > 0.0, dist, np.inf).astype(np.float32),
                 expected,
             )
             if z_portal_hit_m is not None:

@@ -229,9 +229,13 @@ class GdextStaticContractTests(unittest.TestCase):
         # Verify copy_texture_and_signal and signal_fence precede sending gpu_resp.
         idx_copy_sig = gd.index('"copy_texture_and_signal"')
         idx_sig = gd.index('gpu_interop.call("signal_fence", write_fence)')
-        idx_send = gd.index("_send_v02(gpu_resp)")
+        idx_send = gd.index("_send_v02(gpu_resp, depth_data)")
         self.assertLess(idx_copy_sig, idx_send)
         self.assertLess(idx_sig, idx_send)
+        # The inline depth readback stalls the GPU, so it must not delay the shared color copy.
+        idx_depth = gd.index("depth_data = _read_depth_r32f()")
+        self.assertLess(max(idx_copy_sig, idx_sig), idx_depth)
+        self.assertLess(idx_depth, idx_send)
 
         wf_text = (ROOT / ".github" / "workflows" / "test-windows.yml").read_text(encoding="utf-8")
         for token in (

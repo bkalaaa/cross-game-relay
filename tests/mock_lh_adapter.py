@@ -29,7 +29,10 @@ MAX_CONTROL_MSG = 1_048_576
 _HEADER = struct.Struct("<I")
 
 BG_COLOR = np.array([28, 24, 38], dtype=np.uint8)
+NEAR_M = 0.025  # Used until hello_ack.projection replaces them.
 FAR_M = 200.0
+# Test variant of the scene for the depth check: the normal scene plus one opaque box.
+FOREGROUND_PILLAR = "foreground_pillar"
 FOV_Y_RAD = math.pi / 3.0
 
 
@@ -124,6 +127,9 @@ def render_scene_lh(
     sim_time_s: float,
     *,
     include_depth: bool = False,
+    near_m: float = NEAR_M,
+    far_m: float = FAR_M,
+    pillar: bool = False,
 ) -> tuple[bytes, bytes | None]:
     """Render asymmetric RGB axis markers authored directly in LH world coordinates."""
     focal = (height / 2.0) / math.tan(FOV_Y_RAD / 2.0)
@@ -154,9 +160,14 @@ def render_scene_lh(
         # Subtle animated liveness marker in LH space
         (np.array([anim_x, anim_y, -2.8], np.float32), np.array([0.14, 0.14, 0.14], np.float32), np.array([205, 175, 75], np.uint8)),
     ]
+    if pillar:
+        boxes_lh.append(
+            (np.array([0.7, 1.3, -2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
+        )
 
     for center_lh, half_lh, color in boxes_lh:
         t_hit = _ray_aabb_hit(origin_lh, dirs_lh, center_lh - half_lh, center_lh + half_lh)
+        t_hit[(t_hit < near_m) | (t_hit > far_m)] = np.inf
         closer = t_hit < best_t
         if np.any(closer):
             best_t[closer] = t_hit[closer]
@@ -165,7 +176,7 @@ def render_scene_lh(
     color_bytes = np.ascontiguousarray(img, dtype=np.uint8).tobytes()
     depth_bytes: bytes | None = None
     if include_depth:
-        depth = np.where(np.isfinite(best_t), best_t, FAR_M).astype("<f4", copy=False)
+        depth = np.where(np.isfinite(best_t), best_t, far_m).astype("<f4", copy=False)
         depth_bytes = depth.tobytes()
     return color_bytes, depth_bytes
 
@@ -188,6 +199,9 @@ def main() -> int:
     sock = socket.create_connection((host, port), timeout=5.0)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sim_ticks = 0
+    scene_variant = os.environ.get("RELAY_SCENE_VARIANT", "")
+    if scene_variant != FOREGROUND_PILLAR:
+        scene_variant = ""
     try:
         _send_frame(
             sock,
@@ -214,6 +228,8 @@ def main() -> int:
                     "multi_portal": False,
                     "max_resolution": [1920, 1080],
                 },
+                # Echo the variant only if this scene has it.
+                **({"scene_variant": scene_variant} if scene_variant else {}),
                 "theme": {"title": "MOCK LH / BASIS"},
             },
         )
@@ -221,6 +237,10 @@ def main() -> int:
         if ack_pair is None or not ack_pair[0].get("accepted"):
             return 2
         sock.settimeout(None)
+        # Give these planes to the engine camera, and report what the camera then really uses.
+        projection = ack_pair[0].get("projection") or {}
+        near_m = float(projection.get("near_m", NEAR_M))
+        far_m = float(projection.get("far_m", FAR_M))
 
         while True:
             incoming = _recv_frame(sock)
@@ -266,6 +286,9 @@ def main() -> int:
                     msg.get("camera") or {},
                     sim_time_s,
                     include_depth=include_depth,
+                    near_m=near_m,
+                    far_m=far_m,
+                    pillar=bool(scene_variant),
                 )
                 t1 = time.perf_counter_ns()
 
@@ -291,6 +314,9 @@ def main() -> int:
                             "convert_us": 0,
                             "ipc_send_us": 0,
                         },
+                        **(
+                            {"projection": {"near_m": near_m, "far_m": far_m}} if include_depth else {}
+                        ),
                         "inline_planes": inline_meta,
                     },
                     payloads,

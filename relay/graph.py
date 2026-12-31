@@ -18,6 +18,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from relay.compositor.registry import registered_compositor_transports
+from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import H, W
 from relay.portal.transforms import (
     CameraPose,
@@ -103,6 +104,7 @@ class PortalGraph:
         worlds: dict[str, WorldNode],
         links: list[PortalLink],
         *,
+        projection: ProjectionRange | None = None,
         _base_dir: Path | None = None,
     ) -> None:
         if not isinstance(worlds, dict) or not worlds:
@@ -167,6 +169,7 @@ class PortalGraph:
         self.links: list[PortalLink] = validated_links
         self._adj: dict[str, list[tuple[PortalLink, bool]]] = adj
         self._projector_cache: dict[tuple[int, int, float], PortalProjector] = {}
+        self.projection = projection
         self._base_dir: Path | None = _base_dir
 
     def _require_world(self, world_id: str) -> None:
@@ -390,7 +393,10 @@ class PortalGraph:
 
 
 def load_portal_graph(path: Path) -> PortalGraph:
-    """Load and validate a declarative JSON portal graph manifest (worlds[], links[])."""
+    """Load and validate a declarative JSON portal graph manifest (worlds[], links[], projection?).
+
+    The optional ``projection`` object holds ``near_m`` and ``far_m`` for the cameras of all worlds.
+    """
     graph_path = Path(path).resolve()
     raw_text = graph_path.read_text(encoding="utf-8")
     data = json.loads(raw_text)
@@ -434,7 +440,13 @@ def load_portal_graph(path: Path) -> PortalGraph:
             )
         )
 
-    return PortalGraph(worlds, links, _base_dir=graph_path.parent)
+    raw_projection = data.get("projection", {})
+    if not isinstance(raw_projection, dict):
+        raise ValueError(f"Portal graph manifest {graph_path} 'projection' must be a JSON object")
+    projection = ProjectionRange.resolve(
+        raw_projection.get("near_m"), raw_projection.get("far_m"), depth=False
+    )
+    return PortalGraph(worlds, links, projection=projection, _base_dir=graph_path.parent)
 
 
 class MultiWorldSession:
@@ -469,6 +481,11 @@ class MultiWorldSession:
         self.out_dir = out_dir.resolve() if out_dir is not None else None
         self.requested_transport = transport
         self.request_depth = bool(request_depth)
+        self.projection = graph.projection
+        if self.projection is None:
+            self.projection = ProjectionRange.resolve(None, None, self.request_depth)
+        self.rejected_depth: dict[str, str] = {}
+        self._unchecked_depth: set[str] = set()
         self.telemetry = bool(telemetry)
         self._adapters = adapters
         self.host_adapter_luid = host_adapter_luid
@@ -561,6 +578,7 @@ class MultiWorldSession:
                     env["RELAY_HOST"] = "127.0.0.1"
                     env["RELAY_PORT"] = port
                     env["RELAY_ADAPTER_ID"] = world_id
+                    env.pop("RELAY_SCENE_VARIANT", None)
                     if self.out_dir is not None:
                         self.out_dir.mkdir(parents=True, exist_ok=True)
                         env["RELAY_META_OUT"] = str(self.out_dir / f"env_{world_id}.json")
@@ -621,6 +639,7 @@ class MultiWorldSession:
                         host_adapter_luid=self.host_adapter_luid,
                         host_device_uuid=self.host_device_uuid,
                         available_compositors=available_compositors,
+                        projection=self.projection,
                     )
                     try:
                         channel.send_frame(ack, timeout_s=5.0)
@@ -668,6 +687,7 @@ class MultiWorldSession:
         self._last_sim_t = sim_t
 
         skip_worlds: set[str] = set()
+        depth_world: str | None = None
         for world_id, channel in self.channels.items():
             entry = plan[world_id]
             skip_render = bool(entry["skip_render"])
@@ -693,8 +713,15 @@ class MultiWorldSession:
                 "skip_render": skip_render,
                 "camera": cam_dict,
             }
-            if self.request_depth and not skip_render:
+            # Occlusion only compares the active world's own depth with its doorways.
+            if (
+                self.request_depth
+                and entry["active"]
+                and self.negotiated[world_id]["selected_features"].get("depth_plane")
+                and world_id not in self.rejected_depth
+            ):
                 req["request_depth"] = True
+                depth_world = world_id
             if self.telemetry:
                 req["telemetry"] = True
             channel.send_frame(req, timeout_s=timeout_s)
@@ -817,6 +844,24 @@ class MultiWorldSession:
                                 f"got {len(color_payload)}, expected {expected_color_bytes}",
                             )
 
+                    if world_id != depth_world:
+                        depth_payload = None
+                    if depth_payload is not None:
+                        reported = msg.get("projection")
+                        problem = "" if reported is None else self.projection.mismatch(reported)
+                        if reported is None and world_id not in self._unchecked_depth:
+                            self._unchecked_depth.add(world_id)
+                            print(
+                                f"[relay] World {world_id!r}: sent depth without reporting its near and "
+                                "far planes; they were not checked",
+                                file=sys.stderr,
+                            )
+                        if problem:
+                            print(
+                                f"[relay] World {world_id!r}: depth rejected: {problem}", file=sys.stderr
+                            )
+                            self.rejected_depth[world_id] = problem
+                            depth_payload = None
                     if depth_payload is not None:
                         depth_arr = np.frombuffer(depth_payload, dtype=np.float32).reshape(
                             self.height, self.width

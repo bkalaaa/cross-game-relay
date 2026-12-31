@@ -79,6 +79,25 @@
     },
     "detail": {
       "type": "string"
+    },
+    "projection": {
+      "type": "object",
+      "required": [
+        "near_m",
+        "far_m"
+      ],
+      "properties": {
+        "near_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": true,
+      "description": "Camera near and far planes in metres that the adapter must use. Absent if the session does not set them."
     }
   },
   "additionalProperties": true

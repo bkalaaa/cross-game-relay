@@ -137,6 +137,15 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python -m unittest tests/test_phase3_live_depth.py -v
 
+      - name: Run Phase 3 foreground occlusion tests (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python -m unittest tests/test_phase3_occlusion.py -v
+
       - name: Run Phase 4A Protocol v1.0 conformance tests
         run: python -m unittest tests/test_phase4a_conformance.py -v
 

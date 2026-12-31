@@ -26,7 +26,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import Player
+from relay.portal.transforms import CameraPose
 from relay.session.handshake import (
     load_adapter_manifest,
     negotiate_hello,
@@ -35,6 +37,7 @@ from relay.session.handshake import (
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import FrameChannel, ProtocolError
 from tools._process_metrics import process_private_bytes, process_tree
+from tools.analytic_depth import PILLAR, PILLAR_VARIANT, interior, render_depth
 
 _CHECK_NAMES = (
     "manifest",
@@ -44,7 +47,21 @@ _CHECK_NAMES = (
     "skip_render",
     "memory_growth",
     "clean_shutdown",
+    "depth_plane",
 )
+
+# Deliberately not the defaults, so an adapter that ignores hello_ack.projection fails.
+DEPTH_CHECK_PROJECTION = ProjectionRange(near_m=0.1, far_m=40.0)
+# The compositors' occlusion epsilon: a larger error would show up at contact edges.
+DEPTH_MAX_ERROR_M = 0.005
+# Share of the pillar's pixels that must be right in each view. The rest may show the world's own ground
+# or other objects that cover a little of the pillar.
+DEPTH_MIN_SHARE = 0.95
+# Below this many pillar pixels in a view, a few covered ones would decide the result.
+DEPTH_MIN_PIXELS = 100
+# (yaw, pitch) at x=0, z=4.3. The second shows the pillar about 38 degrees off axis, where Euclidean
+# distance is a quarter longer than planar depth. The others find a vertical flip or a wrong pitch sign.
+DEPTH_CHECK_VIEWS = ((0.0, 0.0), (-0.35, 0.0), (0.1, 0.3), (0.1, -0.3))
 
 # A per-frame leak grows in every window. Everything else has a window that does not: a one-off
 # allocation (cache, pool) shows up in only one, and a garbage-collected heap (JVM, .NET, Unity) stops
@@ -145,6 +162,7 @@ def _request_frame(
     dt_s: float = 1.0 / 60.0,
     active: bool = True,
     skip_render: bool = False,
+    request_depth: bool = False,
     timeout_s: float = 10.0,
 ) -> tuple[dict[str, Any], list[bytes]]:
     channel.send_frame(
@@ -162,6 +180,7 @@ def _request_frame(
                 "yaw": yaw,
                 "pitch": pitch,
             },
+            **({"request_depth": True} if request_depth else {}),
         },
         timeout_s=5.0,
     )
@@ -229,6 +248,188 @@ def _verify_capabilities_match(
             )
 
 
+def _launch_adapter(
+    supervisor: ProcessSupervisor,
+    manifest: dict[str, Any],
+    cmd: list[str],
+    token: str,
+    width: int,
+    height: int,
+    connect_timeout_s: float,
+    out_dir: Path | None,
+    scene_variant: str = "",
+) -> tuple[subprocess.Popen[Any], FrameChannel]:
+    """Start the adapter process and return it with the channel it connected."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.25)
+        port = str(listener.getsockname()[1])
+
+        full_cmd = cmd + ["--port", port, "--width", str(width), "--height", str(height)]
+        if any(token in arg for arg in full_cmd):
+            raise AssertionError("Auth token leaked into command argv")
+
+        env = dict(os.environ)
+        env["RELAY_AUTH_TOKEN"] = token
+        env["RELAY_HOST"] = "127.0.0.1"
+        env["RELAY_PORT"] = port
+        env["RELAY_ADAPTER_ID"] = str(manifest["id"])
+        env.pop("RELAY_SCENE_VARIANT", None)
+        if scene_variant:
+            env["RELAY_SCENE_VARIANT"] = scene_variant
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            env["RELAY_META_OUT"] = str(out_dir / f"env_{manifest['id']}.json")
+
+        proc = supervisor.spawn(full_cmd, adapter_id=str(manifest["id"]), env=env)
+        deadline = time.monotonic() + connect_timeout_s
+        while True:
+            dead = supervisor.check_alive()
+            if dead is not None:
+                raise RuntimeError(f"Adapter exited before connecting (rc={dead[1]})")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Timed out waiting for adapter connection after {connect_timeout_s}s")
+            try:
+                conn, _ = listener.accept()
+                break
+            except socket.timeout:
+                continue
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    conn.setblocking(False)
+    return proc, FrameChannel(SocketBuffer(conn))
+
+
+def _extract_depth(
+    msg: dict[str, Any], planes: list[bytes], width: int, height: int, origin: str
+) -> np.ndarray:
+    meta = msg.get("inline_planes") or []
+    entries = [(e, p) for e, p in zip(meta, planes) if e.get("plane") == "depth"]
+    if len(entries) != 1:
+        raise AssertionError(f"Expected one inline 'depth' plane, got {len(entries)}")
+    entry, payload = entries[0]
+    if entry.get("format") != "R32_SFLOAT" or len(payload) != width * height * 4:
+        raise AssertionError(
+            f"Expected {width * height * 4} bytes of R32_SFLOAT depth, got {len(payload)} bytes of "
+            f"{entry.get('format')!r}"
+        )
+    depth = np.frombuffer(payload, dtype="<f4").reshape(height, width)
+    return depth[::-1] if origin == "bottom_left" else depth
+
+
+def _depth_error(got: np.ndarray, want: np.ndarray, inside: np.ndarray) -> np.ndarray:
+    """Return how far each pillar pixel lies outside the analytic depth of its 3x3 neighbourhood.
+
+    The neighbourhood allows for a sample that is not at the pixel centre, as with the jitter of
+    temporal antialiasing.
+    """
+    pad = np.pad(want, 1, mode="edge")
+    near = np.lib.stride_tricks.sliding_window_view(pad, (3, 3))[inside]
+    values = got[inside]
+    return np.maximum(near.min(axis=(1, 2)) - values, values - near.max(axis=(1, 2))).clip(min=0.0)
+
+
+def check_depth_plane(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = 10.0,
+    log_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Check an adapter's depth in a process of its own and return the report entry.
+
+    Depth on request only, value range and reported planes are checked in every world. The depth values
+    are compared with the analytic pillar, which needs the ``foreground_pillar`` variant and a size that
+    shows it; without them the entry has ``verified: False``. Raises AssertionError on a wrong reply.
+    """
+    # Before the launch, so that the adapter never waits for it.
+    expected = []
+    for yaw, pitch in DEPTH_CHECK_VIEWS:
+        want, index = render_depth([PILLAR], CameraPose(0.0, 1.6, 4.3, yaw, pitch), width, height)
+        expected.append((want, interior(index)))
+    unverified = ""
+    if min(np.count_nonzero(inside) for _, inside in expected) < DEPTH_MIN_PIXELS:
+        unverified = (
+            f"{width}x{height} is unsuitable for this check, because its views show too little of the "
+            "pillar; use a landscape size of at least 160x90"
+        )
+
+    supervisor = ProcessSupervisor(log_dir=log_dir)
+    channel: FrameChannel | None = None
+    want_range = DEPTH_CHECK_PROJECTION
+    try:
+        token = secrets.token_hex(12)
+        _, channel = _launch_adapter(
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, PILLAR_VARIANT
+        )
+        hello, _ = channel.recv_frame(timeout_s=5.0)
+        ack = negotiate_hello(
+            hello,
+            expected_token=token,
+            connected_ids=set(),
+            allowed_ids={manifest["id"]},
+            requested_transport="cpu",
+            projection=want_range,
+        )
+        channel.send_frame(ack, timeout_s=5.0)
+        if not ack.get("accepted"):
+            raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
+        if not ack["selected_features"]["depth_plane"]:
+            raise AssertionError("depth_plane is advertised without the R32_SFLOAT format")
+        if hello.get("scene_variant") != PILLAR_VARIANT:
+            unverified = f"the adapter does not have the scene variant {PILLAR_VARIANT!r}"
+        origin = str(ack["selected_features"].get("origin", "top_left"))
+
+        msg, _ = _request_frame(channel, 1)
+        if any(e.get("plane") == "depth" for e in msg.get("inline_planes") or []):
+            raise AssertionError("sent depth although frame_req did not request it")
+
+        lowest_share, worst = 1.0, 0.0
+        for i, ((yaw, pitch), (want, inside)) in enumerate(zip(DEPTH_CHECK_VIEWS, expected)):
+            view = f"yaw={yaw:g} pitch={pitch:g}"
+            msg, planes = _request_frame(channel, 2 + i, yaw=yaw, pitch=pitch, request_depth=True)
+            got = _extract_depth(msg, planes, width, height, origin).astype(np.float64)
+            if "projection" not in msg:
+                raise AssertionError("frame_resp with depth does not report 'projection'")
+            problem = want_range.mismatch(msg["projection"])
+            if problem:
+                raise AssertionError(f"near/far planes were not applied: {problem}")
+            if not np.isfinite(got).all() or got.min() <= 0 or got.max() > want_range.far_m * (1 + 1e-5):
+                raise AssertionError(
+                    f"{view}: depth must lie in (0, {want_range.far_m:g}] m, got "
+                    f"[{got.min():g}, {got.max():g}]"
+                )
+            if unverified:
+                continue
+            error = _depth_error(got, want, inside)
+            right = error <= DEPTH_MAX_ERROR_M
+            share = float(right.mean())
+            lowest_share = min(lowest_share, share)
+            worst = max(worst, float(error[right].max(initial=0.0)))
+            if share < DEPTH_MIN_SHARE:
+                raise AssertionError(
+                    f"{view}: {share:.1%} of the pillar's {right.size} pixels have the expected planar "
+                    f"depth within {DEPTH_MAX_ERROR_M * 1000:g} mm, {DEPTH_MIN_SHARE:.0%} are needed. "
+                    f"Error: median {np.median(error):.3f} m, worst {error.max():.3f} m"
+                )
+        channel.send_frame({"type": "shutdown", "reason": "conformance_complete"}, timeout_s=2.0)
+        planes_ok = f"near/far {want_range.near_m:g}/{want_range.far_m:g} m applied"
+        if unverified:
+            detail = f"content not verified: {unverified}. Passed: depth on request only, range, {planes_ok}"
+        else:
+            detail = (
+                f"at least {lowest_share:.1%} of the pillar right in {len(DEPTH_CHECK_VIEWS)} views, "
+                f"those within {worst * 1000:.3f} mm, {planes_ok}"
+            )
+        return {"passed": True, "verified": not unverified, "detail": detail}
+    finally:
+        if channel is not None:
+            channel.close()
+        supervisor.close()
+
+
 def run_conformance(
     manifest_path: Path,
     *,
@@ -260,98 +461,57 @@ def run_conformance(
     log_dir = (out_dir / "logs") if out_dir is not None else None
     supervisor = ProcessSupervisor(log_dir=log_dir)
     channel: FrameChannel | None = None
-    conn: socket.socket | None = None
     proc: subprocess.Popen[Any] | None = None
     origin = str(manifest["capabilities"].get("origin", "top_left"))
 
     try:
         token = secrets.token_hex(12)
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            listener.settimeout(0.25)
-            port = str(listener.getsockname()[1])
+        proc, channel = _launch_adapter(
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, out_dir
+        )
 
-            full_cmd = cmd + ["--port", port, "--width", str(width), "--height", str(height)]
-            if any(token in arg for arg in full_cmd):
-                raise AssertionError("Auth token leaked into command argv")
-
-            env = dict(os.environ)
-            env["RELAY_AUTH_TOKEN"] = token
-            env["RELAY_HOST"] = "127.0.0.1"
-            env["RELAY_PORT"] = port
-            env["RELAY_ADAPTER_ID"] = str(manifest["id"])
-            if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                env["RELAY_META_OUT"] = str(out_dir / f"env_{manifest['id']}.json")
-
-            proc = supervisor.spawn(full_cmd, adapter_id=str(manifest["id"]), env=env)
-
-            # Check 2: handshake_and_auth
-            deadline = time.monotonic() + connect_timeout_s
-            while conn is None:
-                dead = supervisor.check_alive()
-                if dead is not None:
-                    _, rc = dead
-                    raise RuntimeError(f"Adapter exited before connecting (rc={rc})")
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"Timed out waiting for adapter connection after {connect_timeout_s}s")
-                try:
-                    conn, _ = listener.accept()
-                except socket.timeout:
-                    continue
-
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.setblocking(False)
-            channel = FrameChannel(SocketBuffer(conn))
-            conn = None  # ownership transferred to FrameChannel
-
-            hello, _ = channel.recv_frame(timeout_s=5.0)
-            if hello.get("type") != "hello":
-                raise AssertionError(f"Expected hello message, got {hello.get('type')!r}")
-            hello_ver = hello.get("protocol_version")
-            if not _is_valid_protocol_version(hello_ver):
-                raise AssertionError(f"Unsupported hello.protocol_version {hello_ver!r}")
-            if hello.get("adapter_id") != manifest["id"]:
-                raise AssertionError(
-                    f"hello.adapter_id {hello.get('adapter_id')!r} != manifest id {manifest['id']!r}"
-                )
-
-            hello_caps = hello.get("capabilities")
-            if not isinstance(hello_caps, dict):
-                raise AssertionError("hello.capabilities must be an object")
-            _verify_capabilities_match(manifest["capabilities"], hello_caps)
-
-            ack = negotiate_hello(
-                hello,
-                expected_token=token,
-                connected_ids=set(),
-                allowed_ids={manifest["id"]},
-                requested_transport="cpu",
+        # Check 2: handshake_and_auth
+        hello, _ = channel.recv_frame(timeout_s=5.0)
+        if hello.get("type") != "hello":
+            raise AssertionError(f"Expected hello message, got {hello.get('type')!r}")
+        hello_ver = hello.get("protocol_version")
+        if not _is_valid_protocol_version(hello_ver):
+            raise AssertionError(f"Unsupported hello.protocol_version {hello_ver!r}")
+        if hello.get("adapter_id") != manifest["id"]:
+            raise AssertionError(
+                f"hello.adapter_id {hello.get('adapter_id')!r} != manifest id {manifest['id']!r}"
             )
-            channel.send_frame(ack, timeout_s=5.0)
-            if not ack.get("accepted"):
-                raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
-            if not _is_valid_protocol_version(ack.get("protocol_version")):
-                raise AssertionError(f"Unexpected hello_ack.protocol_version {ack.get('protocol_version')!r}")
-            origin = str(ack["selected_features"].get("origin", origin))
 
-            results["handshake_and_auth"] = {
-                "passed": True,
-                "detail": (
-                    f"protocol={ack['protocol_version']} transport={ack['selected_transport']} "
-                    f"depth_plane={ack['selected_features'].get('depth_plane')} token_env_only=True"
-                ),
-            }
+        hello_caps = hello.get("capabilities")
+        if not isinstance(hello_caps, dict):
+            raise AssertionError("hello.capabilities must be an object")
+        _verify_capabilities_match(manifest["capabilities"], hello_caps)
+
+        ack = negotiate_hello(
+            hello,
+            expected_token=token,
+            connected_ids=set(),
+            allowed_ids={manifest["id"]},
+            requested_transport="cpu",
+        )
+        channel.send_frame(ack, timeout_s=5.0)
+        if not ack.get("accepted"):
+            raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
+        if not _is_valid_protocol_version(ack.get("protocol_version")):
+            raise AssertionError(f"Unexpected hello_ack.protocol_version {ack.get('protocol_version')!r}")
+        origin = str(ack["selected_features"].get("origin", origin))
+
+        results["handshake_and_auth"] = {
+            "passed": True,
+            "detail": (
+                f"protocol={ack['protocol_version']} transport={ack['selected_transport']} "
+                f"depth_plane={ack['selected_features'].get('depth_plane')} token_env_only=True"
+            ),
+        }
     except Exception as exc:
         results["handshake_and_auth"] = {"passed": False, "detail": str(exc)}
         if channel is not None:
             channel.close()
-        elif conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
         supervisor.close()
         return _finalize_report(manifest_path, width, height, results, out_dir)
 
@@ -551,6 +711,23 @@ def run_conformance(
             channel.close()
         supervisor.close()
 
+    # Check 8: depth_plane. It needs a second process, so it runs once the first has exited: some games
+    # allow only one instance, and an idle adapter may give up on a silent host.
+    try:
+        if not manifest["capabilities"].get("depth_plane"):
+            results["depth_plane"] = {"passed": True, "detail": "not advertised, nothing to check"}
+        else:
+            results["depth_plane"] = check_depth_plane(
+                manifest,
+                cmd,
+                width=width,
+                height=height,
+                connect_timeout_s=connect_timeout_s,
+                log_dir=out_dir / "logs_depth" if out_dir is not None else None,
+            )
+    except Exception as exc:
+        results["depth_plane"] = {"passed": False, "detail": str(exc)}
+
     return _finalize_report(manifest_path, width, height, results, out_dir)
 
 
@@ -567,6 +744,7 @@ def _finalize_report(
         "width": width,
         "height": height,
         "passed": all_passed,
+        "unverified": [name for name in _CHECK_NAMES if results[name].get("verified") is False],
         "checks": results,
     }
     if out_dir is not None:
@@ -586,9 +764,13 @@ def _print_table(report: dict[str, Any]) -> None:
     for name in _CHECK_NAMES:
         entry = report["checks"][name]
         status = "PASS" if entry["passed"] else "FAIL"
+        if name in report["unverified"]:
+            status = "PARTIAL"
         print(f"{name:<22} {status:<8} {entry['detail']}")
     print("-" * 78)
     overall = "PASS" if report["passed"] else "FAIL"
+    if report["passed"] and report["unverified"]:
+        overall += f" (content not verified: {', '.join(report['unverified'])})"
     print(f"OVERALL: {overall}")
 
 

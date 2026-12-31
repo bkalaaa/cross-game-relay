@@ -22,6 +22,8 @@ MAX_CONTROL_MSG = 1_048_576
 _HDR_STRUCT = struct.Struct("<I")
 NEAR_M = 0.025
 FAR_M = 200.0
+# Test variant of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Section 5.4.
+FOREGROUND_PILLAR = "foreground_pillar"
 
 REQUIRED_WIN32_GL_INTEROP_EXTS = (
     "GL_EXT_memory_object",
@@ -402,6 +404,10 @@ framebuffer-srgb false""",
     app.camLens.setFov(math.degrees(2 * math.atan(aspect * math.tan(math.pi / 6))), 60)
     app.camLens.setNearFar(NEAR_M, FAR_M)
 
+    def _projection() -> dict[str, float]:
+        """Report the near and far planes that the camera really uses."""
+        return {"near_m": app.camLens.getNear(), "far_m": app.camLens.getFar()}
+
     color_tex = None
     depth_buf = None
     depth_tex = None
@@ -503,6 +509,11 @@ framebuffer-srgb false""",
             part.reparentTo(ring)
         rings.append(ring)
     gems = [box(x, 1, 6 + abs(x), 0.48, 0.48, 0.48, "ffac41") for x in (-1.8, 0, 1.8)]
+    scene_variant = os.environ.get("RELAY_SCENE_VARIANT", "") if v02_mode else ""
+    if scene_variant == FOREGROUND_PILLAR:
+        box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d")
+    else:
+        scene_variant = ""
 
     def _tick_scene(
         x: float, z: float, yaw: float, t: float, active: bool, score: int, pitch: float = 0.0
@@ -594,7 +605,7 @@ framebuffer-srgb false""",
             )
         # Sampled depth is already in [0, 1]; never apply d * 0.5 + 0.5.
         d_norm = np.clip(d_norm, 0.0, 1.0)
-        z_m = linearize_depth_std(d_norm, near_m=NEAR_M, far_m=FAR_M)
+        z_m = linearize_depth_std(d_norm, app.camLens.getNear(), app.camLens.getFar())
         return np.ascontiguousarray(z_m, dtype=np.float32).tobytes()
 
     def _apply_oblique_clip(plane_vals: Any) -> None:
@@ -724,6 +735,8 @@ framebuffer-srgb false""",
         }
         if adapter_luid is not None:
             hello_msg["adapter_luid"] = adapter_luid
+        if scene_variant:
+            hello_msg["scene_variant"] = scene_variant
 
         gpu_producer = Win32GpuProducer()
         sock = socket.create_connection((host, port))
@@ -734,6 +747,9 @@ framebuffer-srgb false""",
             if not ack or not ack.get("accepted"):
                 sys.exit(1)
 
+            projection = ack.get("projection")
+            if projection is not None:
+                app.camLens.setNearFar(float(projection["near_m"]), float(projection["far_m"]))
             selected_transport = ack.get("selected_transport", "cpu_rgb8_tcp")
             if selected_transport != "gpu_win32_nt":
                 _ensure_cpu_color_texture()
@@ -909,16 +925,20 @@ framebuffer-srgb false""",
 
                     t_after_gpu = t_render_end[0] or time.perf_counter_ns()
                     payload = b""
+                    t_depth = time.perf_counter_ns()
                     if request_depth:
                         depth_bytes = _read_depth_r32f()
                         deferred_resp["inline_planes"] = [
                             {"plane": "depth", "format": "R32_SFLOAT", "byte_len": len(depth_bytes)}
                         ]
+                        deferred_resp["projection"] = _projection()
                         payload = depth_bytes
                     if msg.get("telemetry"):
                         deferred_resp["telemetry"] = {
                             "render_us": (t_after_gpu - t0) // 1000,
-                            "readback_us": 0,
+                            "readback_us": (
+                                (time.perf_counter_ns() - t_depth) // 1000 if request_depth else 0
+                            ),
                             "convert_us": 0,
                             "ipc_send_us": last_ipc_send_us,
                         }
@@ -960,6 +980,8 @@ framebuffer-srgb false""",
                     "events": [],
                     "inline_planes": inline_planes,
                 }
+                if request_depth:
+                    resp["projection"] = _projection()
                 if msg.get("telemetry"):
                     resp["telemetry"] = {
                         "render_us": (t1 - t0) // 1000,

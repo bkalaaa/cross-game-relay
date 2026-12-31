@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import pygame as pg
 
+from relay.portal.depth import DEFAULT_FAR_M, DEFAULT_NEAR_M, ProjectionRange
 from relay.portal.geometry import (
     F,
     H,
@@ -94,6 +95,9 @@ class Session(_CoreSession):
         host_gl_ring_factory: Any = None,
         gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
+        near_m: float | None = None,
+        far_m: float | None = None,
+        scene_variant: str = "",
     ) -> None:
         super().__init__(
             width=width,
@@ -113,6 +117,9 @@ class Session(_CoreSession):
             host_gl_ring_factory=host_gl_ring_factory,
             gpu_watchdog_timeout_ms=gpu_watchdog_timeout_ms,
             platform_name=platform_name,
+            near_m=near_m,
+            far_m=far_m,
+            scene_variant=scene_variant,
         )
 
     def launch(
@@ -348,12 +355,23 @@ def check(
     scores = _current_scores(session)
     if scores != [3, 3]:
         raise AssertionError(scores)
+    if session.request_depth:
+        _check_depth_arrived(session)
     print(
         "PASS",
         session.serial,
         "paired frames, two crossings, persistent scores",
         scores,
     )
+
+
+def _check_depth_arrived(session: Session) -> None:
+    """Fail unless every world that offers depth sent it, and at least one world does."""
+    sides = {i for i, ack in session.negotiated.items() if ack["selected_features"]["depth_plane"]}
+    counts = {session.adapters[i]["id"]: session.depth_frames_rx.get(i, 0) for i in sorted(sides)}
+    if not counts or min(counts.values()) == 0 or session.depth_sides != sides:
+        raise AssertionError(f"--occlusion is on, but accepted depth frames per world are {counts}")
+    print("Foreground occlusion: accepted depth frames", counts)
 
 
 def _bench_segment_poses(segment: str, count: int) -> list[Player]:
@@ -509,6 +527,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 compositor=compositor,
                 skip_hidden_render=skip_hidden_render,
                 debug_barcode=debug_barcode,
+                request_depth=bool(getattr(args, "occlusion", False)),
+                near_m=getattr(args, "near_m", None),
+                far_m=getattr(args, "far_m", None),
+                scene_variant=str(getattr(args, "scene_variant", "")),
             )
             try:
                 session.launch(args.godot)
@@ -624,6 +646,31 @@ def main() -> None:
         help="Send skip_render=true on v0.2/v1.0 when aperture_px == 0 (simulation keeps ticking)",
     )
     parser.add_argument(
+        "--occlusion",
+        action="store_true",
+        help="Let foreground objects hide the doorway, using the active world's depth (v0.2/v1.0; default: off)",
+    )
+    parser.add_argument(
+        "--scene-variant",
+        default="",
+        metavar="NAME",
+        help="Ask every world for a test variant of its scene, e.g. foreground_pillar (v0.2/v1.0)",
+    )
+    parser.add_argument(
+        "--near-m",
+        type=float,
+        default=None,
+        help="Camera near plane of every world in metres (v0.2/v1.0; default: "
+        f"{DEFAULT_NEAR_M} with --occlusion, else each world keeps its own)",
+    )
+    parser.add_argument(
+        "--far-m",
+        type=float,
+        default=None,
+        help="Camera far plane of every world in metres (v0.2/v1.0; default: "
+        f"{DEFAULT_FAR_M:g} with --occlusion, else each world keeps its own)",
+    )
+    parser.add_argument(
         "--debug-frame-barcode",
         action="store_true",
         help="Enable 16-bit frame_id barcode stamping and tearing/stale-frame verification on v0.2/v1.0",
@@ -671,6 +718,18 @@ def main() -> None:
         parser.error("--barcode-sweep requires --protocol v0.2 or v1.0")
     if args.debug_frame_barcode and args.protocol not in ("v0.2", "v1.0"):
         parser.error("--debug-frame-barcode requires --protocol v0.2 or v1.0")
+    try:
+        projection = ProjectionRange.resolve(args.near_m, args.far_m, args.occlusion)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.protocol == "v0.1":
+        for flag, used in (
+            ("--occlusion", args.occlusion),
+            ("--scene-variant", bool(args.scene_variant)),
+            ("--near-m/--far-m", projection is not None),
+        ):
+            if used:
+                parser.error(f"{flag} requires --protocol v0.2 or v1.0")
 
     if args.bench:
         if not args.out_dir:
@@ -690,6 +749,10 @@ def main() -> None:
         compositor=args.compositor,
         skip_hidden_render=args.skip_hidden_render,
         debug_barcode=debug_barcode,
+        request_depth=args.occlusion,
+        near_m=args.near_m,
+        far_m=args.far_m,
+        scene_variant=args.scene_variant,
     )
     try:
         session.launch(args.godot)

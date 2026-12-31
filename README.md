@@ -50,6 +50,14 @@ bash environments/linux/run-tests.sh
 - `R` — Recenter without resetting score
 - `Esc` — Exit
 
+### Foreground occlusion (optional)
+
+```bash
+python relay.py --protocol v0.2 --occlusion --scene-variant foreground_pillar
+```
+
+`--occlusion` lets objects in front of the doorway hide it. `--scene-variant foreground_pillar` adds a test pillar to try it with.
+
 ## Tests
 
 ```bash

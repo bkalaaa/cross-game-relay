@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from relay.compositor.registry import registered_compositor_transports
+from relay.portal.depth import ProjectionRange
 from relay.transport.framing import (
     ERR_ADAPTER_MISMATCH,
     ERR_BAD_TOKEN,
@@ -29,6 +30,7 @@ from relay.transport.registry import (
 
 _REQUIRED_MANIFEST_FIELDS = ("id", "title", "platforms", "command", "capabilities")
 VALID_OBLIQUE_CLIP_MODES = frozenset({"matrix", "clip_plane", "shader_discard"})
+DEPTH_FORMAT = "R32_SFLOAT"
 
 
 def _validate_oblique_clip(caps: dict[str, Any]) -> list[str]:
@@ -85,8 +87,13 @@ def negotiate_hello(
     host_device_uuid: str | None = None,
     platform_name: str | None = None,
     available_compositors: set[str] | frozenset[str] | None = None,
+    projection: ProjectionRange | None = None,
 ) -> dict[str, Any]:
-    """Validate an adapter hello message and produce a hello_ack response."""
+    """Validate an adapter hello message and produce a hello_ack response.
+
+    ``projection`` holds the camera near and far planes that the adapter must use. None leaves the
+    adapter's own planes in place.
+    """
     if not isinstance(msg, dict) or msg.get("type") != "hello":
         return _reject(ERR_FORMAT_UNSUPPORTED, "Expected 'hello' message")
 
@@ -142,6 +149,11 @@ def negotiate_hello(
             protocol_version=negotiated_version,
         )
 
+    depth_formats = caps.get("depth_formats")
+    depth_usable = raw_depth_plane and (
+        depth_formats is None or (isinstance(depth_formats, list) and DEPTH_FORMAT in depth_formats)
+    )
+
     active_compositors = (
         registered_compositor_transports()
         if available_compositors is None
@@ -188,7 +200,7 @@ def negotiate_hello(
         return _reject(exc.code, detail, protocol_version=negotiated_version)
 
     selected_features: dict[str, Any] = {
-        "depth_plane": bool(raw_depth_plane),
+        "depth_plane": bool(depth_usable),
         "oblique_clip": oblique_clip,
         "origin": caps.get("origin", "top_left"),
         "colorspace": caps.get("colorspace", "srgb_encoded_unorm"),
@@ -202,6 +214,7 @@ def negotiate_hello(
         "selected_transport": selected_transport,
         "selected_sync_kind": selected_sync_kind,
         "selected_features": selected_features,
+        **({"projection": projection.to_wire()} if projection is not None else {}),
     }
     if requested_transport == "auto" and selected_transport == CPU_TRANSPORT and raw_gpu_pair is not None:
         if raw_gpu_pair[0] not in active_compositors:

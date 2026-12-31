@@ -53,14 +53,38 @@ class Player:
         self.z = max(0.001, min(11.0, nz))
 
 
-def mask(p: Player, u: np.ndarray = U, v: np.ndarray = V) -> tuple[np.ndarray, np.ndarray]:
-    # Intersect unnormalised world rays with the local z=0 plane.
+def camera_pitch(p: Player) -> float:
+    """Return the camera pitch of a player that has one (+ looks up), else 0."""
+    return float(getattr(p, "pitch", 0.0))
+
+
+def plane_hits(
+    p: Player, u: np.ndarray = U, v: np.ndarray = V
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Intersect unnormalised world rays with the local z=0 plane.
+
+    Returns (forward, distance, hit_x, hit_y). Rays have a camera-space -z of 1, so ``distance`` is
+    the planar depth of the hit, valid where ``forward > 0``. Without pitch the first three depend
+    only on the column and stay 1-D, which keeps the v0.1 reference path unchanged and fast.
+    """
     c, s = math.cos(p.yaw), math.sin(p.yaw)
-    forward = c - u * s
+    pitch = camera_pitch(p)
+    if pitch == 0.0:
+        forward = c - u * s
+        distance = p.z / np.maximum(forward, 1e-9)
+        return forward, distance, p.x + distance * (s + u * c), 1.6 + v[:, None] * distance
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    level = cp - v[:, None] * sp
+    forward = c * level - u * s
     distance = p.z / np.maximum(forward, 1e-9)
-    hit_x = p.x + distance * (s + u * c)
+    hit_x = p.x + distance * (s * level + u * c)
+    hit_y = 1.6 + (sp + v[:, None] * cp) * distance
+    return forward, distance, hit_x, hit_y
+
+
+def mask(p: Player, u: np.ndarray = U, v: np.ndarray = V) -> tuple[np.ndarray, np.ndarray]:
+    forward, _, hit_x, hit_y = plane_hits(p, u, v)
     inside = (forward > 0) & (abs(hit_x) < HALF)
-    hit_y = 1.6 + v[:, None] * distance
     aperture = inside & (hit_y >= 0) & (hit_y < 3.5)
     trim = (
         (forward > 0)
@@ -79,11 +103,14 @@ def count_aperture_pixels(
     f: float | None = None,
     v: np.ndarray | None = None,
 ) -> int:
-    """Count exact portal aperture pixels in O(height) via linear half-line clipping."""
+    """Count exact portal aperture pixels, in O(height) via linear half-line clipping without pitch."""
     if width <= 0 or height <= 0:
         return 0
     focal = (height / 2 / math.tan(math.pi / 6)) if f is None else float(f)
     v_arr = ((height / 2 - np.arange(height) - 0.5) / focal) if v is None else v
+    if camera_pitch(p) != 0.0:
+        u_arr = (np.arange(width) + 0.5 - width / 2) / focal
+        return int(np.count_nonzero(mask(p, u_arr, np.asarray(v_arr))[0]))
 
     c, s = math.cos(p.yaw), math.sin(p.yaw)
     u_min = (0.5 - width / 2) / focal
@@ -178,11 +205,8 @@ def count_aperture_pixels(
 
 def facade(out: np.ndarray, p: Player, u: np.ndarray = U, v: np.ndarray = V) -> None:
     # Inset ribs around the aperture, on the plane shared by both scenes.
-    c, s = math.cos(p.yaw), math.sin(p.yaw)
-    ray = c - u * s
-    d = p.z / np.maximum(ray, 1e-9)
-    x = abs(p.x + d * (s + u * c))
-    y = 1.6 + v[:, None] * d
+    ray, _, hit_x, y = plane_hits(p, u, v)
+    x = abs(hit_x)
     wall = (ray > 0) & (y >= 0) & ((x > HALF) | (y >= 3.5))
     ribs = np.maximum(x - HALF, y - 3.5)
     base, line, light = (
