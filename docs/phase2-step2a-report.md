@@ -1,5 +1,54 @@
 # Relay Phase 2 Step 2A Hardware Verification Report
 
+## Current run (commit `dce8c2f`)
+
+> Archived unchanged from the local Windows run `.\run-local-windows.bat -VerifyPhase2` on commit `dce8c2f`. All 5 gates of that commit's runner passed with both worlds `ACTIVE` (Moon on the GPU, Sun on `cpu_rgb8_tcp`).
+
+> **What this run does not show (ADR-018).** The runner has since gained checks that have **not run on hardware yet**, so Step 2A needs one more run.
+> - **Moon leaked memory.** Its stalls at frames `1105`, `2257`, `4559` and `9169` come from a leak of about 120 KB per frame, reproduced and fixed on Linux `[SW: llvmpipe]`. The fix has not run on this machine.
+> - **Moon's handles are still not established.** `137->134` is most likely the count of the virtual environment's `python.exe` launcher, which is the pid the runner watched, not of Moon. Memory and VRAM were not measured.
+
+- **Provenance:** `[HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71]`
+- **Overall Result:** `PASS`
+- **Resolution:** `640x360`
+- **DXGI AdapterLuid:** `0x00000000_0x0000e3b8`
+
+| Gate | Status | Key Metrics |
+| :--- | :---: | :--- |
+| Same-backend parity (cpu vs gpu_win32_nt) | **PASS** | worst MAE=0.000/255, worst p99=0.000/255, min SSIM=1.00000 |
+| 500-frame barcode integrity sweep | **PASS** | checked=1000, tearing=0, stale=0 |
+| 10000-frame NT handle leak soak | **PASS** | host_delta=-4 (625->621), moon_delta=-3 (137->134), max=300.2 ms, frames>100ms=2 |
+| Mid-frame adapter kill / bounded watchdog test | **PASS** | recovery=32.64 ms (< 500 ms), peer_state=SEALED_FALLBACK, survivors=sun=ACTIVE after 60 more frames, handle_delta=-83 |
+| 500-frame throughput benchmark vs Phase 1 baseline | **PASS** | [HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71] p50=6.436 ms (p95=8.947, p99=19.406) vs Phase 1 38.707 ms (6.01x), moon_readback=0.000 ms, max=25.7 ms, frames>100ms=0 |
+
+### Slowest frames: 10000-frame NT handle leak soak
+
+10000 frames, p50 7.3 ms, 2 over 100 ms. All times in ms.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render |
+| ---: | ---: | :--- | ---: | :--- | :--- |
+| 9169 | 300.2 | moon | 3.9 / 291.8 | moon=0.0 | sun=0.4, moon=295.2 |
+| 4559 | 137.1 | moon | 4.1 / 129.6 | moon=0.0 | sun=0.4, moon=133.1 |
+| 2257 | 68.6 | moon | 4.3 / 61.1 | moon=0.0 | sun=0.5, moon=64.8 |
+| 1105 | 38.8 | moon | 4.5 / 30.5 | moon=0.0 | sun=0.5, moon=34.5 |
+| 3204 | 38.4 | sun | 1.5 / 2.3 | moon=0.0 | sun=0.8, moon=0.7 |
+
+### Slowest frames: 500-frame throughput benchmark vs Phase 1 baseline
+
+500 frames, p50 6.4 ms, 0 over 100 ms. All times in ms.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render |
+| ---: | ---: | :--- | ---: | :--- | :--- |
+| 347 | 25.7 | moon | 6.7 / 5.4 | moon=0.0 | sun=0.7, moon=11.5 |
+| 351 | 22.9 | sun | 3.2 / 11.9 | moon=0.0 | sun=0.8, moon=2.9 |
+| 248 | 21.1 | sun | 2.9 / 14.0 | moon=0.0 | sun=0.4, moon=2.1 |
+| 353 | 20.6 | moon | 7.7 / 4.1 | moon=0.0 | sun=0.9, moon=11.2 |
+| 547 | 19.5 | sun | 0.9 / 16.6 | moon=0.0 | sun=0.8, moon=0.5 |
+
+---
+
+## Superseded run (commit `79fc03a`)
+
 > Archived from local Windows RTX 3060 Ti run (`.\run-local-windows.bat -VerifyPhase2`) on commit `79fc03a`.
 
 > **Correction (ADR-017).** The figures below are archived unchanged, but not all of them support a PASS. The runner of commit `79fc03a` never checked that `moon` stayed on the GPU path.
@@ -22,7 +71,7 @@
 | Mid-frame adapter kill / bounded watchdog test | **PASS** | recovery = `33.59 ms` (`< 500 ms`), `peer_state = SEALED_FALLBACK`, `handle_delta = -83`, `0` TDRs |
 | 500-frame throughput benchmark vs Phase 1 baseline | **PASS** | `[HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71]` **p50 = `8.163 ms`** (`p95 = 17.220 ms`, `p99 = 24.531 ms`) vs Phase 1 `38.707 ms` (**4.74x speedup**), `moon_readback = 0.000 ms` |
 
-## Key Takeaway
+### Key Takeaway (superseded)
 
 Step 2A (Panda3D `moon` zero-copy `gpu_win32_nt` + `d3d12_fence` + host `GpuShaderCompositor` mixed-transport composition) is **hardware-verified complete** on the target RTX 3060 Ti:
 - End-to-end median frame time dropped from **`38.707 ms`** (~25.8 FPS) to **`8.163 ms`** (~122.5 FPS, **4.74x faster**, well below the `16.67 ms` 60 Hz budget) with `0.000 ms` Panda3D CPU readback — even while `sun` (Godot 4.8) is still on `cpu_rgb8_tcp`.

@@ -31,7 +31,7 @@
   Builds the Godot 4.8 D3D12 GDExtension DLL into sun\bin\relay_godot_interop.dll via MSVC.
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyPhase2B
-  Runs the 5-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
+  Runs the 6-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
 #>
 param(
     [string]$GodotPath = "",

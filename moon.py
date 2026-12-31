@@ -363,7 +363,9 @@ def main(argv: list[str] | None = None) -> None:
         Plane,
         PlaneNode,
         PythonCallbackObject,
+        RenderState,
         Texture,
+        TransformState,
         WindowProperties,
         loadPrcFileData,
     )
@@ -520,6 +522,15 @@ framebuffer-srgb false""",
                 score += 1
                 gem.hide()
         return score
+
+    def _collect_unused_states() -> None:
+        """Free the transform and render states that this frame's scene updates left unused.
+
+        ShowBase does this in a taskMgr task, which never runs here because the host drives the
+        frames. Without it every frame leaks memory and the state tables stall whenever they grow.
+        """
+        TransformState.garbageCollect()
+        RenderState.garbageCollect()
 
     def _ensure_depth_buffer() -> None:
         nonlocal depth_buf, depth_tex, depth_cam
@@ -729,7 +740,12 @@ framebuffer-srgb false""",
 
             score = 0
             last_ipc_send_us = 0
+            mtype: Any = None
             while True:
+                # After the reply, whichever path sent it, so the added frame latency is negligible
+                # (about 0.15 ms [SW: llvmpipe]).
+                if mtype == "frame_req":
+                    _collect_unused_states()
                 msg = _recv_v02(sock)
                 if msg is None:
                     break
@@ -1001,6 +1017,7 @@ framebuffer-srgb false""",
                 t4 = time.perf_counter_ns()
                 s.sendall(header + rgb)
                 last_ipc_send_us = (time.perf_counter_ns() - t4) // 1000
+                _collect_unused_states()
     finally:
         try:
             app.destroy()

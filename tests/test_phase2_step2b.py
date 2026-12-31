@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import configparser
+import ctypes
 import json
+import os
 import re
 import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -26,7 +29,7 @@ from relay.transport.d3d12_ring import DEVICE_REMOVED_FENCE_VALUE, D3D12SharedRi
 from relay.transport.framing import FrameChannel, encode_frame
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
-from tests.verifier_stubs import StubVerifySession, load_root_cli
+from tests.verifier_stubs import StubVerifySession, fake_process_metrics, grows_by, load_root_cli
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -881,7 +884,9 @@ class VerifierGateHonestyTests(unittest.TestCase):
         checks_per_frame: int = 2,
         kill_adapter: str = "sun",
         raise_at_frame: int | None = None,
-        handle_count: Any = lambda _pid: 120,
+        frames_before_death: int = 0,
+        session_hook: Any = None,
+        **process_metrics: Any,
     ) -> dict[str, dict[str, Any]]:
         from tools import verify_phase2_step2b_win32 as verify_mod
         from tools._verify_common import run_gate
@@ -889,10 +894,16 @@ class VerifierGateHonestyTests(unittest.TestCase):
         class _Sess(StubVerifySession):
             terminated_pids: list[int] = []
 
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                if session_hook is not None:
+                    session_hook(self, kwargs)
+
         _Sess.seal_at_frame = seal_at_frame
         _Sess.seal_side = seal_side
         _Sess.raise_at_frame = raise_at_frame
         _Sess.checks_per_frame = checks_per_frame
+        _Sess.frames_before_death = frames_before_death
         self.stub = _Sess
         relay_mod = SimpleNamespace(
             Session=_Sess,
@@ -900,12 +911,14 @@ class VerifierGateHonestyTests(unittest.TestCase):
             ADAPTERS=[],
             BENCH_COLUMNS=self.cli.BENCH_COLUMNS,
             run_barcode_sweep=self.cli.run_barcode_sweep,
+            check=lambda sess, out_dir: [sess.frame(Player(), 0.0) for _ in range(8)],
         )
         args = SimpleNamespace(
             godot="godot",
             barcode_frames=6,
             soak_frames=4,
             bench_frames=6,
+            bench_cpu_frames=3,
             watchdog_timeout_ms=100.0,
             kill_adapter=kill_adapter,
             out_dir="unused",
@@ -914,12 +927,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
         specs = {g["id"]: g for g in verify_mod._build_plan(args, res)["gates"]}
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=handle_count),
-            mock.patch.object(
-                verify_mod,
-                "_terminate_process_win32",
-                side_effect=lambda pid: _Sess.terminated_pids.append(int(pid)),
-            ),
+            fake_process_metrics(verify_mod, terminated_pids=_Sess.terminated_pids, **process_metrics),
         ):
             out = Path(tmp)
             fns = {
@@ -930,6 +938,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
                 "handle_soak": lambda: verify_mod._run_gate_handle_soak(
                     relay_mod, args, 640, 360, out
                 ),
+                "playable": lambda: verify_mod._run_gate_playable(relay_mod, args, 640, 360, out),
                 "benchmark": lambda: verify_mod._run_gate_benchmark(
                     relay_mod, args, res, out, "[SW: stub]", "software"
                 ),
@@ -967,38 +976,339 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertEqual(soak["metrics"]["frame_timing"]["frames"], 4)
         self.assertRegex(soak["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
 
-    def test_soak_fails_when_an_observed_process_has_zero_handles(self) -> None:
+    def test_soak_fails_when_an_observed_process_has_exited(self) -> None:
         for name, pid in (("sun", 3100), ("moon", 3200)):
-            counts = {3100: iter((90, 90)), 3200: iter((137, 137)), pid: iter((137, 0))}
+            reads = grows_by(-30.0, start=137.0)  # 137, 107, ... 0 handles at the sixth read
             soak = self._run_all_gates(
-                handle_count=lambda p: next(counts[p]) if p in counts else 600
+                handle_count=lambda p: max(0, int(reads())) if p == pid else 600
             )["handle_soak"]
             self.assertFalse(soak["passed"], soak)
-            self.assertIn(f"zero handle count (process had exited): {name}_after", soak["summary"])
+            self.assertIn(f"INVALID: {name} process had exited (pid {pid})", soak["summary"])
+
+    def test_soak_fails_on_memory_or_vram_growth_of_any_process(self) -> None:
+        for name, pid in (("host", os.getpid()), ("sun", 3100), ("moon", 3200)):
+            for counter, unit, step in (("private_mb", "private memory", 20.0), ("vram_mb", "VRAM", 5.0)):
+                with self.subTest(process=name, counter=counter):
+                    read = grows_by(step)
+                    soak = self._run_all_gates(
+                        **{counter: lambda p: read() if p == pid else 100.0}
+                    )["handle_soak"]
+                    self.assertFalse(soak["passed"], soak)
+                    failures = soak["metrics"]["resources"]["failures"]
+                    # Warm-up read, first sample, then one sample after each of the 4 measured frames.
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn(f"{name} {unit} grew by {4 * step:.1f} MB", failures[0])
+                    self.assertIn(failures[0], soak["summary"])
+
+    def test_soak_accepts_allocator_noise(self) -> None:
+        noise = {"private_mb": grows_by(15.0), "vram_mb": grows_by(3.0)}  # 60 MB and 12 MB in total
+        soak = self._run_all_gates(
+            **{k: (lambda p, read=read: read() if p == 3200 else 100.0) for k, read in noise.items()}
+        )["handle_soak"]
+        self.assertTrue(soak["passed"], soak)
+        moon = soak["metrics"]["resources"]["processes"]["moon"]
+        self.assertAlmostEqual(moon["private_mb_growth"], 60.0)
+        self.assertAlmostEqual(moon["vram_mb_growth"], 12.0)
+
+    def test_soak_growth_is_the_peak_not_the_last_sample(self) -> None:
+        # Evicted just before the last sample: baseline 50, peak 90, final 50.
+        values = iter((50.0, 50.0, 60.0, 90.0, 80.0, 50.0))
+        soak = self._run_all_gates(vram_mb=lambda p: next(values) if p == 3100 else 50.0)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("sun VRAM grew by 40.0 MB", soak["summary"])
+
+    def test_soak_never_passes_with_unmeasured_memory(self) -> None:
+        from tools import _verify_common as common
+
+        soak = self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("moon VRAM not measured", soak["summary"])
+        self.assertIsNone(soak["metrics"]["resources"]["processes"]["moon"]["vram_mb_growth"])
+
+        # The same for private memory: a running process never has 0 bytes.
+        soak = self._run_all_gates(private_mb=lambda p: 0.0 if p == 3200 else 200.0)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("moon private memory not measured", soak["summary"])
+
+        # No GPU counter on this machine at all: name the reason.
+        real_read = common.SoakResources._read
+
+        def _no_counter(self_: Any, frame: int, **kwargs: Any) -> Any:
+            with mock.patch.object(
+                common, "dedicated_vram_by_pid", side_effect=common.CounterUnavailable("0xC0000BB8")
+            ):
+                return real_read(self_, frame, **kwargs)
+
+        with mock.patch.object(common.SoakResources, "_read", _no_counter):
+            soak = self._run_all_gates()["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        for name in ("host", "sun", "moon"):
+            self.assertIn(f"{name} VRAM not measured: 0xC0000BB8", soak["summary"])
+
+    def test_soak_retries_a_vram_reading_before_it_fails(self) -> None:
+        from tools import _verify_common as common
+
+        # Five attempts, spread over about one second.
+        self.assertAlmostEqual(4 * common.VRAM_RETRY_S, 1.0)
+        tree = {3200: [3200, 4200]}
+
+        # Reading 0 primes the counter, 1 is the first sample; the gap starts at the second sample.
+        def _gap(attempts: int, pid: int) -> Any:
+            reading = iter(range(1000))
+            return lambda p: None if p == pid and 2 <= next(reading) < 2 + attempts else 50.0
+
+        # 4200 is the second GPU process of one adapter: a sum without it would hide its growth.
+        for pid in (3100, 4200):
+            name = "sun" if pid == 3100 else "moon"
+            for attempts in (1, 4, 5):
+                with self.subTest(pid=pid, attempts=attempts):
+                    soak = self._run_all_gates(trees=tree, vram_mb=_gap(attempts, pid))["handle_soak"]
+                    recovers = attempts < 5
+                    self.assertEqual(soak["passed"], recovers, soak)
+                    self.assertEqual(f"{name} VRAM not measured" in soak["summary"], not recovers)
+
+        # The same when the counter query itself fails.
+        for failures in (1, 4, 5):
+            with self.subTest(failures=failures):
+                reading = iter(range(1000))
+
+                def _raises(p: int, reading: Any = reading, failures: int = failures) -> float:
+                    if p == os.getpid() and 2 <= next(reading) < 2 + failures:
+                        raise common.CounterUnavailable("0x800007D5")
+                    return 50.0
+
+                soak = self._run_all_gates(vram_mb=_raises)["handle_soak"]
+                self.assertEqual(soak["passed"], failures < 5, soak)
+                self.assertEqual("0x800007D5" in soak["summary"], failures >= 5)
+
+    def test_soak_measures_the_engine_behind_a_launcher(self) -> None:
+        # A Windows venv python.exe only launches the interpreter that runs the engine.
+        read = grows_by(100.0)
+        soak = self._run_all_gates(
+            trees={3200: [3200, 4200]}, private_mb=lambda p: read() if p == 4200 else 5.0
+        )["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("moon private memory grew by 400.0 MB", soak["summary"])
+        self.assertEqual(soak["metrics"]["resources"]["processes"]["moon"]["pids"], [3200, 4200])
+
+        # The launcher outlives the engine: still invalid.
+        tree = [3200, 4200]
+        reads = grows_by(-30.0, start=137.0)
+
+        def _private(pid: int) -> float:
+            if pid == 4200 and reads() < 60 and 4200 in tree:
+                tree.remove(4200)
+            return 5.0
+
+        soak = self._run_all_gates(trees={3200: tree}, private_mb=_private)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("INVALID: moon process had exited (pid 4200)", soak["summary"])
+
+    def test_benchmark_compares_like_for_like_with_the_cpu_transport(self) -> None:
+        sessions: list[tuple[str, str, bool]] = []
+
+        def _record(sess: Any, kwargs: dict[str, Any]) -> None:
+            if kwargs.get("telemetry"):
+                forced = os.environ.get("RELAY_FORCE_CPU") == "1"
+                sessions.append((f"{sess.width}x{sess.height}", kwargs["transport"], forced))
+
+        bench = self._run_all_gates(session_hook=_record)["benchmark"]
+        self.assertTrue(bench["passed"], bench)
+        # Adapters are forced to the CPU only for the reference, on every resolution.
+        self.assertEqual(
+            sessions[1:],  # the soak is the only other gate with telemetry
+            [
+                (res, transport, transport == "cpu")
+                for res in ("640x360", "1920x1080")
+                for transport in ("gpu", "cpu")
+            ],
+        )
+        per_res = bench["metrics"]["resolutions"]
+        for res, m in per_res.items():
+            self.assertEqual((m["gpu"]["frames"], m["cpu"]["frames"]), (6, 3))
+            self.assertAlmostEqual(m["speedup_vs_cpu"], m["cpu"]["e2e_p50_ms"] / m["gpu"]["e2e_p50_ms"])
+            for transport in ("gpu", "cpu"):
+                self.assertLessEqual(
+                    m[transport]["e2e_p50_ms"], m[transport]["e2e_p95_ms"], (res, transport)
+                )
+                self.assertLessEqual(m[transport]["e2e_p95_ms"], m[transport]["e2e_p99_ms"])
+        # The Phase 1 and Step 2A baselines exist at 640x360 only.
+        self.assertIn("speedup_vs_phase1", per_res["640x360"])
+        self.assertNotIn("speedup_vs_phase1", per_res["1920x1080"])
+        self.assertNotIn("speedup_vs_step2a", per_res["1920x1080"])
+        self.assertEqual(bench["summary"].count("vs Phase 1"), 1)
+        self.assertEqual(bench["summary"].count("vs CPU transport"), 2)
+
+    def test_benchmark_keeps_other_results_when_one_run_fails(self) -> None:
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        for failing in (("1920x1080", "gpu"), ("640x360", "cpu")):
+
+            def _break(sess: Any, kwargs: dict[str, Any], failing: Any = failing) -> None:
+                if (f"{sess.width}x{sess.height}", kwargs["transport"]) == failing and kwargs.get("telemetry"):
+                    sess.launch = mock.Mock(side_effect=RuntimeError("device lost"))
+
+            bench = self._run_all_gates(session_hook=_break)["benchmark"]
+            self.assertFalse(bench["passed"], bench)
+            self.assertIn(f"FAILED {failing[1]}: RuntimeError: device lost", bench["summary"])
+            measured = {
+                (res, t) for res, m in bench["metrics"]["resolutions"].items() for t in ("gpu", "cpu") if t in m
+            }
+            expected = {(r, t) for r in ("640x360", "1920x1080") for t in ("gpu", "cpu")} - {failing}
+            self.assertEqual(measured, expected)
+            self.assertNotIn("speedup_vs_cpu", bench["metrics"]["resolutions"][failing[0]])
+            text = verify_mod._render_markdown_report(
+                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": [bench]}
+            )
+            self.assertIn(f"| {failing[0]} | {failing[1]} | no result |", text)
+
+    def test_parity_covers_both_sides_of_a_crossing(self) -> None:
+        from tools._verify_common import parity_poses
+
+        poses = dict(parity_poses(Player))
+        self.assertEqual(
+            list(poses), ["sol_portal", "angle_portal", "lune_view", "crossing_before", "crossing_after"]
+        )
+        before, after = poses["crossing_before"], poses["crossing_after"]
+        self.assertEqual((before.side, after.side), (0, 1))
+        self.assertLess(max(before.z, after.z), 0.1)
+        sessions: list[tuple[str, bool]] = []
+        results = self._run_all_gates(
+            session_hook=lambda _sess, kw: sessions.append(
+                (kw["transport"], os.environ.get("RELAY_FORCE_CPU") == "1")
+            )
+        )
+        self.assertEqual(set(results["parity"]["metrics"]["diffs"]), set(poses))
+        # Forced-CPU reference on the GPU run's backends, the GPU run, then the default backends.
+        self.assertEqual(sessions[:3], [("cpu", True), ("gpu", False), ("cpu", False)])
+
+    def test_parity_documents_the_default_backend_delta_without_gating_it(self) -> None:
+        from tests import diff_frames
+
+        real = diff_frames.compare_arrays
+        for off_by, call_range, passes in (("backend", range(5, 10), True), ("gpu", range(5), False)):
+            calls = iter(range(100))
+
+            def _compare(ref: Any, tst: Any, call_range: Any = call_range, calls: Any = calls) -> Any:
+                shift = 90 if next(calls) in call_range else 0
+                return real(ref, (tst.astype(int) + shift).clip(0, 255).astype("uint8"))
+
+            with mock.patch.object(diff_frames, "compare_arrays", _compare):
+                parity = self._run_all_gates()["parity"]
+            self.assertEqual(parity["passed"], passes, (off_by, parity["summary"]))
+            wrong = parity["metrics"]["default_backend_delta" if passes else "diffs"]
+            self.assertTrue(all(m["mae"] > 10 for m in wrong.values()), wrong)
+            self.assertIn("not gated: default engine backends", parity["summary"])
+
+    def test_kill_gate_times_the_recovery_up_to_the_sealed_frame(self) -> None:
+        from tools import _verify_common as common
+
+        for target, root in (("sun", 3100), ("moon", 3200)):
+            kill = self._run_all_gates(
+                kill_adapter=target, frames_before_death=3, trees={root: [root, 4200]}
+            )["watchdog_kill"]
+            self.assertTrue(kill["passed"], kill)
+            self.assertEqual(kill["metrics"]["frames_until_sealed"], 4)
+            self.assertEqual(kill["metrics"]["killed_pids"], [root, 4200])
+            self.assertIn("sealed in frame 4 after the kill", kill["summary"])
+            self.assertEqual(self.stub.frames_after_kill, 4 + 60)
+
+        # Four slow ordinary frames before the host notices are not a fast recovery.
+        real_frame = StubVerifySession.frame
+
+        def _slow(sess: Any, p: Any, t: float) -> Any:
+            if type(sess).terminated_pids and sess.peer_states[0] == "ACTIVE":
+                time.sleep(0.15)
+            return real_frame(sess, p, t)
+
+        with mock.patch.object(StubVerifySession, "frame", _slow):
+            kill = self._run_all_gates(frames_before_death=3)["watchdog_kill"]
+        self.assertFalse(kill["passed"], kill)
+        self.assertGreater(kill["metrics"]["recovery_ms"], 500.0)
+
+        # A peer that is never sealed fails, and does not hang the runner.
+        with mock.patch.object(common, "KILL_SEAL_TIMEOUT_MS", 20.0):
+            kill = self._run_all_gates(frames_before_death=10**9)["watchdog_kill"]
+        self.assertFalse(kill["passed"], kill)
+        self.assertEqual(kill["metrics"]["peer_state"], "ACTIVE")
+
+    def test_playable_gate_closes_the_game_window(self) -> None:
+        import pygame as pg
+
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        open_window: list[bool] = []
+
+        def _check(sess: Any, out_dir: Path) -> None:
+            pg.display.set_mode((64, 36))
+            open_window.append(pg.display.get_surface() is not None)
+            if len(open_window) == 3:
+                raise AssertionError("wrong scores")
+
+        relay_mod = SimpleNamespace(Session=StubVerifySession, Player=Player, check=_check)
+        args = SimpleNamespace(godot="godot", watchdog_timeout_ms=100.0)
+        with mock.patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}), tempfile.TemporaryDirectory() as tmp:
+            verify_mod._run_gate_playable(relay_mod, args, 64, 36, Path(tmp))
+            self.assertEqual(open_window, [True, True])
+            self.assertFalse(pg.display.get_init())
+            with self.assertRaisesRegex(AssertionError, "wrong scores"):
+                verify_mod._run_gate_playable(relay_mod, args, 64, 36, Path(tmp))
+            self.assertFalse(pg.display.get_init())
+
+    def test_kill_gate_fails_on_a_stale_frame_after_the_kill(self) -> None:
+        def _stale(sess: Any, _kwargs: dict[str, Any]) -> None:
+            sess.barcode_stats["stale_frames"] = 1
+
+        kill = self._run_all_gates(session_hook=_stale)["watchdog_kill"]
+        self.assertFalse(kill["passed"], kill)
+        kill = self._run_all_gates(checks_per_frame=0)["watchdog_kill"]
+        self.assertFalse(kill["passed"], kill)
+
+    def test_markdown_report_shows_resources_and_the_cpu_comparison(self) -> None:
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        gates = list(self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0).values())
+        text = verify_mod._render_markdown_report(
+            {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates}
+        )
+        self.assertIn("### Resource growth: 4-frame handle, memory and VRAM leak soak", text)
+        self.assertIn(
+            "| sun | 3100 | +0 (120->120) | +0.0 MB (200.0->200.0) | +0.0 MB (50.0->50.0) |", text
+        )
+        self.assertIn("| moon | 3200 | +0 (120->120) | +0.0 MB (200.0->200.0) | not measured |", text)
+        self.assertIn("| 4 | 200.0 / 50.0 | 200.0 / 50.0 | 200.0 / - |", text)
+        for res in ("640x360", "1920x1080"):
+            self.assertRegex(text, rf"\| {res} \| gpu \| 6 \|.*x \|\n\| {res} \| cpu \| 3 \|")
 
     def test_soak_and_benchmark_report_frame_times(self) -> None:
         results = self._run_all_gates()
         self.assertEqual(results["handle_soak"]["metrics"]["frame_timing"]["frames"], 4)
         self.assertRegex(results["handle_soak"]["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
         per_res = results["benchmark"]["metrics"]["resolutions"]
-        self.assertEqual([m["frame_timing"]["frames"] for m in per_res.values()], [6, 6])
-        self.assertEqual(results["benchmark"]["summary"].count("frames>100ms="), 2)
+        for m in per_res.values():
+            self.assertEqual({t: ft["frames"] for t, ft in m["frame_timings"].items()}, {"gpu": 6, "cpu": 3})
+        self.assertEqual(results["benchmark"]["summary"].count("frames>100ms="), 4)
 
-    def test_session_crash_keeps_the_frame_times_measured_so_far(self) -> None:
+    def test_session_crash_keeps_what_was_measured_so_far(self) -> None:
         results = self._run_all_gates(raise_at_frame=53)  # third measured frame
-        for gid, label in (("handle_soak", ""), ("benchmark", "640x360")):
-            with self.subTest(gate=gid):
-                self.assertFalse(results[gid]["passed"])
-                self.assertIn("crashed mid-session", results[gid]["summary"])
-                timing = results[gid]["metrics"]["frame_timing"]
-                self.assertEqual((timing["frames"], timing["label"]), (2, label))
+        for gid in ("handle_soak", "benchmark"):
+            self.assertFalse(results[gid]["passed"])
+            self.assertIn("crashed mid-session", results[gid]["summary"])
+        soak = results["handle_soak"]["metrics"]
+        self.assertEqual(soak["frame_timing"]["frames"], 2)
+        self.assertEqual([r["frame"] for r in soak["resources"]["samples"]], [0, 1, 2])
+        for m in results["benchmark"]["metrics"]["resolutions"].values():
+            self.assertEqual({t: ft["frames"] for t, ft in m["frame_timings"].items()}, {"gpu": 2, "cpu": 2})
 
     def test_markdown_report_names_the_slowest_frames(self) -> None:
         from tools import verify_phase2_step2b_win32 as verify_mod
 
+        soak_and_bench = [r"4-frame handle, memory.*"] + [
+            f"benchmark {res} {t}" for res in ("640x360", "1920x1080") for t in ("gpu", "cpu")
+        ]
         for raise_at_frame, titles in (
-            (None, [r"4-frame NT handle.*", "benchmark 640x360", "benchmark 1920x1080"]),
-            (53, [r"4-frame NT handle.*", r"Multi-resolution .* \[640x360\]"]),
+            (None, soak_and_bench),
+            (53, soak_and_bench),
         ):
             gates = list(self._run_all_gates(raise_at_frame=raise_at_frame).values())
             text = verify_mod._render_markdown_report(
@@ -1077,6 +1387,133 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertIn("checked=6/12", barcode["summary"])
 
 
+class ProcessMetricsTests(unittest.TestCase):
+    """The counters behind the soak gate, on real processes (Linux and Windows)."""
+
+    def test_the_engine_behind_a_launcher_is_measured(self) -> None:
+        from tools._process_metrics import process_handle_count, process_private_bytes, process_tree
+
+        engine = (
+            "import os, sys; print(os.getpid(), flush=True); sys.stdin.readline(); "
+            "block = b'x' * (64 << 20); print('grown', flush=True); sys.stdin.readline()"
+        )
+        launcher = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {engine!r}])"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", launcher], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            engine_pid = int(proc.stdout.readline())
+            tree = process_tree(proc.pid)
+            self.assertEqual(tree[0], proc.pid)
+            self.assertIn(engine_pid, tree[1:])
+            self.assertNotIn(os.getpid(), tree)
+            self.assertIn(proc.pid, process_tree(os.getpid()))
+            self.assertGreater(process_handle_count(engine_pid), 0)
+
+            launcher_before = process_private_bytes(proc.pid)
+            before = sum(process_private_bytes(pid) for pid in tree)
+            print("go", file=proc.stdin, flush=True)
+            self.assertEqual(proc.stdout.readline().strip(), "grown")
+            growth_mb = (sum(process_private_bytes(pid) for pid in tree) - before) / 2**20
+            self.assertGreater(growth_mb, 60.0)
+            self.assertLess(growth_mb, 80.0)
+            # Watching only the pid that was launched would have missed it.
+            self.assertLess((process_private_bytes(proc.pid) - launcher_before) / 2**20, 8.0)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=30)
+            proc.stdout.close()
+        self.assertEqual(process_tree(proc.pid), [proc.pid])
+        with self.assertRaises(OSError):
+            process_private_bytes(engine_pid)
+
+    def test_terminate_kills_the_engine_behind_a_launcher(self) -> None:
+        from tools._process_metrics import process_tree, terminate_process_tree
+
+        engine = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
+        launcher = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {engine!r}])"
+        proc = subprocess.Popen([sys.executable, "-c", launcher], stdout=subprocess.PIPE, text=True)
+        assert proc.stdout is not None
+        engine_pid = int(proc.stdout.readline())
+        tree = process_tree(proc.pid)
+        try:
+            before_ns = time.perf_counter_ns()
+            killed, t_kill_ns = terminate_process_tree(proc.pid)
+            self.assertEqual(sorted(killed), sorted(tree))
+            self.assertIn(engine_pid, killed)
+            self.assertLess(before_ns, t_kill_ns)
+            self.assertLess(t_kill_ns, time.perf_counter_ns())
+            proc.communicate(timeout=10)  # end of file only once the engine is dead too
+        finally:
+            for pid in (engine_pid, proc.pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        with self.assertRaises(OSError):
+            terminate_process_tree(proc.pid)
+
+    def test_pdh_values_are_read_as_unscaled_bytes(self) -> None:
+        from tools import _process_metrics as pm
+
+        rows = [("pid_7_a", 5 << 33, 0), ("pid_8_a", 3, 0xC0000BBA)]
+        formats: list[int] = []
+        names = [ctypes.create_unicode_buffer(name) for name, _, _ in rows]
+
+        def _array(_counter: Any, fmt: int, size: Any, count: Any, buffer: Any) -> int:
+            formats.append(fmt)
+            if buffer is None:
+                size._obj.value = 24 * len(rows)
+                return pm._PDH_MORE_DATA
+            items = ctypes.cast(buffer, ctypes.POINTER(pm._PdhCounterValueItemW))
+            for i, (_, value, status) in enumerate(rows):
+                items[i].szName = ctypes.cast(names[i], ctypes.c_wchar_p)
+                items[i].FmtValue.CStatus = status
+                items[i].FmtValue.value.largeValue = value
+            count._obj.value = len(rows)
+            return 0
+
+        pdh = SimpleNamespace(
+            PdhOpenQueryW=lambda *_a: 0,
+            PdhAddEnglishCounterW=lambda *_a: 0,
+            PdhCollectQueryData=lambda *_a: 0,
+            PdhGetFormattedCounterArrayW=_array,
+            PdhCloseQuery=lambda *_a: 0,
+        )
+        self.assertEqual(pm.pdh_instance_values(r"\X(*)\Y", pdh=pdh), [("pid_7_a", 5 << 33)])
+        self.assertEqual(set(formats), {0x400 | 0x1000})  # PDH_FMT_LARGE | PDH_FMT_NOSCALE
+
+    def test_win32_structures_match_the_x64_abi(self) -> None:
+        from tools import _process_metrics as pm
+
+        self.assertEqual(ctypes.sizeof(pm._ProcessMemoryCountersEx), 80)
+        self.assertEqual(pm._ProcessMemoryCountersEx.PrivateUsage.offset, 72)
+        self.assertEqual(ctypes.sizeof(pm._ProcessEntry32W), 568)
+        self.assertEqual(ctypes.sizeof(pm._PdhCounterValueItemW), 24)
+        self.assertEqual(pm._PdhCounterValueItemW.FmtValue.offset, 8)
+        self.assertEqual(pm._PdhCounterValue.value.offset, 8)
+
+    def test_vram_is_summed_per_pid_over_gpu_instances(self) -> None:
+        from tools import _process_metrics as pm
+
+        rows = [
+            ("pid_12_luid_0x00000000_0x0000E3B8_phys_0", 100),
+            ("pid_12_luid_0x00000000_0x0000F000_phys_0", 11),
+            ("pid_123_luid_0x00000000_0x0000E3B8_phys_0", 7),
+            ("_total", 999),
+        ]
+        with mock.patch.object(pm, "pdh_instance_values", return_value=rows):
+            self.assertEqual(pm.dedicated_vram_by_pid(), {12: 111, 123: 7})
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has the counter")
+    def test_vram_is_unavailable_rather_than_zero_without_the_counter(self) -> None:
+        from tools import _process_metrics as pm
+
+        with self.assertRaises(pm.CounterUnavailable):
+            pm.dedicated_vram_by_pid()
+
+
 class Step2BRunnerAndComplianceTests(unittest.TestCase):
     def test_verify_phase2_step2b_help_and_dry_run(self) -> None:
         help_res = subprocess.run(
@@ -1109,7 +1546,7 @@ class Step2BRunnerAndComplianceTests(unittest.TestCase):
         self.assertEqual(plan["resolutions"], ["640x360", "1280x720", "1920x1080"])
         self.assertEqual(
             [g["id"] for g in plan["gates"]],
-            ["parity", "barcode", "handle_soak", "watchdog_kill", "benchmark"],
+            ["parity", "barcode", "handle_soak", "watchdog_kill", "playable", "benchmark"],
         )
 
     def test_verify_step2b_requires_both_adapters_and_tracks_all_pids(self) -> None:
@@ -1132,17 +1569,10 @@ class Step2BRunnerAndComplianceTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
-            with (
-                mock.patch.object(
-                    verify_mod,
-                    "_get_process_handle_count",
-                    side_effect=lambda pid: (handle_queries.append(int(pid)) or 120),
-                ),
-                mock.patch.object(
-                    verify_mod,
-                    "_terminate_process_win32",
-                    side_effect=lambda pid: terminated_pids.append(int(pid)),
-                ),
+            with fake_process_metrics(
+                verify_mod,
+                handle_count=lambda pid: (handle_queries.append(int(pid)) or 120),
+                terminated_pids=terminated_pids,
             ):
                 soak_res = verify_mod._run_gate_handle_soak(stub_relay, args, 640, 360, out_dir)
                 kill_res = verify_mod._run_gate_watchdog_kill(stub_relay, args, 640, 360, out_dir)

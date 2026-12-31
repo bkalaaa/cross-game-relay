@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pygame as pg
@@ -49,6 +50,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "heartbeat",
     "axis_markers",
     "skip_render",
+    "memory_growth",
     "clean_shutdown",
 )
 
@@ -333,6 +335,50 @@ class ConformanceHarnessTests(unittest.TestCase):
             out_dir = tmp_root / "out"
             shutil.copytree(SDK_DIR, copied_dir)
             self._run_harness_and_assert_pass(copied_dir / "adapter.json", out_dir)
+
+    def _run_template_with(self, statement: str) -> dict[str, Any]:
+        """Conformance checks of the template with ``statement`` run on every simulated frame."""
+        from tools.relay_conformance import run_conformance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            copied_dir = Path(tmp) / "adapter_template"
+            shutil.copytree(SDK_DIR, copied_dir)
+            script = copied_dir / "adapter.py"
+            source = script.read_text(encoding="utf-8")
+            tick = "                sim_ticks += 1\n"
+            self.assertEqual(source.count(tick), 1)
+            source = source.replace(tick, f"{tick}                {statement}\n")
+            source = source.replace("def main()", "HOARD = []\n\n\ndef main()", 1)
+            script.write_text(source, encoding="utf-8")
+            return run_conformance(copied_dir / "adapter.json")["checks"]
+
+    def _growth(self, checks: dict[str, Any]) -> list[float]:
+        """The per-window growth in MB that the memory check reported."""
+        return [float(mb) for mb in re.findall(r"[+-]\d+\.\d", checks["memory_growth"]["detail"])]
+
+    def test_memory_growth_fails_a_steady_leak(self) -> None:
+        checks = self._run_template_with("HOARD.append(b'x' * 120_000)")
+        self.assertEqual([n for n, c in checks.items() if not c["passed"]], ["memory_growth"], checks)
+        self.assertEqual(len(self._growth(checks)), 10, checks)
+        self.assertGreater(min(self._growth(checks)), 8.0)
+        self.assertIn("possible leak", checks["memory_growth"]["detail"])
+
+    def test_memory_growth_accepts_a_garbage_collected_heap(self) -> None:
+        # 13 MB per window, and the first "collection" comes only after two full windows.
+        checks = self._run_template_with(
+            "HOARD.append(b'x' * 90_000) if len(HOARD) < 500 else HOARD.clear()"
+        )
+        self.assertTrue(all(c["passed"] for c in checks.values()), checks)
+        growth = self._growth(checks)
+        self.assertGreater(len(growth), 2, "the heap must outlast the first two windows to test this")
+        self.assertGreater(min(growth[:-1]), 8.0)
+
+    def test_memory_growth_costs_a_steady_adapter_one_window(self) -> None:
+        self.assertEqual(len(self._growth(self._run_template_with("pass"))), 1)
+        # A one-off allocation inside the first window takes a second one.
+        checks = self._run_template_with("HOARD.append(b'x' * (40 << 20 if sim_ticks == 100 else 0))")
+        self.assertTrue(checks["memory_growth"]["passed"], checks)
+        self.assertEqual(len(self._growth(checks)), 2, checks)
 
     def test_mock_lh_adapter_passes_conformance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

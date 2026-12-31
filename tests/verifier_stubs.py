@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable, Iterator
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -30,6 +33,62 @@ STUB_ADAPTERS: list[dict[str, Any]] = [
 ]
 
 
+@contextlib.contextmanager
+def fake_process_metrics(
+    verify_mod: Any,
+    *,
+    handle_count: Callable[[int], int] = lambda _pid: 120,
+    private_mb: Callable[[int], float] = lambda _pid: 200.0,
+    vram_mb: Callable[[int], float | None] = lambda _pid: 50.0,
+    trees: dict[int, list[int]] | None = None,
+    terminated_pids: list[int] | None = None,
+) -> Iterator[None]:
+    """Replace the OS counters the gates read. ``vram_mb`` returning None means no GPU instance.
+
+    ``terminated_pids`` collects the pids of killed process trees instead of killing them.
+    The soak warmup is shortened to the benchmark's 50 frames so that one frame number is past both.
+    """
+    from tools import _verify_common as common
+
+    pids = (os.getpid(), 1111, 2222, 3100, 3200, *(p for t in (trees or {}).values() for p in t))
+
+    def _vram() -> dict[int, int]:
+        values = {pid: vram_mb(pid) for pid in dict.fromkeys(pids)}
+        return {pid: int(mb * common.MIB) for pid, mb in values.items() if mb is not None}
+
+    def _terminate(root: int) -> tuple[list[int], int]:
+        pids = (trees or {}).get(root, [root])
+        if terminated_pids is not None:
+            terminated_pids.extend(pids)
+        return pids, time.perf_counter_ns()
+
+    with (
+        mock.patch.object(common, "SOAK_WARMUP_FRAMES", 50),
+        mock.patch.object(common, "VRAM_RETRY_S", 0.0),
+        mock.patch.object(common, "terminate_process_tree", side_effect=_terminate),
+        mock.patch.object(common, "process_tree", side_effect=lambda pid: (trees or {}).get(pid, [pid])),
+        mock.patch.object(common, "process_handle_count", side_effect=handle_count),
+        mock.patch.object(
+            common, "process_private_bytes", side_effect=lambda pid: int(private_mb(pid) * common.MIB)
+        ),
+        mock.patch.object(common, "dedicated_vram_by_pid", side_effect=_vram),
+        mock.patch.object(verify_mod, "process_handle_count", side_effect=handle_count),
+    ):
+        yield
+
+
+def grows_by(mb_per_read: float, start: float = 200.0) -> Callable[[], float]:
+    """A counter that rises by ``mb_per_read`` on every read, like a per-frame leak."""
+    value = start - mb_per_read
+
+    def _read() -> float:
+        nonlocal value
+        value += mb_per_read
+        return value
+
+    return _read
+
+
 class StubVerifySession:
     """Session double on a machine where every interop library is built.
 
@@ -43,6 +102,7 @@ class StubVerifySession:
     checks_per_frame = 2
     terminated_pids: list[int] = []
     frames_after_kill = 0
+    frames_before_death = 0  # frames the killed adapter still delivers
 
     def __init__(
         self,
@@ -94,8 +154,9 @@ class StubVerifySession:
         if cls.seal_at_frame is not None and self.serial == cls.seal_at_frame:
             self._seal(cls.seal_side, "copy_texture_and_signal format mismatch: src=27 dst=28")
         if cls.terminated_pids:
-            self._seal(0 if cls.terminated_pids[0] == 3100 else 1, "disconnected mid-frame")
             cls.frames_after_kill += 1
+            if cls.frames_after_kill > cls.frames_before_death:
+                self._seal(0 if cls.terminated_pids[0] == 3100 else 1, "disconnected mid-frame")
         self.barcode_stats["checked_frames"] += cls.checks_per_frame
         self.last_metrics = {
             "bytes_rx_total": 0,

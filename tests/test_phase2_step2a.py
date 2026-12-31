@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,7 +28,13 @@ from relay.session.session import Session
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import SlotState
 from tests.diff_frames import compare_arrays
-from tests.verifier_stubs import STUB_ADAPTERS, StubVerifySession, load_root_cli
+from tests.verifier_stubs import (
+    STUB_ADAPTERS,
+    StubVerifySession,
+    fake_process_metrics,
+    grows_by,
+    load_root_cli,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -1046,7 +1054,9 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
         seal_at_frame: int | None = None,
         seal_side: int = 1,
         raise_at_frame: int | None = None,
-        handle_count: Any = lambda _pid: 120,
+        frames_before_death: int = 0,
+        size: tuple[int, int] = (640, 360),
+        **process_metrics: Any,
     ) -> dict[str, dict[str, Any]]:
         from types import SimpleNamespace
         from tools import verify_phase2_step2a_win32 as verify_mod
@@ -1060,6 +1070,7 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
                 "seal_at_frame": seal_at_frame,
                 "seal_side": seal_side,
                 "raise_at_frame": raise_at_frame,
+                "frames_before_death": frames_before_death,
             },
         )
         self.stub = sess_cls
@@ -1071,17 +1082,14 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
             run_barcode_sweep=self.cli.run_barcode_sweep,
         )
         args = SimpleNamespace(
-            godot="godot", width=640, height=360, barcode_frames=6, soak_frames=4,
+            godot="godot", width=size[0], height=size[1], barcode_frames=6, soak_frames=4,
             bench_frames=6, watchdog_timeout_ms=2000.0, out_dir="unused",
         )
         specs = {g["id"]: g for g in verify_mod._build_plan(args)["gates"]}
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=handle_count),
-            mock.patch.object(
-                verify_mod,
-                "_terminate_process_win32",
-                side_effect=lambda pid: sess_cls.terminated_pids.append(int(pid)),
+            fake_process_metrics(
+                verify_mod, terminated_pids=sess_cls.terminated_pids, **process_metrics
             ),
         ):
             out = Path(tmp)
@@ -1203,11 +1211,126 @@ class Step2AVerifierHonestyTests(unittest.TestCase):
             self.assertRegex(text, r"\| 51 \| [\d.]+ \| sun \| 0\.0 / 0\.0 \| - \| - \|")
 
     def test_soak_fails_on_the_archived_exited_process_handle_counts(self) -> None:
-        # docs/phase2-step2a-report.md: moon 137 -> 0 was a dead process reported as "no leak".
-        counts = {os.getpid(): iter((627, 550, 600, 600)), 3200: iter((137, 0))}
-        soak = self._run_all_gates(handle_count=lambda pid: next(counts[pid]))["handle_soak"]
+        # Commit 79fc03a archived moon's handles as "137 -> 0" and passed.
+        reads = grows_by(-30.0, start=137.0)
+        soak = self._run_all_gates(
+            handle_count=lambda pid: max(0, int(reads())) if pid == 3200 else 627
+        )["handle_soak"]
         self.assertFalse(soak["passed"], soak)
-        self.assertIn("zero handle count (process had exited): moon_after", soak["summary"])
+        self.assertIn("INVALID: moon process had exited (pid 3200)", soak["summary"])
+
+    def test_soak_fails_on_a_leak_in_any_adapter_and_on_unmeasured_vram(self) -> None:
+        for name, pid in (("sun", 3100), ("moon", 3200)):
+            read = grows_by(20.0)
+            soak = self._run_all_gates(private_mb=lambda p: read() if p == pid else 200.0)["handle_soak"]
+            self.assertFalse(soak["passed"], soak)
+            self.assertIn(f"{name} private memory grew by 80.0 MB", soak["summary"])
+        soak = self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("moon VRAM not measured", soak["summary"])
+
+    def test_kill_gate_times_the_recovery_up_to_the_sealed_frame(self) -> None:
+        kill = self._run_all_gates(frames_before_death=3)["watchdog_kill"]
+        self.assertTrue(kill["passed"], kill)
+        self.assertEqual(kill["metrics"]["frames_until_sealed"], 4)
+        self.assertEqual(kill["metrics"]["killed_pids"], [3200])
+
+    def test_phase1_multiple_is_only_reported_at_the_baseline_resolution(self) -> None:
+        self.assertIn("vs Phase 1 38.707 ms", self._run_all_gates()["benchmark"]["summary"])
+        bench = self._run_all_gates(size=(1280, 720))["benchmark"]
+        self.assertTrue(bench["passed"], bench)
+        self.assertIsNone(bench["metrics"]["speedup_vs_phase1"])
+        self.assertIn("not comparable at 1280x720", bench["summary"])
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and os.environ.get("DISPLAY"), "needs Linux with an X display"
+)
+class MoonMemoryTests(unittest.TestCase):
+    """The real moon.py must not leak: it drives rendering itself, so no engine loop cleans up after it.
+
+    Without the clean-up these 600 frames grow it by about 70 MB (skipped frames: 2.7 MB), with it by 0.
+    """
+
+    SETTLE_FRAMES = 100
+    FRAMES = 600
+    MAX_GROWTH_MB = 1.5
+
+    def _run_moon(self, argv: list[str], extra_env: dict[str, str], serve: Any) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(30.0)
+            port = str(listener.getsockname()[1])
+            env = {k: v for k, v in os.environ.items() if not k.startswith("RELAY_")}
+            env |= {"LP_NUM_THREADS": "1", "RELAY_HOST": "127.0.0.1", "RELAY_PORT": port, **extra_env}
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "moon.py"), port, *argv, "--width", "96", "--height", "54"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                conn, _ = listener.accept()
+                with conn:
+                    request_frame = serve(conn)
+                    self._assert_bounded(proc.pid, request_frame)
+            finally:
+                proc.kill()
+                proc.wait()
+
+    def _assert_bounded(self, pid: int, request_frame: Any) -> None:
+        from tools._process_metrics import process_private_bytes
+
+        used: list[int] = []
+        frame_id = 0
+        for frames in (self.SETTLE_FRAMES, self.FRAMES):
+            for frame_id in range(frame_id + 1, frame_id + 1 + frames):
+                t = frame_id / 60.0
+                # Alternate both sides of the doorway, as a session shows both.
+                view = Player(z=4.3, yaw=0.6 * math.sin(2.0 * t)).view(frame_id % 2)
+                request_frame(frame_id, t, view)
+            used.append(process_private_bytes(pid))
+        growth_mb = (used[1] - used[0]) / 2**20
+        self.assertLess(growth_mb, self.MAX_GROWTH_MB, f"moon.py grew by {growth_mb:.1f} MB in {self.FRAMES} frames")
+
+    def _check_v02(self, **request: Any) -> None:
+        from relay.session.supervision import SocketBuffer
+        from relay.transport.framing import FrameChannel
+        from tools.relay_conformance import _request_frame
+
+        def _serve(conn: socket.socket) -> Any:
+            conn.setblocking(False)
+            channel = FrameChannel(SocketBuffer(conn))
+            hello, _ = channel.recv_frame(timeout_s=10.0)
+            self.assertEqual(hello["type"], "hello")
+            channel.send_frame(
+                {"type": "hello_ack", "accepted": True, "selected_transport": "cpu_rgb8_tcp"}
+            )
+            return lambda frame_id, t, view: _request_frame(
+                channel, frame_id, sim_time_s=t, **view, **request
+            )
+
+        self._run_moon([], {"RELAY_AUTH_TOKEN": "t"}, _serve)
+
+    def test_rendered_frames_do_not_leak(self) -> None:
+        self._check_v02()
+
+    def test_skipped_frames_do_not_leak(self) -> None:
+        self._check_v02(skip_render=True)
+
+    def test_v01_frames_do_not_leak(self) -> None:
+        def _serve(conn: socket.socket) -> Any:
+            stream = conn.makefile("rwb")
+            self.assertEqual(stream.readline(), b"moon token\n")
+
+            def _request(frame_id: int, t: float, view: dict[str, Any]) -> None:
+                stream.write((json.dumps({"id": frame_id, "t": t, **view}) + "\n").encode())
+                stream.flush()
+                size = int(stream.readline().split()[2])
+                self.assertEqual(len(stream.read(size)), size)
+
+            return _request
+
+        self._run_moon(["token"], {}, _serve)
 
 
 class ToolsAndComplianceTests(unittest.TestCase):
@@ -1255,6 +1378,7 @@ class ToolsAndComplianceTests(unittest.TestCase):
                     children=[SimpleNamespace(pid=1111), SimpleNamespace(pid=2222)]
                 )
                 self.peer_states = {0: "ACTIVE", 1: "ACTIVE"}
+                self.barcode_stats = {"checked_frames": 0, "tearing_frames": 0, "stale_frames": 0}
                 self.frames = 0
                 self.closed = False
                 created.append(self)
@@ -1264,6 +1388,7 @@ class ToolsAndComplianceTests(unittest.TestCase):
 
             def frame(self, _p: Any, _t: float) -> None:
                 self.frames += 1
+                self.barcode_stats["checked_frames"] += 1
                 if terminated_pids:
                     self.peer_states[1] = "SEALED_FALLBACK"
 
@@ -1283,21 +1408,18 @@ class ToolsAndComplianceTests(unittest.TestCase):
             handle_queries.append(int(pid))
             return 100
 
-        def _fake_term(pid: int) -> None:
-            terminated_pids.append(int(pid))
-
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
-            with (
-                mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=_fake_handles),
-                mock.patch.object(verify_mod, "_terminate_process_win32", side_effect=_fake_term),
+            with fake_process_metrics(
+                verify_mod, handle_count=_fake_handles, terminated_pids=terminated_pids
             ):
                 soak_res = verify_mod._run_gate_handle_soak(stub_relay, args, out_dir)
                 kill_res = verify_mod._run_gate_watchdog_kill(stub_relay, args, out_dir)
 
         self.assertTrue(soak_res["passed"], soak_res)
         self.assertTrue(kill_res["passed"], kill_res)
-        self.assertIn(2222, handle_queries)
+        # Every adapter is measured, not only the one under test.
+        self.assertLessEqual({1111, 2222}, set(handle_queries))
         self.assertEqual(terminated_pids, [2222])
         self.assertTrue(all(s.closed for s in created))
 
