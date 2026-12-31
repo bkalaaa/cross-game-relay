@@ -1064,7 +1064,8 @@ class Session:
                     raise TimeoutError(f"Timed out waiting for frame {self.serial} from adapters")
                 events = sel.select(timeout=min(0.05 if active_gpu_rems else 0.25, rem))
                 if not events:
-                    dead = self.supervisor.check_alive()
+                    # A quarantined peer exits normally once its channel is closed.
+                    dead = self.supervisor.check_alive(ignore=self._quarantined_sides)
                     if dead is not None:
                         idx, rc = dead
                         if idx in gpu_pending and idx not in raw_frames:

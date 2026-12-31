@@ -10,6 +10,9 @@ negotiating ``gpu_win32_nt`` simultaneously under ``--transport gpu --compositor
      0 TDRs, SEALED_FALLBACK, handle delta <= 16).
   5. Multi-resolution throughput benchmark (default 640x360, 1280x720, 1920x1080) vs Phase 1
      RTX 3060 Ti baseline (38.707 ms p50) and Step 2A baseline (8.163 ms p50).
+
+After a GPU fallback the host keeps compositing a sealed doorway, so a gate can look healthy while
+one adapter renders nothing. Every gate therefore requires BOTH peers to still be ACTIVE (ADR-016).
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
@@ -37,6 +40,7 @@ PHASE1_RTX3060TI_BASELINE_P50_MS = 38.707
 STEP2A_RTX3060TI_BASELINE_P50_MS = 8.163
 MAX_HANDLE_DELTA = 16
 MAX_KILL_RECOVERY_MS = 500.0
+POST_KILL_FRAMES = 60
 PROCESS_TERMINATE = 0x0001
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SW_KEYWORDS = ("llvmpipe", "softpipe", "swrast", "swiftshader", "basic render", "warp", "gdi generic")
@@ -159,6 +163,33 @@ def _require_dual_gpu_transport(session: Any, gate_name: str) -> tuple[int, int]
     return sun_side, moon_side
 
 
+def _require_peers_active(session: Any, gate_name: str) -> None:
+    """Fail the gate if any adapter was quarantined off the GPU path during the session."""
+    states = {
+        str(cfg["id"]): session.peer_states.get(side, "UNKNOWN")
+        for side, cfg in enumerate(session.adapters)
+    }
+    if any(state != "ACTIVE" for state in states.values()):
+        detail = ", ".join(f"{aid}={state}" for aid, state in states.items())
+        raise RuntimeError(
+            f"[{gate_name}] Not every adapter stayed on the GPU path: {detail} "
+            f"(last watchdog error: {session.last_watchdog_error!r})"
+        )
+
+
+def _run_gate(spec: dict[str, Any], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one gate; an exception becomes a failure reported under the gate's planned id and name."""
+    try:
+        return fn()
+    except Exception as exc:
+        return {
+            "id": spec["id"],
+            "name": spec["name"],
+            "passed": False,
+            "summary": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def _adapters_with_windows_gpu_args(base_adapters: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copy adapter configs injecting declared Windows gpu_args for same-backend CPU parity."""
     copied: list[dict[str, Any]] = []
@@ -206,7 +237,12 @@ def _build_plan(args: argparse.Namespace, resolutions: list[tuple[int, int]]) ->
                 "id": "barcode",
                 "name": f"{args.barcode_frames}-frame dual-GPU barcode integrity sweep",
                 "frames": args.barcode_frames,
-                "thresholds": {"tearing_frames": 0, "stale_frames": 0, "bytes_rx_total": 0},
+                "thresholds": {
+                    "checked_frames": 2 * args.barcode_frames,
+                    "tearing_frames": 0,
+                    "stale_frames": 0,
+                    "bytes_rx_total": 0,
+                },
             },
             {
                 "id": "handle_soak",
@@ -222,6 +258,7 @@ def _build_plan(args: argparse.Namespace, resolutions: list[tuple[int, int]]) ->
                 "thresholds": {
                     "max_recovery_ms": MAX_KILL_RECOVERY_MS,
                     "expected_peer_state": "SEALED_FALLBACK",
+                    "expected_survivor_state": "ACTIVE",
                     "max_handle_delta": MAX_HANDLE_DELTA,
                 },
             },
@@ -317,6 +354,8 @@ def _run_gate_parity(
                     path = parity_dir / f"{label}_{tag}.png"
                     pg.image.save(surf, str(path))
                     saved[label] = path
+                if transport == "gpu":
+                    _require_peers_active(sess, "parity")
             finally:
                 sess.close()
         finally:
@@ -388,18 +427,24 @@ def _run_gate_barcode(
             out_dir=barcode_dir,
             renderer_kind=renderer_kind,
         )
+        _require_peers_active(sess, "barcode")
         bytes_rx = int(sess.last_metrics.get("bytes_rx_total", 0))
     finally:
         sess.close()
 
-    passed = bool(report["passed"]) and bytes_rx == 0
+    expected_checks = 2 * args.barcode_frames
+    passed = (
+        bool(report["passed"])
+        and int(report["checked_frames"]) == expected_checks
+        and bytes_rx == 0
+    )
     return {
         "id": "barcode",
         "name": f"{args.barcode_frames}-frame dual-GPU barcode integrity sweep",
         "passed": passed,
         "metrics": dict(report, bytes_rx_total=bytes_rx),
         "summary": (
-            f"checked={report['checked_frames']}, tearing={report['tearing_frames']}, "
+            f"checked={report['checked_frames']}/{expected_checks}, tearing={report['tearing_frames']}, "
             f"stale={report['stale_frames']}, bytes_rx={bytes_rx}"
         ),
     }
@@ -431,6 +476,7 @@ def _run_gate_handle_soak(
 
         for i in range(50):
             sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.15 * math.sin(i * 0.1), side=0), i / 60.0)
+        _require_peers_active(sess, "handle_soak:warmup")
 
         host_before = _get_process_handle_count(host_pid)
         sun_before = _get_process_handle_count(sun_pid)
@@ -440,6 +486,7 @@ def _run_gate_handle_soak(
             t = (50 + i) / 60.0
             yaw = 0.6 * math.sin(t * 2.0)
             sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=yaw, side=i % 2), t)
+        _require_peers_active(sess, "handle_soak")
 
         host_after = _get_process_handle_count(host_pid)
         sun_after = _get_process_handle_count(sun_pid)
@@ -492,6 +539,7 @@ def _run_gate_watchdog_kill(
     handles_before = 0
     recovery_ms = 0.0
     peer_state = ""
+    survivor_state = ""
     target_id = str(getattr(args, "kill_adapter", "sun"))
     sess = relay_mod.Session(
         width=width,
@@ -506,17 +554,24 @@ def _run_gate_watchdog_kill(
         sess.launch(godot=args.godot)
         sun_side, moon_side = _require_dual_gpu_transport(sess, "watchdog_kill")
         target_side = sun_side if target_id == "sun" else moon_side
+        survivor_side = moon_side if target_id == "sun" else sun_side
         target_pid = int(sess.supervisor.children[target_side].pid)
 
         for i in range(5):
             sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), i / 60.0)
+        # Killing an already sealed peer would prove nothing about recovery.
+        _require_peers_active(sess, "watchdog_kill:before_kill")
         handles_before = _get_process_handle_count(host_pid)
 
         _terminate_process_win32(target_pid)
         t0 = time.perf_counter_ns()
         sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), 6 / 60.0)
         recovery_ms = (time.perf_counter_ns() - t0) / 1e6
+        # The host must keep running with the dead peer sealed, not just survive one frame.
+        for i in range(POST_KILL_FRAMES):
+            sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), (7 + i) / 60.0)
         peer_state = sess.peer_states.get(target_side, "")
+        survivor_state = sess.peer_states.get(survivor_side, "")
     finally:
         sess.close()
 
@@ -525,6 +580,7 @@ def _run_gate_watchdog_kill(
     passed = (
         recovery_ms < MAX_KILL_RECOVERY_MS
         and peer_state == "SEALED_FALLBACK"
+        and survivor_state == "ACTIVE"
         and handle_delta <= MAX_HANDLE_DELTA
     )
     return {
@@ -535,13 +591,16 @@ def _run_gate_watchdog_kill(
             "kill_adapter": target_id,
             "recovery_ms": recovery_ms,
             "peer_state": peer_state,
+            "survivor_state": survivor_state,
+            "post_kill_frames": POST_KILL_FRAMES,
             "handles_before": handles_before,
             "handles_after": handles_after,
             "handle_delta": handle_delta,
         },
         "summary": (
             f"killed={target_id}, recovery={recovery_ms:.2f} ms (< {MAX_KILL_RECOVERY_MS:.0f} ms), "
-            f"peer_state={peer_state}, handle_delta={handle_delta}"
+            f"peer_state={peer_state}, survivor_state={survivor_state} "
+            f"after {POST_KILL_FRAMES} more frames, handle_delta={handle_delta}"
         ),
     }
 
@@ -643,6 +702,7 @@ def _run_gate_benchmark(
                         "notes": "step2b_dual_gpu_uncapped",
                     }
                 )
+            _require_peers_active(sess, f"benchmark:{res_label}")
         finally:
             sess.close()
 
@@ -786,22 +846,17 @@ def main(argv: list[str] | None = None) -> int:
     pg.init()
     gates: list[dict[str, Any]] = []
     try:
-        for fn in (
-            lambda: _run_gate_parity(relay_mod, args, primary_w, primary_h, args.out_dir),
-            lambda: _run_gate_barcode(relay_mod, args, primary_w, primary_h, args.out_dir, renderer_kind),
-            lambda: _run_gate_handle_soak(relay_mod, args, primary_w, primary_h, args.out_dir),
-            lambda: _run_gate_watchdog_kill(relay_mod, args, primary_w, primary_h, args.out_dir),
-            lambda: _run_gate_benchmark(relay_mod, args, resolutions, args.out_dir, provenance, renderer_kind),
-        ):
-            try:
-                res = fn()
-            except Exception as exc:
-                res = {
-                    "id": "error",
-                    "name": "Gate execution error",
-                    "passed": False,
-                    "summary": str(exc),
-                }
+        gate_fns: dict[str, Callable[[], dict[str, Any]]] = {
+            "parity": lambda: _run_gate_parity(relay_mod, args, primary_w, primary_h, args.out_dir),
+            "barcode": lambda: _run_gate_barcode(relay_mod, args, primary_w, primary_h, args.out_dir, renderer_kind),
+            "handle_soak": lambda: _run_gate_handle_soak(relay_mod, args, primary_w, primary_h, args.out_dir),
+            "watchdog_kill": lambda: _run_gate_watchdog_kill(relay_mod, args, primary_w, primary_h, args.out_dir),
+            "benchmark": lambda: _run_gate_benchmark(
+                relay_mod, args, resolutions, args.out_dir, provenance, renderer_kind
+            ),
+        }
+        for spec in plan["gates"]:
+            res = _run_gate(spec, gate_fns[spec["id"]])
             gates.append(res)
             tag = "PASS" if res["passed"] else "FAIL"
             print(f"[{tag}] {res['name']}: {res.get('summary', '')}")

@@ -244,6 +244,9 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 
 1. **Host-Allocated Ring Buffer:** The Relay Host MUST allocate all shared texture rings (`SLOT_COUNT = 3`) and export handles/FDs to each producer. Producers MUST NOT allocate and export disparate native swapchains/viewports directly.
 2. **One Producer Copy/Blit:** Each producer renders into its own internal render target and performs **1 VRAM-to-VRAM GPU copy/blit** into the assigned host-owned ring slot on the render thread.
+   - **Format:** Source and slot MUST belong to the same DXGI typeless family (`R8G8B8A8_TYPELESS`, `_UNORM`, `_UNORM_SRGB`); producers MUST reject anything else. Godot's D3D12 driver always creates RGBA8 render targets as `R8G8B8A8_TYPELESS` *(ADR-016)*.
+   - **Size:** The render target MUST be exactly the session `width`×`height` and MUST NOT depend on the OS window size (Windows can clamp a decorated window to the desktop; most likely the cause of the first 1080p failure).
+   - **Godot:** Render into a `SubViewport` (`UPDATE_ALWAYS`) that the root viewport samples every frame. The copy expects the source in the `SHADER_RESOURCE` layout (enhanced barriers) or the `PIXEL_SHADER_RESOURCE` state (legacy) and MUST return it there; an unsampled `SubViewport` texture ends the frame as `RENDER_TARGET`. The producer copy MUST use the barrier model Godot uses: enhanced when `OPTIONS12.EnhancedBarriersSupported`, otherwise legacy. The two MUST NOT be mixed on one texture.
 3. **Strict Adapter LUID / UUID Match:** Host MUST verify `adapter_luid` (Windows DXGI) or `device_uuid` (Linux Vulkan) matches the compositor GPU. On mismatch, emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
 4. **Contingency Policy:** `shm_staging` (PBO async readback) MUST NOT be built unless the Phase 2 Panda3D Windows GL interop spike (`GL_EXT_memory_object_win32` / `WGL_NV_DX_interop2`) fails on RTX 3060 Ti, and MUST NEVER be labeled zero-copy.
 
@@ -307,6 +310,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
    - Before queuing a compositor GPU wait on a producer's fence/semaphore, the host MUST verify readiness within a bounded watchdog (`frame_timeout_ms`).
    - Host MUST **NEVER** submit an unbounded GPU wait on a potentially dead producer (prevents Windows TDR / `DXGI_ERROR_DEVICE_REMOVED`).
    - On timeout or producer disconnect: host MUST **NEVER** reuse the in-flight slot. Transition slot to `QUARANTINED`, transition peer to `FAULTED` / `SEALED_FALLBACK`, drop any late replies where `frame_id < current_frame_id`, and tear down the peer's ring cleanly.
+   - A sealed peer's process is expected to exit. Host liveness checks MUST skip quarantined peers, and MUST still detect the death of any other peer.
 
 #### Ring Slot State Transition Table
 
@@ -328,6 +332,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
   - **p99 ≤ `6.0 / 255`**
   - **SSIM ≥ `0.995`**
   *(Any visual delta between Godot `gl_compatibility` and `forward_plus` MUST be documented separately, never conflated with interop bugs.)*
+- **Hardware Gate Validity:** The host keeps compositing after a GPU fallback, so metrics alone can look healthy with one adapter rendering nothing. Every dual-GPU gate MUST fail unless both peers are still `ACTIVE` in `Session.peer_states` after its measured frames (kill gate: both before the kill, the survivor after it) *(ADR-016)*.
 
 ---
 

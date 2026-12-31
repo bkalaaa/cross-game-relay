@@ -1,6 +1,7 @@
 extends SceneTree
 var peer = StreamPeerTCP.new()
 var camera = Camera3D.new()
+var scene_viewport: SubViewport = null
 var gems = []
 var spinning = []
 var score = 0
@@ -48,6 +49,17 @@ var barcode_top_rects: Array[ColorRect] = []
 var barcode_bot_rects: Array[ColorRect] = []
 var barcode_w = 0
 var barcode_h = 0
+# Root viewport settings that project.godot controls; the SubViewport must render with the same ones.
+const MIRRORED_VIEWPORT_PROPS = [
+    "msaa_2d", "msaa_3d", "screen_space_aa", "use_taa", "use_debanding",
+    "use_occlusion_culling", "mesh_lod_threshold", "scaling_3d_mode", "scaling_3d_scale",
+    "fsr_sharpness", "texture_mipmap_bias", "anisotropic_filtering_level",
+    "snap_2d_transforms_to_pixel", "snap_2d_vertices_to_pixel",
+    "canvas_item_default_texture_filter", "canvas_item_default_texture_repeat",
+    "positional_shadow_atlas_size", "positional_shadow_atlas_16_bits",
+    "positional_shadow_atlas_quad_0", "positional_shadow_atlas_quad_1",
+    "positional_shadow_atlas_quad_2", "positional_shadow_atlas_quad_3"
+]
 
 func box(pos, size, tint):
     var obj = MeshInstance3D.new()
@@ -216,6 +228,32 @@ func _tick_scene(cx: float, cy: float, cz: float, cyaw: float, t_sim: float, is_
             gem.visible = false
             score += 1
 
+func _create_scene_viewport() -> void:
+    # Render at exactly target size, independent of the OS window. Windows can clamp a decorated
+    # window to the desktop work area, which is most likely why a 1920x1080 source was once smaller
+    # than the ring slots.
+    scene_viewport = SubViewport.new()
+    for prop in MIRRORED_VIEWPORT_PROPS:
+        scene_viewport.set(prop, root.get(prop))
+    scene_viewport.use_hdr_2d = false # The wire contract is sRGB-encoded RGBA8 (LDR).
+    scene_viewport.size = Vector2i(target_width, target_height)
+    scene_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    root.add_child(scene_viewport)
+    scene_viewport.add_child(camera)
+    # 3D nodes live in root's World3D, which the SubViewport shares; do not render it twice.
+    root.disable_3d = true
+    # REQUIRED for GPU transport, not just a preview: copy_texture_and_signal() assumes the source
+    # was last used for sampling this frame: SHADER_RESOURCE layout (enhanced barriers) or
+    # PIXEL_SHADER_RESOURCE state (legacy), whichever barrier model Godot uses on this device.
+    # Without a consumer in the root viewport the SubViewport texture would end the frame as
+    # RENDER_TARGET.
+    var preview = TextureRect.new()
+    preview.texture = scene_viewport.get_texture()
+    preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+    preview.stretch_mode = TextureRect.STRETCH_SCALE
+    preview.set_anchors_preset(Control.PRESET_FULL_RECT)
+    root.add_child(preview)
+
 func _initialize():
     var positional = _parse_user_args()
     if OS.has_environment("RELAY_AUTH_TOKEN") and OS.get_environment("RELAY_AUTH_TOKEN") != "":
@@ -229,10 +267,6 @@ func _initialize():
         relay_port = int(env_port) if env_port != "" else cli_port
         if meta_out == "" and OS.has_environment("RELAY_META_OUT"):
             meta_out = OS.get_environment("RELAY_META_OUT")
-    if target_width != 640 or target_height != 360:
-        DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_RESIZE_DISABLED, false)
-        DisplayServer.window_set_size(Vector2i(target_width, target_height))
-        root.size = Vector2i(target_width, target_height)
     _write_metadata()
     if v02_mode:
         peer.connect_to_host(relay_host, relay_port)
@@ -241,7 +275,7 @@ func _initialize():
     RenderingServer.set_default_clear_color(Color("ffcc99"))
     camera.fov = 60
     camera.near = 0.025
-    root.add_child(camera)
+    _create_scene_viewport()
     var light = DirectionalLight3D.new()
     light.rotation_degrees = Vector3(-55, -35, 0)
     light.light_energy = 1.45
@@ -305,7 +339,7 @@ func _ensure_barcode_overlay() -> void:
     barcode_layer = CanvasLayer.new()
     barcode_layer.layer = 100
     barcode_layer.visible = false
-    root.add_child(barcode_layer)
+    scene_viewport.add_child(barcode_layer)
     barcode_w = target_width
     barcode_h = target_height
     if target_width < BARCODE_BITS * 8 or target_height < BARCODE_ROW_HEIGHT * 2:
@@ -703,7 +737,7 @@ func reply():
         var write_fence = gpu_next_write_fence
         gpu_next_write_fence += 2
 
-        var rd_tex_rid: RID = RenderingServer.texture_get_rd_texture(root.get_texture().get_rid())
+        var rd_tex_rid: RID = RenderingServer.texture_get_rd_texture(scene_viewport.get_texture().get_rid())
         var ok_gpu = false
         var used_rd_copy = false
         if gpu_use_experimental_rd_copy and slot_idx < gpu_slot_rd_rids.size() and gpu_slot_rd_rids[slot_idx].is_valid() and rd_tex_rid.is_valid():
@@ -801,11 +835,9 @@ func reply():
         ready_to_render = true
         return
 
-    var im=root.get_texture().get_image()
+    var im=scene_viewport.get_texture().get_image()
     var t_after_readback_us = Time.get_ticks_usec()
     var t_readback_us = t_after_readback_us - t_post_draw_us
-    if im.get_width() != target_width or im.get_height() != target_height:
-        im.resize(target_width, target_height, Image.INTERPOLATE_NEAREST)
     im.convert(Image.FORMAT_RGB8)
     var data=im.get_data()
     if v02_mode and req_debug_barcode:

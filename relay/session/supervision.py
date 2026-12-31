@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Collection
 
 
 # ---------------------------------------------------------------------------
@@ -170,9 +170,11 @@ class ProcessSupervisor:
         self.children.append(proc)
         return proc
 
-    def check_alive(self) -> tuple[int, int] | None:
-        """Return (index, returncode) if any child exited unexpectedly."""
+    def check_alive(self, ignore: Collection[int] = ()) -> tuple[int, int] | None:
+        """Return (index, returncode) of the first exited child whose index is not in `ignore`."""
         for idx, proc in enumerate(self.children):
+            if idx in ignore:
+                continue
             rc = proc.poll()
             if rc is not None:
                 return idx, rc

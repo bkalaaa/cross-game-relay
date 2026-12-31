@@ -97,7 +97,7 @@ jobs:
             $proc = Start-Process -FilePath $godotHeadless -ArgumentList $GodotArgs -Wait -PassThru -NoNewWindow
             return [int]$proc.ExitCode
           }
-          & ".\sun\gdext\build_win64.ps1" -GodotExe $godot
+          & ".\sun\gdext\build_win64.ps1" -GodotExe $godot -WarpTest
           $dll = Join-Path $PWD "sun\bin\relay_godot_interop.dll"
           if (-not (Test-Path $dll)) {
             throw "Expected GDExtension DLL not found at $dll"
