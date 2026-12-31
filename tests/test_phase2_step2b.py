@@ -151,8 +151,13 @@ class GdextStaticContractTests(unittest.TestCase):
             '"get_last_error"',
             "_win64_console.exe",
             "Start-Process",
+            '"--quit"',
         ):
             self.assertIn(token, wf_text, f"Missing test-windows.yml token: {token!r}")
+        self.assertNotIn('"--import"', wf_text)
+        ps1 = BUILD_PS1.read_text(encoding="utf-8")
+        self.assertIn("extension_list.cfg", ps1)
+        self.assertIn("res://relay_godot_interop.gdextension", ps1)
 
 
 class GenericGpuArgsTests(unittest.TestCase):

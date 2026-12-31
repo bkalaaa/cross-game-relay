@@ -102,10 +102,6 @@ jobs:
           if (-not (Test-Path $dll)) {
             throw "Expected GDExtension DLL not found at $dll"
           }
-          $importExit = Invoke-GodotHeadless @("--headless", "--path", "sun", "--import")
-          if ($importExit -ne 0) {
-            throw "Godot headless --import failed (exit=$importExit)"
-          }
           $checkScript = Join-Path $env:TEMP "check_relay_gdext.gd"
           @'
           extends SceneTree
@@ -126,7 +122,7 @@ jobs:
               inst = null
               quit(0)
           '@ | Set-Content -Path $checkScript -Encoding Ascii
-          $checkExit = Invoke-GodotHeadless @("--headless", "--path", "sun", "--script", $checkScript)
+          $checkExit = Invoke-GodotHeadless @("--headless", "--path", "sun", "--script", $checkScript, "--quit")
           if ($checkExit -ne 0) {
             throw "Godot headless ClassDB check failed for RelayD3D12Interop (exit=$checkExit)"
           }

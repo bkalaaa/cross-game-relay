@@ -130,6 +130,22 @@ if (-not (Test-Path $OutDll)) {
     throw "Compilation reported success but output DLL is missing: $OutDll"
 }
 
+$GodotMetaDir = Join-Path $SunDir ".godot"
+New-Item -ItemType Directory -Force -Path $GodotMetaDir | Out-Null
+$ExtListFile = Join-Path $GodotMetaDir "extension_list.cfg"
+$ExtEntry = "res://relay_godot_interop.gdextension"
+[string[]]$ExtLines = @()
+if (Test-Path $ExtListFile) {
+    $ExtLines = @(Get-Content -Path $ExtListFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+}
+if ($ExtLines -notcontains $ExtEntry) {
+    $ExtLines = @($ExtLines) + $ExtEntry
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $Content = ($ExtLines -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($ExtListFile, $Content, $Utf8NoBom)
+    Write-Host "[gdext] Registered $ExtEntry in $ExtListFile"
+}
+
 $SizeBytes = (Get-Item $OutDll).Length
 Write-Host "[gdext] PASS: Built $OutDll ($SizeBytes bytes)" -ForegroundColor Green
 exit 0
