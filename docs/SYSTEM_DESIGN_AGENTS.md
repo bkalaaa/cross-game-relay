@@ -227,6 +227,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 ```
 
 - **Required top-level fields:** `id` (unique string matching `hello.adapter_id`), `title` (HUD display string), `platforms` (non-empty subset of `["windows", "linux"]`), `command` (map containing command arrays for every OS listed in `platforms`; MUST NOT pass auth tokens in `argv` for `v0.2+`), and `capabilities` (composable trait object whose `platforms` MUST match top-level `platforms`).
+- **Optional GPU launch fields:** `gpu_args` (per-platform map of extra CLI args inserted before `"--"` when present, else appended, for `v0.2+` sessions with `--transport gpu|auto`) and `gpu_requires_file` (per-platform map of prerequisite file paths, relative to repo root or using `{root}`/`{adapter_dir}`; when missing on disk, `gpu_args` are skipped cleanly). Allows adapters to select GPU rendering backends without host-side engine branches (`INV-02`).
 - **Conformance gate:** `tools/relay_conformance.py` MUST validate `adapter.json` schema and confirm declared traits match live `hello.capabilities`.
 - **Backward compatibility:** Existing v0.1 reference worlds (`sun/` and `moon.py`, referenced by root [`adapters.json`](../adapters.json)) MUST remain supported. New adapters MUST use `adapters/<name>/adapter.json`.
 

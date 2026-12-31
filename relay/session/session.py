@@ -22,7 +22,7 @@ from relay.compositor.registry import (
     select_compositor,
 )
 from relay.portal.geometry import H, W, Player, count_aperture_pixels
-from relay.session.handshake import negotiate_hello, resolve_adapter_command
+from relay.session.handshake import apply_gpu_args, negotiate_hello, resolve_adapter_command
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.barcode import (
     MIN_BARCODE_HEIGHT,
@@ -289,6 +289,14 @@ class Session:
                         if self.out_dir is not None:
                             self.out_dir.mkdir(parents=True, exist_ok=True)
                             env["RELAY_META_OUT"] = str(self.out_dir / f"env_{config['id']}.json")
+                        cmd = apply_gpu_args(
+                            cmd,
+                            config,
+                            requested_transport=self.requested_transport,
+                            platform_name=self._platform_name,
+                            root_dir=_REPO_ROOT,
+                            template_vars=template_vars,
+                        )
                         self.supervisor.spawn(cmd + extra, adapter_id=config["id"], env=env)
 
                 deadline = time.monotonic() + connect_timeout_s

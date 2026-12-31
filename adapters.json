@@ -1,6 +1,8 @@
 [
   {"id":"sun","title":"SOL   /   GODOT","bottom_up":false,
-   "command":["{godot}","--path","{root}/sun","--audio-driver","Dummy","--position","0,0","--script","res://world.gd","--"]},
+   "command":["{godot}","--path","{root}/sun","--audio-driver","Dummy","--position","0,0","--script","res://world.gd","--"],
+   "gpu_args":{"windows":["--rendering-method","forward_plus","--rendering-driver","d3d12"]},
+   "gpu_requires_file":{"windows":"sun/bin/relay_godot_interop.dll"}},
   {"id":"moon","title":"LUNE   /   PANDA3D","bottom_up":true,
    "command":["{python}","{root}/moon.py"]}
 ]

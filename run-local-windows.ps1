@@ -26,12 +26,21 @@
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyPhase2
   Runs the 5-gate Phase 2 Step 2A RTX 3060 Ti verification runner (tools\verify_phase2_step2a_win32.py).
+.EXAMPLE
+  .\run-local-windows.ps1 -BuildGdext
+  Builds the Godot 4.8 D3D12 GDExtension DLL into sun\bin\relay_godot_interop.dll via MSVC.
+.EXAMPLE
+  .\run-local-windows.ps1 -VerifyPhase2B
+  Runs the 5-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
 #>
 param(
     [string]$GodotPath = "",
     [switch]$Play,
     [switch]$Bench,
     [switch]$VerifyPhase2,
+    [switch]$BuildGdext,
+    [switch]$VerifyPhase2B,
+    [string]$Resolutions = "640x360,1280x720,1920x1080",
     [ValidateSet("auto", "gpu", "cpu")]
     [string]$Compositor = "cpu",
     [string]$OutDir = "",
@@ -152,6 +161,24 @@ if ($VerifyPhase2) {
     $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-phase2-step2a" }
     Write-Host "[windows-local] Running Phase 2 Step 2A verification (${Width}x${Height}, out=$VerifyOutDir)..." -ForegroundColor Green
     & $PythonExe (Join-Path $RootDir "tools\verify_phase2_step2a_win32.py") --godot $GodotExe --width $Width --height $Height --out-dir $VerifyOutDir
+    exit $LASTEXITCODE
+}
+
+if ($BuildGdext) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    Write-Host "[windows-local] Building Step 2B Godot D3D12 GDExtension DLL..." -ForegroundColor Green
+    & (Join-Path $RootDir "sun\gdext\build_win64.ps1") -GodotExe $GodotExe
+    exit $LASTEXITCODE
+}
+
+if ($VerifyPhase2B) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
+    $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-phase2-step2b" }
+    Write-Host "[windows-local] Running Phase 2 Step 2B dual-GPU verification (resolutions=$Resolutions, out=$VerifyOutDir)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "tools\verify_phase2_step2b_win32.py") --godot $GodotExe --resolutions $Resolutions --out-dir $VerifyOutDir
     exit $LASTEXITCODE
 }
 

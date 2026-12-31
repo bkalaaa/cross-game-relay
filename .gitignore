@@ -12,3 +12,7 @@ lune.png
 *.csv
 .DS_Store
 Thumbs.db
+sun/bin/*.dll
+sun/bin/*.lib
+sun/bin/*.exp
+sun/bin/*.pdb

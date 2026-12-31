@@ -23,6 +23,31 @@ var handshake_done = false
 var req_debug_barcode = false
 var rx_buf := PackedByteArray()
 const MAX_CONTROL_MSG = 1048576
+const ERR_HANDLE_IMPORT = 2002
+const BARCODE_BITS = 16
+const BARCODE_ROW_HEIGHT = 8
+var gpu_interop = null
+var gpu_rd: RenderingDevice = null
+var gpu_capable = false
+var gpu_active = false
+var gpu_adapter_luid = ""
+var gpu_surface_id = ""
+var gpu_width = 0
+var gpu_height = 0
+var gpu_slot_ptrs := PackedInt64Array()
+var gpu_slot_rd_rids: Array[RID] = []
+var gpu_use_experimental_rd_copy = false
+var gpu_release_fences := {}
+var gpu_waited_fences := {}
+var gpu_next_write_fence = 1
+var req_surface_slot = -1
+var req_surface_id = ""
+var selected_transport = "cpu_rgb8_tcp"
+var barcode_layer: CanvasLayer = null
+var barcode_top_rects: Array[ColorRect] = []
+var barcode_bot_rects: Array[ColorRect] = []
+var barcode_w = 0
+var barcode_h = 0
 
 func box(pos, size, tint):
     var obj = MeshInstance3D.new()
@@ -262,6 +287,232 @@ func hello(token: String):
         return
     handshake_done = true
 
+func _parse_handle(val) -> int:
+    if val is int:
+        return int(val)
+    var s = str(val).strip_edges()
+    if s.begins_with("0x") or s.begins_with("0X"):
+        return s.hex_to_int()
+    return int(s)
+
+func _ensure_barcode_overlay() -> void:
+    if barcode_layer != null and barcode_w == target_width and barcode_h == target_height:
+        return
+    if barcode_layer != null:
+        barcode_layer.queue_free()
+        barcode_top_rects.clear()
+        barcode_bot_rects.clear()
+    barcode_layer = CanvasLayer.new()
+    barcode_layer.layer = 100
+    barcode_layer.visible = false
+    root.add_child(barcode_layer)
+    barcode_w = target_width
+    barcode_h = target_height
+    if target_width < BARCODE_BITS * 8 or target_height < BARCODE_ROW_HEIGHT * 2:
+        return
+    for bit_idx in range(BARCODE_BITS):
+        var x0 = int((bit_idx * target_width) / BARCODE_BITS)
+        var x1 = int(((bit_idx + 1) * target_width) / BARCODE_BITS)
+        var cw = max(1, x1 - x0)
+        var top_rect = ColorRect.new()
+        top_rect.position = Vector2(x0, 0)
+        top_rect.size = Vector2(cw, BARCODE_ROW_HEIGHT)
+        top_rect.color = Color(0, 0, 0, 1)
+        barcode_layer.add_child(top_rect)
+        barcode_top_rects.append(top_rect)
+        var bot_rect = ColorRect.new()
+        bot_rect.position = Vector2(x0, target_height - BARCODE_ROW_HEIGHT)
+        bot_rect.size = Vector2(cw, BARCODE_ROW_HEIGHT)
+        bot_rect.color = Color(0, 0, 0, 1)
+        barcode_layer.add_child(bot_rect)
+        barcode_bot_rects.append(bot_rect)
+
+func _update_barcode_overlay(frame_id: int, enabled: bool) -> void:
+    if not enabled:
+        if barcode_layer != null:
+            barcode_layer.visible = false
+        return
+    _ensure_barcode_overlay()
+    if barcode_top_rects.size() != BARCODE_BITS or barcode_bot_rects.size() != BARCODE_BITS:
+        barcode_layer.visible = false
+        return
+    var masked = frame_id & 0xFFFF
+    for bit_idx in range(BARCODE_BITS):
+        var bit = (masked >> (BARCODE_BITS - 1 - bit_idx)) & 1
+        var col = Color(1, 1, 1, 1) if bit != 0 else Color(0, 0, 0, 1)
+        barcode_top_rects[bit_idx].color = col
+        barcode_bot_rects[bit_idx].color = col
+    barcode_layer.visible = true
+
+func _try_init_gpu_interop() -> void:
+    gpu_capable = false
+    gpu_adapter_luid = ""
+    if not v02_mode:
+        return
+    if OS.get_name() != "Windows":
+        return
+    if OS.get_environment("RELAY_FORCE_CPU") == "1":
+        return
+    if not ClassDB.class_exists("RelayD3D12Interop"):
+        return
+    var rd = RenderingServer.get_rendering_device()
+    if rd == null:
+        return
+    if RenderingServer.get_current_rendering_driver_name().to_lower() != "d3d12":
+        return
+    var dev_ptr = int(rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_LOGICAL_DEVICE, RID(), 0))
+    var queue_ptr = int(rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_COMMAND_QUEUE, RID(), 0))
+    if dev_ptr == 0 or queue_ptr == 0:
+        return
+    var interop = ClassDB.instantiate("RelayD3D12Interop")
+    if interop == null:
+        return
+    if not bool(interop.call("init_from_device", dev_ptr, queue_ptr)):
+        push_warning("RelayD3D12Interop init_from_device failed: " + str(interop.call("get_last_error")))
+        return
+    var luid = str(interop.call("get_adapter_luid"))
+    if luid == "":
+        return
+    gpu_interop = interop
+    gpu_rd = rd
+    gpu_adapter_luid = luid
+    gpu_capable = true
+
+func _cleanup_gpu_ring() -> void:
+    if gpu_rd != null:
+        for rid in gpu_slot_rd_rids:
+            if rid.is_valid():
+                gpu_rd.free_rid(rid)
+    gpu_slot_rd_rids.clear()
+    gpu_slot_ptrs = PackedInt64Array()
+    if gpu_interop != null:
+        gpu_interop.call("close_ring")
+    gpu_active = false
+    gpu_surface_id = ""
+    gpu_width = 0
+    gpu_height = 0
+    gpu_use_experimental_rd_copy = false
+    gpu_release_fences.clear()
+    gpu_waited_fences.clear()
+    gpu_next_write_fence = 1
+    req_surface_slot = -1
+    req_surface_id = ""
+    if barcode_layer != null:
+        barcode_layer.visible = false
+
+func _handle_surface_init(msg: Dictionary) -> void:
+    var sid = str(msg.get("surface_id", ""))
+    _cleanup_gpu_ring()
+    if not gpu_capable or gpu_interop == null or gpu_rd == null:
+        _send_v02({
+            "type": "surface_ack",
+            "surface_id": sid,
+            "ok": false,
+            "error": "RelayD3D12Interop not initialized"
+        })
+        return
+    var w = int(msg.get("width", 0))
+    var h = int(msg.get("height", 0))
+    var raw_slots = msg.get("slots", [])
+    var sync_obj = msg.get("sync", {})
+    if w <= 0 or h <= 0 or not (raw_slots is Array) or raw_slots.is_empty() or not (sync_obj is Dictionary):
+        _send_v02({
+            "type": "surface_ack",
+            "surface_id": sid,
+            "ok": false,
+            "error": "Invalid surface_init descriptor"
+        })
+        return
+    var slot_handles := PackedInt64Array()
+    slot_handles.resize(raw_slots.size())
+    for i in range(raw_slots.size()):
+        var entry = raw_slots[i]
+        if not (entry is Dictionary) or not entry.has("handle"):
+            _send_v02({
+                "type": "surface_ack",
+                "surface_id": sid,
+                "ok": false,
+                "error": "Missing handle in surface_init slot %d" % i
+            })
+            return
+        slot_handles[i] = _parse_handle(entry["handle"])
+    var fence_handle = _parse_handle(sync_obj.get("fence_handle", 0))
+    var ptrs: PackedInt64Array = gpu_interop.call("open_shared_ring", slot_handles, fence_handle)
+    if ptrs.size() != slot_handles.size() or ptrs.size() == 0:
+        _send_v02({
+            "type": "surface_ack",
+            "surface_id": sid,
+            "ok": false,
+            "error": str(gpu_interop.call("get_last_error"))
+        })
+        return
+
+    gpu_slot_ptrs = ptrs
+    # Primary path uses direct copy_texture_and_signal() on ID3D12CommandQueue to guarantee
+    # strict submit-before-commit ordering (Section 4.4.1). Optional rd.texture_copy() is
+    # gated behind RELAY_GODOT_EXPERIMENTAL_RD_COPY=1 because global RenderingDevice defers
+    # render-graph copies until the next submission.
+    gpu_use_experimental_rd_copy = (OS.get_environment("RELAY_GODOT_EXPERIMENTAL_RD_COPY") == "1")
+    if gpu_use_experimental_rd_copy:
+        var usage = RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+        var created_rids: Array[RID] = []
+        var wrap_ok = true
+        for i in range(ptrs.size()):
+            var rid: RID = gpu_rd.texture_create_from_extension(
+                RenderingDevice.TEXTURE_TYPE_2D,
+                RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM,
+                RenderingDevice.TEXTURE_SAMPLES_1,
+                usage,
+                ptrs[i],
+                w,
+                h,
+                1,
+                1
+            )
+            if not rid.is_valid():
+                wrap_ok = false
+                break
+            created_rids.append(rid)
+        if wrap_ok:
+            gpu_slot_rd_rids = created_rids
+        else:
+            for r in created_rids:
+                if r.is_valid():
+                    gpu_rd.free_rid(r)
+            gpu_slot_rd_rids.clear()
+            gpu_use_experimental_rd_copy = false
+
+    gpu_surface_id = sid
+    gpu_width = w
+    gpu_height = h
+    gpu_release_fences = {}
+    gpu_waited_fences = {}
+    gpu_next_write_fence = 1
+    gpu_active = true
+    _send_v02({"type": "surface_ack", "surface_id": sid, "ok": true})
+
+func _handle_slot_release(msg: Dictionary) -> void:
+    if not gpu_active:
+        return
+    if msg.has("surface_id") and str(msg["surface_id"]) != gpu_surface_id:
+        return
+    var slot = int(msg.get("slot", -1))
+    if slot < 0:
+        return
+    var rel_val = int(msg.get("release_fence_value", msg.get("fence_value", 0)))
+    if rel_val > int(gpu_release_fences.get(slot, 0)):
+        gpu_release_fences[slot] = rel_val
+
+func _handle_surface_teardown(msg: Dictionary) -> void:
+    if msg.has("surface_id") and gpu_surface_id != "" and str(msg["surface_id"]) != gpu_surface_id:
+        return
+    _cleanup_gpu_ring()
+
+func _finalize() -> void:
+    _cleanup_gpu_ring()
+    gpu_interop = null
+    gpu_rd = null
+
 func hello_v02():
     var t_connect_start = Time.get_ticks_msec()
     while peer.get_status() == StreamPeerTCP.STATUS_CONNECTING:
@@ -274,7 +525,10 @@ func hello_v02():
         quit(1)
         return
     peer.set_no_delay(true)
+    _try_init_gpu_interop()
     var ver = Engine.get_version_info()
+    var transports = ["gpu_win32_nt", "cpu_rgb8_tcp"] if gpu_capable else ["cpu_rgb8_tcp"]
+    var sync_kinds = ["d3d12_fence"] if gpu_capable else []
     var hello_msg = {
         "type": "hello",
         "protocol_version": "0.2.0",
@@ -286,8 +540,8 @@ func hello_v02():
             "version": "%d.%d.%d" % [ver.major, ver.minor, ver.patch]
         },
         "capabilities": {
-            "transports": ["cpu_rgb8_tcp"],
-            "sync_kinds": [],
+            "transports": transports,
+            "sync_kinds": sync_kinds,
             "origin": "top_left",
             "colorspace": "srgb_encoded_unorm",
             "depth_plane": false,
@@ -299,6 +553,8 @@ func hello_v02():
         },
         "theme": {"title": "SOL   /   GODOT"}
     }
+    if gpu_capable and gpu_adapter_luid != "":
+        hello_msg["adapter_luid"] = gpu_adapter_luid
     if not _send_v02(hello_msg):
         quit(1)
         return
@@ -320,11 +576,15 @@ func hello_v02():
     if not bool(ack.get("accepted", false)):
         quit(1)
         return
+    selected_transport = str(ack.get("selected_transport", "cpu_rgb8_tcp"))
+    if selected_transport != "gpu_win32_nt":
+        gpu_active = false
     handshake_done = true
 
 func _process(_dt):
     peer.poll()
     if peer.get_status() in [StreamPeerTCP.STATUS_NONE, StreamPeerTCP.STATUS_ERROR]:
+        _cleanup_gpu_ring()
         quit()
         return false
     if not handshake_done or not ready_to_render:
@@ -343,10 +603,21 @@ func _process(_dt):
                     "monotonic_ms": int(Time.get_ticks_msec())
                 }
                 if not _send_v02(hb_ack):
+                    _cleanup_gpu_ring()
                     quit()
                     return false
                 continue
+            if mtype == "surface_init":
+                _handle_surface_init(msg)
+                continue
+            if mtype == "slot_release":
+                _handle_slot_release(msg)
+                continue
+            if mtype == "surface_teardown":
+                _handle_surface_teardown(msg)
+                continue
             if mtype == "shutdown":
+                _cleanup_gpu_ring()
                 quit()
                 return false
             if mtype != "frame_req":
@@ -355,6 +626,8 @@ func _process(_dt):
             serial = int(msg.get("frame_id", 0))
             req_telemetry = bool(msg.get("telemetry", false))
             req_debug_barcode = bool(msg.get("debug_barcode", false))
+            req_surface_slot = int(msg["surface_slot"]) if msg.has("surface_slot") else -1
+            req_surface_id = str(msg.get("surface_id", ""))
             var cam = msg.get("camera", {})
             var cx = float(cam.get("x", 0.0))
             var cy = float(cam.get("y", 1.6))
@@ -366,6 +639,9 @@ func _process(_dt):
             var skip_render = bool(msg.get("skip_render", false))
             _tick_scene(cx, cy, cz, cyaw, t_sim, is_active, cpitch)
             if skip_render:
+                req_surface_slot = -1
+                if barcode_layer != null:
+                    barcode_layer.visible = false
                 var skip_resp = {
                     "type": "frame_resp",
                     "frame_id": serial,
@@ -375,9 +651,14 @@ func _process(_dt):
                     "inline_planes": []
                 }
                 if not _send_v02(skip_resp):
+                    _cleanup_gpu_ring()
                     quit()
                     return false
                 continue
+            if gpu_active and req_surface_slot >= 0:
+                _update_barcode_overlay(serial, req_debug_barcode)
+            elif barcode_layer != null:
+                barcode_layer.visible = false
             ready_to_render = false
             RenderingServer.frame_post_draw.connect(reply, CONNECT_ONE_SHOT)
             return false
@@ -399,6 +680,7 @@ func _process(_dt):
     serial=int(req.id)
     req_telemetry = bool(req.get("telemetry", false))
     req_debug_barcode = false
+    req_surface_slot = -1
     _tick_scene(float(req.x), 1.6, float(req.z), float(req.yaw), float(req.t), bool(req.active), float(req.get("pitch", 0.0)))
     ready_to_render=false
     RenderingServer.frame_post_draw.connect(reply,CONNECT_ONE_SHOT)
@@ -407,6 +689,118 @@ func _process(_dt):
 func reply():
     var t_post_draw_us = Time.get_ticks_usec()
     var t_render_us = t_post_draw_us - t_req_start_us
+    if v02_mode and gpu_active and req_surface_slot >= 0 and gpu_interop != null and gpu_rd != null:
+        var t_copy_start_us = Time.get_ticks_usec()
+        var slot_idx = req_surface_slot
+        req_surface_slot = -1
+        var pending_rel = int(gpu_release_fences.get(slot_idx, 0))
+        var wait_val = pending_rel if pending_rel > int(gpu_waited_fences.get(slot_idx, 0)) else 0
+        if gpu_next_write_fence <= pending_rel:
+            var next_odd = pending_rel + 1
+            if next_odd % 2 == 0:
+                next_odd += 1
+            gpu_next_write_fence = next_odd
+        var write_fence = gpu_next_write_fence
+        gpu_next_write_fence += 2
+
+        var rd_tex_rid: RID = RenderingServer.texture_get_rd_texture(root.get_texture().get_rid())
+        var ok_gpu = false
+        var used_rd_copy = false
+        if gpu_use_experimental_rd_copy and slot_idx < gpu_slot_rd_rids.size() and gpu_slot_rd_rids[slot_idx].is_valid() and rd_tex_rid.is_valid():
+            var src_fmt = gpu_rd.texture_get_format(rd_tex_rid)
+            var fmt_ok = (
+                src_fmt != null
+                and (
+                    src_fmt.format == RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+                    or src_fmt.format == RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB
+                )
+                and int(src_fmt.width) == gpu_width
+                and int(src_fmt.height) == gpu_height
+            )
+            if fmt_ok:
+                if wait_val > 0:
+                    if not bool(gpu_interop.call("wait_fence", wait_val)):
+                        _send_v02({
+                            "type": "error",
+                            "code": ERR_HANDLE_IMPORT,
+                            "fatal": false,
+                            "detail": str(gpu_interop.call("get_last_error")),
+                            "frame_id": int(serial)
+                        })
+                        ready_to_render = true
+                        return
+                    gpu_waited_fences[slot_idx] = wait_val
+                    wait_val = 0
+                var copy_err = gpu_rd.texture_copy(
+                    rd_tex_rid,
+                    gpu_slot_rd_rids[slot_idx],
+                    Vector3.ZERO,
+                    Vector3.ZERO,
+                    Vector3(gpu_width, gpu_height, 1),
+                    0,
+                    0,
+                    0,
+                    0
+                )
+                if copy_err == OK:
+                    used_rd_copy = true
+                    ok_gpu = bool(gpu_interop.call("signal_fence", write_fence))
+
+        if not used_rd_copy:
+            var src_res_ptr = int(gpu_rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_TEXTURE, rd_tex_rid, 0))
+            ok_gpu = bool(gpu_interop.call(
+                "copy_texture_and_signal",
+                src_res_ptr,
+                slot_idx,
+                gpu_width,
+                gpu_height,
+                write_fence,
+                wait_val
+            ))
+            if ok_gpu and wait_val > 0:
+                gpu_waited_fences[slot_idx] = wait_val
+
+        if not ok_gpu:
+            _send_v02({
+                "type": "error",
+                "code": ERR_HANDLE_IMPORT,
+                "fatal": false,
+                "detail": str(gpu_interop.call("get_last_error")),
+                "frame_id": int(serial)
+            })
+            ready_to_render = true
+            return
+
+        var t_copy_us = Time.get_ticks_usec() - t_copy_start_us
+        var gpu_resp = {
+            "type": "frame_resp",
+            "frame_id": int(serial),
+            "status": "ok",
+            "transport": "gpu_win32_nt",
+            "surface_id": gpu_surface_id,
+            "surface_slot": int(slot_idx),
+            "fence_value": int(write_fence),
+            "hud_kv": {"score": int(score)},
+            "events": [],
+        }
+        if req_telemetry:
+            gpu_resp["telemetry"] = {
+                "render_us": int(t_render_us),
+                "readback_us": 0,
+                "convert_us": int(t_copy_us),
+                "ipc_send_us": int(last_ipc_send_us)
+            }
+        # GPU submit + Queue::Signal(shared_fence, write_fence) executed strictly above.
+        var t_gpu_send_start_us = Time.get_ticks_usec()
+        var ok_gpu_send = _send_v02(gpu_resp)
+        last_ipc_send_us = Time.get_ticks_usec() - t_gpu_send_start_us
+        if not ok_gpu_send:
+            _cleanup_gpu_ring()
+            quit()
+            return
+        ready_to_render = true
+        return
+
     var im=root.get_texture().get_image()
     var t_after_readback_us = Time.get_ticks_usec()
     var t_readback_us = t_after_readback_us - t_post_draw_us

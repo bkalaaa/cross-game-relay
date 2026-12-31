@@ -343,3 +343,64 @@ def resolve_adapter_command(
         fmt_vars.update(template_vars)
 
     return [part.format_map(fmt_vars) for part in cmd_parts]
+
+
+def apply_gpu_args(
+    cmd: list[str],
+    config: dict[str, Any],
+    *,
+    requested_transport: str,
+    platform_name: str | None = None,
+    root_dir: Path | None = None,
+    template_vars: dict[str, Any] | None = None,
+) -> list[str]:
+    """Insert adapter-declared gpu_args when GPU transport is requested and prerequisites exist.
+
+    Reads optional ``gpu_args`` and ``gpu_requires_file`` mappings from the adapter
+    manifest so adapters can declare backend launch flags without host-side engine
+    branches (INV-02). Arguments are inserted before ``--`` when present, else appended.
+    """
+    if requested_transport not in ("gpu", "auto"):
+        return list(cmd)
+    raw_plat = normalize_platform_name(platform_name)
+    plat = "windows" if raw_plat in ("windows", "win32") else raw_plat
+    if plat != "windows":
+        return list(cmd)
+
+    gpu_args_map = config.get("gpu_args")
+    if not isinstance(gpu_args_map, dict):
+        return list(cmd)
+    extra_args = gpu_args_map.get(plat)
+    if not isinstance(extra_args, list) or not extra_args:
+        return list(cmd)
+    if not all(isinstance(a, str) and a for a in extra_args):
+        return list(cmd)
+
+    req_file_map = config.get("gpu_requires_file")
+    if isinstance(req_file_map, dict):
+        raw_req = req_file_map.get(plat)
+        if raw_req is not None:
+            if not isinstance(raw_req, str) or not raw_req.strip():
+                return list(cmd)
+            fmt_vars: dict[str, Any] = {}
+            if root_dir is not None:
+                fmt_vars["root"] = str(root_dir)
+            if "_adapter_dir" in config:
+                fmt_vars["adapter_dir"] = str(config["_adapter_dir"])
+            elif "adapter_dir" in config:
+                fmt_vars["adapter_dir"] = str(config["adapter_dir"])
+            if template_vars:
+                fmt_vars.update(template_vars)
+            formatted = raw_req.format_map(fmt_vars) if fmt_vars else raw_req
+            req_path = Path(formatted)
+            if not req_path.is_absolute() and root_dir is not None:
+                req_path = Path(root_dir) / req_path
+            if not req_path.is_file():
+                return list(cmd)
+
+    out = list(cmd)
+    if "--" in out:
+        sep_idx = out.index("--")
+        return out[:sep_idx] + [str(a) for a in extra_args] + out[sep_idx:]
+    return out + [str(a) for a in extra_args]
+
