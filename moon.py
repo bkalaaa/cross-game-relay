@@ -22,8 +22,9 @@ MAX_CONTROL_MSG = 1_048_576
 _HDR_STRUCT = struct.Struct("<I")
 NEAR_M = 0.025
 FAR_M = 200.0
-# Test variant of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Section 5.4.
+# Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 FOREGROUND_PILLAR = "foreground_pillar"
+EXIT_WALL = "exit_wall"
 
 REQUIRED_WIN32_GL_INTEROP_EXTS = (
     "GL_EXT_memory_object",
@@ -509,11 +510,35 @@ framebuffer-srgb false""",
             part.reparentTo(ring)
         rings.append(ring)
     gems = [box(x, 1, 6 + abs(x), 0.48, 0.48, 0.48, "ffac41") for x in (-1.8, 0, 1.8)]
-    scene_variant = os.environ.get("RELAY_SCENE_VARIANT", "") if v02_mode else ""
-    if scene_variant == FOREGROUND_PILLAR:
-        box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d")
-    else:
-        scene_variant = ""
+
+    def _add_sky(color: tuple[float, float, float]) -> None:
+        """Add a sky: a small box around the camera, drawn first and without depth."""
+        sky = cube.copyTo(app.camera)
+        sky.setScale(2)
+        sky.setPos(-1, -1, -1)
+        sky.setTextureOff(1)
+        sky.setColor(*color, 1)
+        sky.setLightOff()
+        sky.setTwoSided(True)
+        sky.setBin("background", 0)
+        sky.setDepthTest(False)
+        sky.setDepthWrite(False)
+        # The box stands between the camera and the doorway, so the exit clip plane would remove it.
+        sky.setClipPlaneOff()
+
+    known_variants: list[str] = []
+    for variant in os.environ.get("RELAY_SCENE_VARIANT", "").split("+") if v02_mode else ():
+        if variant == FOREGROUND_PILLAR:
+            box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d")
+        elif variant == EXIT_WALL:
+            box(0, 1.8, -0.8, 6, 3.6, 0.1, "ff00ff").setLightOff()
+            box(-0.9, 1.0, 0.06, 1, 1, 0.1, "ffff00").setLightOff()
+            box(0, 16, 35, 12, 10, 1, "00ffff").setLightOff()
+            _add_sky((0, 0, 1))
+        else:
+            continue
+        known_variants.append(variant)
+    scene_variant = "+".join(known_variants)
 
     def _tick_scene(
         x: float, z: float, yaw: float, t: float, active: bool, score: int, pitch: float = 0.0

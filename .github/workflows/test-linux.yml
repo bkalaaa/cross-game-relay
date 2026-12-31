@@ -35,6 +35,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             xvfb \
             mesa-utils \
+            mesa-vulkan-drivers \
             libgl1 \
             libglx-mesa0 \
             libegl1 \
@@ -146,8 +147,33 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" \
             python -m unittest tests/test_phase3_occlusion.py -v
 
+      - name: Run Phase 3 exit clipping & skybox tests (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            python -m unittest tests/test_phase3_exit_clip.py -v
+
       - name: Run Phase 4A Protocol v1.0 conformance tests
         run: python -m unittest tests/test_phase4a_conformance.py -v
+
+      - name: Require verified conformance (SDK template, LH mock, reference worlds) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          for manifest in sdk/adapter_template/adapter.json tests/mock_lh_adapter.json; do
+            python tools/relay_conformance.py --manifest "$manifest" --checks all --require-verified
+          done
+          # The reference worlds have no RGB axis markers, so only the depth and clip checks run.
+          for world in sun moon; do
+            xvfb-run -a -s "-screen 0 1280x720x24" \
+              python tools/relay_conformance.py --manifest adapters.json --id "$world" \
+              --var root="$PWD" --var godot="$GODOT" --checks depth_plane,exit_clip --require-verified
+          done
 
       - name: Run Phase 4B three-world portal graph tests
         run: python -m unittest tests/test_phase4b_three_world.py -v

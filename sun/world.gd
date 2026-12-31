@@ -49,9 +49,13 @@ var barcode_top_rects: Array[ColorRect] = []
 var barcode_bot_rects: Array[ColorRect] = []
 var barcode_w = 0
 var barcode_h = 0
-# Test variant of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Section 5.4.
+# Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 const FOREGROUND_PILLAR = "foreground_pillar"
+const EXIT_WALL = "exit_wall"
 var scene_variant = ""
+# RenderingServer call that gives a camera its own projection matrix. Camera3D has no such property.
+const SET_PROJECTIONS = "camera_set_xr_projections"
+var clip_active = false
 # Depth pass, created only in sessions that use depth. depth_view renders the scene again and
 # writes linear depth; depth_out packs it into bytes. Godot cannot read a depth buffer back directly.
 const DEPTH_QUAD_LAYER = 1 << 19
@@ -311,6 +315,62 @@ func _create_scene_viewport() -> void:
     preview.set_anchors_preset(Control.PRESET_FULL_RECT)
     root.add_child(preview)
 
+func _unlit(tint: Color) -> StandardMaterial3D:
+    var mat = StandardMaterial3D.new()
+    mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    mat.albedo_color = tint
+    return mat
+
+func _add_scene_variants(env: Environment) -> void:
+    var has = []
+    for variant in OS.get_environment("RELAY_SCENE_VARIANT").split("+", false):
+        if variant == FOREGROUND_PILLAR:
+            box(Vector3(0.7, 1.3, 2.0), Vector3(0.4, 2.6, 0.4), "2f9e8f")
+        elif variant == EXIT_WALL:
+            box(Vector3(0, 1.8, -0.8), Vector3(6, 3.6, 0.1), "ff00ff").material_override = _unlit(Color.MAGENTA)
+            box(Vector3(-0.9, 1.0, 0.06), Vector3(1, 1, 0.1), "ffff00").material_override = _unlit(Color.YELLOW)
+            box(Vector3(0, 16, 35), Vector3(12, 10, 1), "00ffff").material_override = _unlit(Color.CYAN)
+            # A real sky, which the engine draws apart from the scene's objects. It stays black if the
+            # material gets its shader after it was assigned to the sky.
+            var sky_material = ShaderMaterial.new()
+            sky_material.shader = Shader.new()
+            sky_material.shader.code = "shader_type sky; void sky() { COLOR = vec3(0.0, 0.0, 1.0); }"
+            env.sky = Sky.new()
+            env.sky.sky_material = sky_material
+            env.background_mode = Environment.BG_SKY
+            env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED # Keeps the lighting as it is.
+        else:
+            continue
+        has.append(variant)
+    scene_variant = "+".join(has)
+
+func _apply_oblique_clip(plane) -> void:
+    # Oblique near-plane clipping (docs/SYSTEM_DESIGN_AGENTS.md Section 5.2). The hardware clips every
+    # object, whatever its material, and the engine culls what lies behind the plane. The sky and the
+    # background are drawn without depth, so they stay. Relay's view space is Godot's, and Projection
+    # follows the OpenGL convention in every renderer.
+    #
+    # Godot also derives near and far distances from this matrix, for clustered omni and spot lights,
+    # shadow splits, fog and screen-space effects. This world has none of them. One that does must check
+    # them, or discard in its shaders instead ("shader_discard").
+    var rid = camera.get_camera_rid()
+    if plane == null:
+        if clip_active:
+            # Back to the projection that the Camera3D itself had set.
+            RenderingServer.camera_set_perspective(rid, camera.fov, camera.near, camera.far)
+            clip_active = false
+        return
+    var c = Vector4(plane[0], plane[1], plane[2], plane[3])
+    var m: Projection = camera.get_camera_projection()
+    var far_corner = m.inverse() * Vector4(signf(c.x), signf(c.y), 1.0, 1.0)
+    var row = c * (2.0 / c.dot(far_corner)) - Vector4(0.0, 0.0, -1.0, 0.0)
+    for i in range(4):
+        var column = m[i]
+        column.z = row[i]
+        m[i] = column
+    RenderingServer.call(SET_PROJECTIONS, rid, [m])
+    clip_active = true
+
 func _projection() -> Dictionary:
     # What the camera really uses; the host compares it with what it asked for.
     return {"near_m": camera.near, "far_m": camera.far}
@@ -430,10 +490,8 @@ func _initialize():
     for x in [-1.8,0,1.8]:
         var gem=box(Vector3(x,1,7+abs(x)),Vector3.ONE*.48,"00f6d8")
         gems.append(gem)
-    if v02_mode and OS.get_environment("RELAY_SCENE_VARIANT") == FOREGROUND_PILLAR:
-        scene_variant = FOREGROUND_PILLAR
-        box(Vector3(0.7, 1.3, 2.0), Vector3(0.4, 2.6, 0.4), "2f9e8f")
     if v02_mode:
+        _add_scene_variants(env)
         call_deferred("hello_v02")
     else:
         call_deferred("hello", positional[1])
@@ -707,7 +765,7 @@ func hello_v02():
             "colorspace": "srgb_encoded_unorm",
             "depth_plane": true,
             "depth_formats": ["R32_SFLOAT"],
-            "oblique_clip": [],
+            "oblique_clip": ["matrix"] if RenderingServer.has_method(SET_PROJECTIONS) else [],
             "control_mode": "host_locomotion",
             "platforms": ["windows", "linux"],
             "max_resolution": [1920, 1080]
@@ -831,6 +889,7 @@ func _process(_dt):
                 _update_barcode_overlay(serial, req_debug_barcode)
             elif barcode_layer != null:
                 barcode_layer.visible = false
+            _apply_oblique_clip(msg.get("oblique_clip_plane"))
             req_depth = bool(msg.get("request_depth", false))
             if req_depth:
                 _request_depth_pass()

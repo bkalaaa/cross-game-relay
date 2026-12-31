@@ -2,13 +2,18 @@
 
 Usage:
   python tools/relay_conformance.py --manifest <path/to/adapter.json> \
-      [--width 160] [--height 90] [--out-dir <dir>]
+      [--width 160] [--height 90] [--out-dir <dir>] [--require-verified]
+
+A manifest can also be a list of worlds, as in adapters.json; pick one with --id. Such an entry has no
+capabilities of its own, so the ones in the adapter's hello count.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
 import secrets
 import socket
@@ -18,7 +23,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -28,7 +33,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import Player
-from relay.portal.transforms import CameraPose
+from relay.portal.oblique import exit_clip_plane
+from relay.portal.transforms import CameraPose, PortalFrame
 from relay.session.handshake import (
     load_adapter_manifest,
     negotiate_hello,
@@ -37,7 +43,16 @@ from relay.session.handshake import (
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import FrameChannel, ProtocolError
 from tools._process_metrics import process_private_bytes, process_tree
-from tools.analytic_depth import PILLAR, PILLAR_VARIANT, interior, render_depth
+from tools.analytic_depth import (
+    BACKDROP,
+    EXIT_MARKER,
+    PILLAR,
+    PILLAR_VARIANT,
+    WALL,
+    WALL_VARIANT,
+    interior,
+    render_depth,
+)
 
 _CHECK_NAMES = (
     "manifest",
@@ -48,6 +63,7 @@ _CHECK_NAMES = (
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
+    "exit_clip",
 )
 
 # Deliberately not the defaults, so an adapter that ignores hello_ack.projection fails.
@@ -63,6 +79,29 @@ DEPTH_MIN_PIXELS = 100
 # distance is a quarter longer than planar depth. The others find a vertical flip or a wrong pitch sign.
 DEPTH_CHECK_VIEWS = ((0.0, 0.0), (-0.35, 0.0), (0.1, 0.3), (0.1, -0.3))
 
+# (x, z, yaw, pitch) of cameras behind the doorway, as the host sends them for the world seen through it:
+# straight, strafed, oblique, looking up, looking down.
+CLIP_CHECK_VIEWS = (
+    (0.0, -4.3, math.pi, 0.0),
+    (1.6, -3.0, math.pi, 0.0),
+    (-2.2, -2.6, math.pi - 0.5, 0.0),
+    (0.0, -4.0, math.pi, 0.35),
+    (-0.6, -3.0, math.pi + 0.2, -0.2),
+)
+# Share of the pixels of the wall, marker, backdrop and sky that must be right, and the least number to
+# judge by.
+CLIP_MIN_SHARE = 0.95
+CLIP_MIN_PIXELS = 100
+# Channel tolerance around the colour that an adapter was seen to give one of them.
+CLIP_COLOR_TOLERANCE = 12
+# How far the low channel of a colour must stay below the other two. Bright exposure washes colours out.
+CLIP_MIN_HUE = 25
+# Planes just behind and just in front of the wall (z from -0.85 to -0.75) find an offset or unit error. They
+# lie outside the wall, so that a world may draw back faces too. Together with the doorway's own plane they
+# reject a plane that lies about 2 cm too far beyond the doorway or, for a wall without back faces, about
+# 12 cm too far behind it. Smaller errors pass.
+CLIP_BEHIND_WALL_Z, CLIP_BEFORE_WALL_Z = -0.87, -0.73
+
 # A per-frame leak grows in every window. Everything else has a window that does not: a one-off
 # allocation (cache, pool) shows up in only one, and a garbage-collected heap (JVM, .NET, Unity) stops
 # growing or shrinks once it is collected. So the check passes at the first window within the limit and
@@ -72,6 +111,16 @@ MEMORY_WARMUP_FRAMES = 60
 MEMORY_WINDOW_FRAMES = 150
 MEMORY_MAX_WINDOWS = 10
 MEMORY_MAX_WINDOW_GROWTH_MB = 8.0
+
+_NOT_ADVERTISED = {"passed": True, "not_run": True, "detail": "not advertised, nothing to check"}
+
+_CLIP_SCENE_NOTE = (
+    "If the clipping is right, check the exit_wall scene: the world's own objects must not hide its boxes or "
+    "use their colours, and effects that change or spread colours over the screen must be off (bloom, "
+    "vignette, fog, film grain, temporal antialiasing, motion blur)"
+)
+# name -> (index of the channel that is low, name in messages)
+_CLIP_COLORS = {"wall": (1, "magenta wall"), "marker": (2, "yellow marker"), "backdrop": (0, "cyan backdrop")}
 
 
 def _write_rgb_png(path: Path, rgb: np.ndarray) -> None:
@@ -163,6 +212,7 @@ def _request_frame(
     active: bool = True,
     skip_render: bool = False,
     request_depth: bool = False,
+    clip_plane: list[float] | None = None,
     timeout_s: float = 10.0,
 ) -> tuple[dict[str, Any], list[bytes]]:
     channel.send_frame(
@@ -181,6 +231,7 @@ def _request_frame(
                 "pitch": pitch,
             },
             **({"request_depth": True} if request_depth else {}),
+            **({"oblique_clip_plane": clip_plane} if clip_plane is not None else {}),
         },
         timeout_s=5.0,
     )
@@ -329,6 +380,46 @@ def _depth_error(got: np.ndarray, want: np.ndarray, inside: np.ndarray) -> np.nd
     return np.maximum(near.min(axis=(1, 2)) - values, values - near.max(axis=(1, 2))).clip(min=0.0)
 
 
+@contextlib.contextmanager
+def _variant_session(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    variant: str,
+    projection: ProjectionRange,
+    width: int,
+    height: int,
+    connect_timeout_s: float,
+    log_dir: Path | None,
+) -> Iterator[tuple[FrameChannel, dict[str, Any], bool]]:
+    """Run the adapter with a scene variant; yield (channel, selected features, has the variant)."""
+    supervisor = ProcessSupervisor(log_dir=log_dir)
+    channel: FrameChannel | None = None
+    try:
+        token = secrets.token_hex(12)
+        _, channel = _launch_adapter(
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, variant
+        )
+        hello, _ = channel.recv_frame(timeout_s=5.0)
+        ack = negotiate_hello(
+            hello,
+            expected_token=token,
+            connected_ids=set(),
+            allowed_ids={manifest["id"]},
+            requested_transport="cpu",
+            projection=projection,
+        )
+        channel.send_frame(ack, timeout_s=5.0)
+        if not ack.get("accepted"):
+            raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
+        has_variant = variant in str(hello.get("scene_variant", "")).split("+")
+        yield channel, ack["selected_features"], has_variant
+        channel.send_frame({"type": "shutdown", "reason": "conformance_complete"}, timeout_s=2.0)
+    finally:
+        if channel is not None:
+            channel.close()
+        supervisor.close()
+
+
 def check_depth_plane(
     manifest: dict[str, Any],
     cmd: list[str],
@@ -356,31 +447,17 @@ def check_depth_plane(
             "pillar; use a landscape size of at least 160x90"
         )
 
-    supervisor = ProcessSupervisor(log_dir=log_dir)
-    channel: FrameChannel | None = None
     want_range = DEPTH_CHECK_PROJECTION
-    try:
-        token = secrets.token_hex(12)
-        _, channel = _launch_adapter(
-            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, PILLAR_VARIANT
-        )
-        hello, _ = channel.recv_frame(timeout_s=5.0)
-        ack = negotiate_hello(
-            hello,
-            expected_token=token,
-            connected_ids=set(),
-            allowed_ids={manifest["id"]},
-            requested_transport="cpu",
-            projection=want_range,
-        )
-        channel.send_frame(ack, timeout_s=5.0)
-        if not ack.get("accepted"):
-            raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
-        if not ack["selected_features"]["depth_plane"]:
-            raise AssertionError("depth_plane is advertised without the R32_SFLOAT format")
-        if hello.get("scene_variant") != PILLAR_VARIANT:
+    with _variant_session(
+        manifest, cmd, PILLAR_VARIANT, want_range, width, height, connect_timeout_s, log_dir
+    ) as (channel, features, has_variant):
+        if not features["depth_plane"]:
+            if manifest.get("capabilities", {}).get("depth_plane"):
+                raise AssertionError("depth_plane is advertised without the R32_SFLOAT format")
+            return dict(_NOT_ADVERTISED)
+        if not has_variant:
             unverified = f"the adapter does not have the scene variant {PILLAR_VARIANT!r}"
-        origin = str(ack["selected_features"].get("origin", "top_left"))
+        origin = str(features.get("origin", "top_left"))
 
         msg, _ = _request_frame(channel, 1)
         if any(e.get("plane") == "depth" for e in msg.get("inline_planes") or []):
@@ -414,7 +491,6 @@ def check_depth_plane(
                     f"depth within {DEPTH_MAX_ERROR_M * 1000:g} mm, {DEPTH_MIN_SHARE:.0%} are needed. "
                     f"Error: median {np.median(error):.3f} m, worst {error.max():.3f} m"
                 )
-        channel.send_frame({"type": "shutdown", "reason": "conformance_complete"}, timeout_s=2.0)
         planes_ok = f"near/far {want_range.near_m:g}/{want_range.far_m:g} m applied"
         if unverified:
             detail = f"content not verified: {unverified}. Passed: depth on request only, range, {planes_ok}"
@@ -424,10 +500,165 @@ def check_depth_plane(
                 f"those within {worst * 1000:.3f} mm, {planes_ok}"
             )
         return {"passed": True, "verified": not unverified, "detail": detail}
-    finally:
-        if channel is not None:
-            channel.close()
-        supervisor.close()
+
+
+def _near_color(rgb: np.ndarray, color: np.ndarray) -> np.ndarray:
+    return (np.abs(rgb.astype(np.int16) - color) <= CLIP_COLOR_TOLERANCE).all(axis=-1)
+
+
+def _seen_color(rgb: np.ndarray, where: np.ndarray, name: str) -> np.ndarray:
+    """Return the colour an adapter gives one of the variant's boxes, whatever its tone mapping makes of it.
+
+    Raises AssertionError if the pixels do not evenly have the right hue.
+    """
+    low, title = _CLIP_COLORS[name]
+    color = np.median(rgb[where], axis=0).astype(np.int16)
+    right_hue = np.delete(color, low).min() - color[low] >= CLIP_MIN_HUE
+    share = float(_near_color(rgb, color)[where].mean())
+    if not right_hue or share < CLIP_MIN_SHARE:
+        raise AssertionError(
+            f"the {title} should fill {int(where.sum())} pixels, but their median colour is "
+            f"{tuple(int(c) for c in color)}, in {share:.0%} of them"
+        )
+    return color
+
+
+def check_exit_clip(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = 10.0,
+    log_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Check exit clipping in a process of its own and return the report entry.
+
+    Every frame is judged on its own, so a plane that arrives a frame late or stays a frame too long
+    fails. The images are compared with the analytic boxes of the ``exit_wall`` variant.
+    Without the variant, a suitable size or a visible sky the entry has ``verified: False``. Raises
+    AssertionError on a wrong image.
+    """
+    projection = ProjectionRange()
+    fov_y = math.pi / 3
+    fov_x = 2 * math.atan(width / height * math.tan(fov_y / 2))
+    expected = []
+    for x, z, yaw, pitch in CLIP_CHECK_VIEWS:
+        cam = CameraPose(x, 1.6, z, yaw, pitch)
+        planes = [
+            exit_clip_plane(PortalFrame("", "", 0.0, 0.0, door_z, 0.0), cam, projection, fov_x, fov_y)
+            for door_z in (0.0, CLIP_BEHIND_WALL_Z, CLIP_BEFORE_WALL_Z)
+        ]
+        assert None not in planes
+        wall = render_depth([WALL], cam, width, height)[1]
+        index = render_depth([EXIT_MARKER, BACKDROP], cam, width, height)[1]
+        inside = interior(index)
+        areas = {"wall": interior(wall), "marker": inside & (index == 0), "backdrop": inside & (index == 1)}
+        # Below the horizon a world's own blue ground or water could be taken for the sky.
+        v = (height / 2 - np.arange(height) - 0.5) / (height / 2) * math.tan(fov_y / 2)
+        above_horizon = (cam.forward()[1] + v * cam.up()[1] > 0)[:, None]
+        expected.append((cam, planes, wall == 0, areas, above_horizon))
+    unverified = ""
+    if min(int(m.sum()) for *_, areas, _ in expected for m in areas.values()) < CLIP_MIN_PIXELS:
+        unverified = (
+            f"{width}x{height} is unsuitable for this check, because its views show too little of the "
+            "wall, marker or backdrop; use a landscape size of at least 160x90"
+        )
+
+    with _variant_session(
+        manifest, cmd, WALL_VARIANT, projection, width, height, connect_timeout_s, log_dir
+    ) as (channel, features, has_variant):
+        if not features.get("oblique_clip"):
+            return dict(_NOT_ADVERTISED)
+        if not has_variant:
+            unverified = f"the adapter does not have the scene variant {WALL_VARIANT!r}"
+        origin = str(features.get("origin", "top_left"))
+        frame_id = 0
+
+        def shot(cam: CameraPose, plane: list[float] | None, skip: bool = False) -> np.ndarray | None:
+            nonlocal frame_id
+            frame_id += 1
+            msg, raw = _request_frame(
+                channel,
+                frame_id,
+                x=cam.x,
+                y=cam.y,
+                z=cam.z,
+                yaw=cam.yaw,
+                pitch=cam.pitch,
+                active=False,
+                skip_render=skip,
+                clip_plane=plane,
+            )
+            return None if skip else _extract_rgb_frame(msg, raw, width, height, origin)
+
+        sky_pixels = 0
+        for cam, (door, behind, before), wall_area, areas, above_horizon in expected:
+            view = f"x={cam.x:g} z={cam.z:g} yaw={cam.yaw:.2f} pitch={cam.pitch:g}"
+            control = shot(cam, None)
+            clipped = shot(cam, door)
+            shot(cam, door, skip=True)
+            after = shot(cam, None)
+            with_wall = shot(cam, behind)
+            without_wall = shot(cam, before)
+            if unverified:
+                continue
+            try:
+                magenta = _seen_color(control, areas["wall"], "wall")
+                for image, state in (
+                    (clipped, "with the plane at the doorway"),
+                    (without_wall, f"with the plane at z={CLIP_BEFORE_WALL_Z:g}"),
+                ):
+                    left = int((_near_color(image, magenta) & wall_area).sum())
+                    if left:
+                        raise AssertionError(
+                            f"{state}, {left} pixels still show the wall behind it. Check the plane's "
+                            "sign, space (view space, forward -z) and units, and that it applies to "
+                            "the frame that carries it"
+                        )
+                _seen_color(clipped, areas["marker"], "marker")
+                try:
+                    _seen_color(clipped, areas["backdrop"], "backdrop")
+                except AssertionError as exc:
+                    raise AssertionError(
+                        f"far scenery is missing or changed: {exc}. In 'matrix' mode the far plane moves "
+                        "with the near plane; check the far corner Q and its signs"
+                    ) from exc
+                for image, state in (
+                    (after, "without a plane, after clipped and skipped frames"),
+                    (with_wall, f"with the plane at z={CLIP_BEHIND_WALL_Z:g}"),
+                ):
+                    share = float(_near_color(image, magenta)[areas["wall"]].mean())
+                    if share < CLIP_MIN_SHARE:
+                        raise AssertionError(
+                            f"{state}, only {share:.0%} of the wall is visible. A request without "
+                            "oblique_clip_plane must not be clipped"
+                        )
+                # Where the sky shows without clipping, nothing is in front of it that clipping could remove.
+                r, g, b = (control[..., c].astype(np.int16) for c in range(3))
+                sky = (b - np.maximum(r, g) > 120) & above_horizon
+                if sky.sum() >= CLIP_MIN_PIXELS:
+                    color = np.median(control[sky], axis=0).astype(np.int16)
+                    sky &= _near_color(control, color)
+                    sky_pixels += int(sky.sum())
+                    share = float(_near_color(clipped, color)[sky].mean())
+                    if share < CLIP_MIN_SHARE:
+                        raise AssertionError(
+                            f"clipping changed the sky: {share:.0%} of its {int(sky.sum())} pixels kept "
+                            "their colour. Exempt the sky and background from the clip plane"
+                        )
+            except AssertionError as exc:
+                raise AssertionError(f"{view}: {exc}. {_CLIP_SCENE_NOTE}") from exc
+        if not unverified and not sky_pixels:
+            unverified = "no view shows the blue sky, so it is unknown whether clipping spares it"
+        if unverified:
+            detail = f"content not verified: {unverified}. Passed: replies to clipped requests"
+        else:
+            detail = (
+                f"{'/'.join(features['oblique_clip'])}: wall removed; marker, backdrop and sky kept in "
+                f"{len(expected)} views, no plane left over"
+            )
+        return {"passed": True, "verified": not unverified, "detail": detail}
 
 
 def run_conformance(
@@ -437,10 +668,22 @@ def run_conformance(
     height: int = 90,
     out_dir: Path | None = None,
     connect_timeout_s: float = 10.0,
+    adapter_id: str = "",
+    command_vars: dict[str, str] | None = None,
+    checks: tuple[str, ...] = _CHECK_NAMES,
 ) -> dict[str, Any]:
+    """Run the named ``checks`` (default: all) and return the report.
+
+    ``adapter_id`` picks a world from a manifest that is a list; ``command_vars`` fills placeholders of
+    the command other than {python} and {adapter_dir}.
+    """
+    unknown = set(checks) - set(_CHECK_NAMES)
+    if unknown or not checks:
+        raise ValueError(f"Unknown or no checks: {sorted(unknown)}; known are {', '.join(_CHECK_NAMES)}")
     results: dict[str, dict[str, Any]] = {
         name: {"passed": False, "detail": "skipped (prerequisite failed)"}
         for name in _CHECK_NAMES
+        if name == "manifest" or name in checks
     }
 
     manifest: dict[str, Any] | None = None
@@ -448,21 +691,82 @@ def run_conformance(
 
     # Check 1: manifest
     try:
-        manifest = load_adapter_manifest(manifest_path)
-        cmd = resolve_adapter_command(manifest)
+        manifest = _load_manifest(manifest_path, adapter_id)
+        cmd = resolve_adapter_command(manifest, template_vars=command_vars)
+        platforms = manifest.get("platforms", "not declared")
         results["manifest"] = {
             "passed": True,
-            "detail": f"id={manifest['id']} platforms={manifest['platforms']} cmd={Path(cmd[-1]).name}",
+            "detail": f"id={manifest['id']} platforms={platforms} cmd={Path(cmd[-1]).name}",
         }
     except Exception as exc:
         results["manifest"] = {"passed": False, "detail": str(exc)}
         return _finalize_report(manifest_path, width, height, results, out_dir)
 
     log_dir = (out_dir / "logs") if out_dir is not None else None
+    # The first process answers all checks but these two, which need one of their own.
+    if set(results) - {"manifest", "depth_plane", "exit_clip"}:
+        first_ok = _run_first_process(
+            manifest, cmd, width, height, connect_timeout_s, out_dir, log_dir, results
+        )
+        if not first_ok:
+            return _finalize_report(manifest_path, width, height, results, out_dir)
+
+    # They run once the first process has exited: some games allow only one instance, and an idle adapter
+    # may give up on a silent host.
+    for name, trait, check in (
+        ("depth_plane", "depth_plane", check_depth_plane),
+        ("exit_clip", "oblique_clip", check_exit_clip),
+    ):
+        if name not in results:
+            continue
+        try:
+            if "capabilities" in manifest and not manifest["capabilities"].get(trait):
+                results[name] = dict(_NOT_ADVERTISED)
+            else:
+                results[name] = check(
+                    manifest,
+                    cmd,
+                    width=width,
+                    height=height,
+                    connect_timeout_s=connect_timeout_s,
+                    log_dir=out_dir / f"logs_{name}" if out_dir is not None else None,
+                )
+        except Exception as exc:
+            results[name] = {"passed": False, "detail": str(exc)}
+
+    return _finalize_report(manifest_path, width, height, results, out_dir)
+
+
+def _load_manifest(path: Path, adapter_id: str) -> dict[str, Any]:
+    """Load an adapter.json, or the entry ``adapter_id`` of a list such as adapters.json."""
+    entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        manifest = load_adapter_manifest(path)
+        if adapter_id and manifest["id"] != adapter_id:
+            raise ValueError(f"manifest id is {manifest['id']!r}, not {adapter_id!r}")
+        return manifest
+    ids = [e.get("id") for e in entries]
+    if ids.count(adapter_id) != 1:
+        raise ValueError(f"the manifest lists several worlds; choose one with --id: {ids}")
+    return entries[ids.index(adapter_id)]
+
+
+def _run_first_process(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    width: int,
+    height: int,
+    connect_timeout_s: float,
+    out_dir: Path | None,
+    log_dir: Path | None,
+    results: dict[str, dict[str, Any]],
+) -> bool:
+    """Run the checks that share one process and fill in ``results``. False if the handshake failed."""
     supervisor = ProcessSupervisor(log_dir=log_dir)
     channel: FrameChannel | None = None
     proc: subprocess.Popen[Any] | None = None
-    origin = str(manifest["capabilities"].get("origin", "top_left"))
+    manifest_caps = manifest.get("capabilities", {})
+    origin = str(manifest_caps.get("origin", "top_left"))
 
     try:
         token = secrets.token_hex(12)
@@ -485,7 +789,7 @@ def run_conformance(
         hello_caps = hello.get("capabilities")
         if not isinstance(hello_caps, dict):
             raise AssertionError("hello.capabilities must be an object")
-        _verify_capabilities_match(manifest["capabilities"], hello_caps)
+        _verify_capabilities_match(manifest_caps, hello_caps)
 
         ack = negotiate_hello(
             hello,
@@ -513,7 +817,7 @@ def run_conformance(
         if channel is not None:
             channel.close()
         supervisor.close()
-        return _finalize_report(manifest_path, width, height, results, out_dir)
+        return False
 
     try:
         # Check 3: heartbeat
@@ -710,25 +1014,7 @@ def run_conformance(
         if channel is not None:
             channel.close()
         supervisor.close()
-
-    # Check 8: depth_plane. It needs a second process, so it runs once the first has exited: some games
-    # allow only one instance, and an idle adapter may give up on a silent host.
-    try:
-        if not manifest["capabilities"].get("depth_plane"):
-            results["depth_plane"] = {"passed": True, "detail": "not advertised, nothing to check"}
-        else:
-            results["depth_plane"] = check_depth_plane(
-                manifest,
-                cmd,
-                width=width,
-                height=height,
-                connect_timeout_s=connect_timeout_s,
-                log_dir=out_dir / "logs_depth" if out_dir is not None else None,
-            )
-    except Exception as exc:
-        results["depth_plane"] = {"passed": False, "detail": str(exc)}
-
-    return _finalize_report(manifest_path, width, height, results, out_dir)
+    return True
 
 
 def _finalize_report(
@@ -738,13 +1024,15 @@ def _finalize_report(
     results: dict[str, dict[str, Any]],
     out_dir: Path | None,
 ) -> dict[str, Any]:
-    all_passed = all(results[name]["passed"] for name in _CHECK_NAMES)
+    results = {name: results[name] for name in _CHECK_NAMES if name in results}
+    all_passed = all(entry["passed"] for entry in results.values())
     report: dict[str, Any] = {
         "manifest": str(manifest_path),
         "width": width,
         "height": height,
         "passed": all_passed,
-        "unverified": [name for name in _CHECK_NAMES if results[name].get("verified") is False],
+        "unverified": [name for name, entry in results.items() if entry.get("verified") is False],
+        "not_run": [name for name, entry in results.items() if entry.get("not_run")],
         "checks": results,
     }
     if out_dir is not None:
@@ -761,8 +1049,7 @@ def _print_table(report: dict[str, Any]) -> None:
     print("-" * 78)
     print(f"{'CHECK':<22} {'STATUS':<8} DETAIL")
     print("-" * 78)
-    for name in _CHECK_NAMES:
-        entry = report["checks"][name]
+    for name, entry in report["checks"].items():
         status = "PASS" if entry["passed"] else "FAIL"
         if name in report["unverified"]:
             status = "PARTIAL"
@@ -777,10 +1064,36 @@ def _print_table(report: dict[str, Any]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Relay Protocol v1.0 adapter conformance harness")
     parser.add_argument("--manifest", required=True, help="Path to adapter.json manifest")
+    parser.add_argument("--id", default="", help="World to check if the manifest is a list of worlds")
+    parser.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Value for a {NAME} placeholder in the manifest's command (repeatable)",
+    )
+    parser.add_argument(
+        "--checks",
+        default="",
+        help=f"Comma-separated checks to run, or 'all' (default: all): {', '.join(_CHECK_NAMES)}",
+    )
+    parser.add_argument(
+        "--require-verified",
+        action="store_true",
+        help="Also fail if a check is PARTIAL, that is, if it could not verify the content, or if a check "
+        "named with --checks did not run because the adapter does not advertise the feature",
+    )
     parser.add_argument("--width", type=int, default=160)
     parser.add_argument("--height", type=int, default=90)
     parser.add_argument("--out-dir", default="", help="Optional directory for logs/PNGs/report JSON")
     args = parser.parse_args()
+    checks = _CHECK_NAMES
+    if args.checks not in ("", "all"):
+        checks = tuple(name for name in args.checks.split(",") if name)
+        if not checks or set(checks) - set(_CHECK_NAMES):
+            parser.error(f"--checks takes 'all' or a comma-separated list of: {', '.join(_CHECK_NAMES)}")
+    if not all("=" in item for item in args.var):
+        parser.error("--var takes NAME=VALUE")
 
     out_dir = Path(args.out_dir).resolve() if args.out_dir else None
     report = run_conformance(
@@ -788,8 +1101,16 @@ def main() -> int:
         width=args.width,
         height=args.height,
         out_dir=out_dir,
+        adapter_id=args.id,
+        command_vars=dict(item.split("=", 1) for item in args.var),
+        checks=checks,
     )
     _print_table(report)
+    # Without --checks an adapter may leave out optional features. A check that is asked for must run.
+    missing = report["unverified"] + (report["not_run"] if args.checks else [])
+    if args.require_verified and missing:
+        print(f"FAIL: --require-verified is set, but these checks verified nothing: {', '.join(missing)}")
+        return 1
     return 0 if report["passed"] else 1
 
 

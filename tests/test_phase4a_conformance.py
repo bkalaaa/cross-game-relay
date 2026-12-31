@@ -55,6 +55,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
+    "exit_clip",
 )
 
 
@@ -423,16 +424,16 @@ class ConformanceHarnessTests(unittest.TestCase):
         )
         self.assertTrue(report["passed"], report)
 
-    def test_world_without_the_pillar_passes_as_not_verified(self) -> None:
+    def test_world_without_the_variants_passes_as_not_verified(self) -> None:
         from tools.relay_conformance import _print_table
 
         report = self._run_edited_template(('"RELAY_SCENE_VARIANT", ""', '"OTHER", ""'))
         self.assertTrue(report["passed"], report)
-        self.assertEqual(report["unverified"], ["depth_plane"])
+        self.assertEqual(report["unverified"], ["depth_plane", "exit_clip"])
         with contextlib.redirect_stdout(io.StringIO()) as out:
             _print_table(report)
         self.assertRegex(out.getvalue(), r"depth_plane +PARTIAL +content not verified")
-        self.assertIn("OVERALL: PASS (content not verified: depth_plane)", out.getvalue())
+        self.assertIn("OVERALL: PASS (content not verified: depth_plane, exit_clip)", out.getvalue())
 
     def test_mock_lh_adapter_passes_conformance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

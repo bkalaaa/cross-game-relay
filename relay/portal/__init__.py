@@ -23,6 +23,7 @@ from relay.portal.geometry import (
     mask,
 )
 from relay.portal.oblique import (
+    exit_clip_plane,
     frustum_straddle_distance,
     oblique_projection,
     perspective_gl,
@@ -59,6 +60,7 @@ __all__ = [
     "perspective_vk_d3d_std",
     "perspective_rev_z",
     "view_space_portal_plane",
+    "exit_clip_plane",
     "oblique_projection",
     "frustum_straddle_distance",
     "should_disable_oblique_clip",

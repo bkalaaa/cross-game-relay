@@ -145,9 +145,9 @@ class ProjectionRangeTests(unittest.TestCase):
             self.assertTrue(want.mismatch(bad), bad)
 
     def test_sent_only_with_depth_or_when_set(self) -> None:
-        self.assertIsNone(ProjectionRange.resolve(None, None, depth=False))
-        self.assertEqual(ProjectionRange.resolve(None, None, depth=True), ProjectionRange())
-        self.assertEqual(ProjectionRange.resolve(None, 50, depth=False), ProjectionRange(far_m=50))
+        self.assertIsNone(ProjectionRange.resolve(None, None, needed=False))
+        self.assertEqual(ProjectionRange.resolve(None, None, needed=True), ProjectionRange())
+        self.assertEqual(ProjectionRange.resolve(None, 50, needed=False), ProjectionRange(far_m=50))
 
     def test_v01_rejects_what_it_cannot_carry(self) -> None:
         for kwargs in ({"request_depth": True}, {"scene_variant": "x"}, {"far_m": 50.0}):
@@ -383,8 +383,8 @@ class DepthConformanceTests(unittest.TestCase):
             }
 
         ground = {
-            "    if pillar:\n": "    boxes.append((np.array([0, -0.45, 0], np.float32), np.array([30, 0.5, 30], np.float32),"
-            " np.array([90, 90, 90], np.uint8)))\n    if pillar:\n"
+            "    if FOREGROUND_PILLAR in variants:\n": "    boxes.append((np.array([0, -0.45, 0], np.float32), np.array([30, 0.5, 30], np.float32),"
+            " np.array([90, 90, 90], np.uint8)))\n    if FOREGROUND_PILLAR in variants:\n"
         }
         for name, edits in {
             "jitter 0.05 px": jitter(0.05, -0.05), "jitter 0.5 px": jitter(0.5, -0.5), "ground 5 cm up": ground,

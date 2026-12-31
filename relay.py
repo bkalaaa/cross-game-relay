@@ -98,6 +98,7 @@ class Session(_CoreSession):
         near_m: float | None = None,
         far_m: float | None = None,
         scene_variant: str = "",
+        exit_clip: bool = False,
     ) -> None:
         super().__init__(
             width=width,
@@ -120,6 +121,7 @@ class Session(_CoreSession):
             near_m=near_m,
             far_m=far_m,
             scene_variant=scene_variant,
+            exit_clip=exit_clip,
         )
 
     def launch(
@@ -357,6 +359,8 @@ def check(
         raise AssertionError(scores)
     if session.request_depth:
         _check_depth_arrived(session)
+    if session.exit_clip:
+        _check_clip_requested(session)
     print(
         "PASS",
         session.serial,
@@ -372,6 +376,16 @@ def _check_depth_arrived(session: Session) -> None:
     if not counts or min(counts.values()) == 0 or session.depth_sides != sides:
         raise AssertionError(f"--occlusion is on, but accepted depth frames per world are {counts}")
     print("Foreground occlusion: accepted depth frames", counts)
+
+
+def _check_clip_requested(session: Session) -> None:
+    """Fail unless every world that can clip was asked to, and at least one world can."""
+    counts = {
+        session.adapters[i]["id"]: session.clip_frames_tx.get(i, 0) for i in sorted(session.clip_sides)
+    }
+    if not counts or min(counts.values()) == 0:
+        raise AssertionError(f"--exit-clip is on, but clipped frames requested per world are {counts}")
+    print("Exit clipping: clipped frames requested", counts)
 
 
 def _bench_segment_poses(segment: str, count: int) -> list[Player]:
@@ -531,6 +545,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 near_m=getattr(args, "near_m", None),
                 far_m=getattr(args, "far_m", None),
                 scene_variant=str(getattr(args, "scene_variant", "")),
+                exit_clip=bool(getattr(args, "exit_clip", False)),
             )
             try:
                 session.launch(args.godot)
@@ -651,24 +666,30 @@ def main() -> None:
         help="Let foreground objects hide the doorway, using the active world's depth (v0.2/v1.0; default: off)",
     )
     parser.add_argument(
+        "--exit-clip",
+        action="store_true",
+        help="In the world seen through the doorway, hide what stands behind its exit doorway "
+        "(v0.2/v1.0; default: off)",
+    )
+    parser.add_argument(
         "--scene-variant",
         default="",
-        metavar="NAME",
-        help="Ask every world for a test variant of its scene, e.g. foreground_pillar (v0.2/v1.0)",
+        metavar="NAME[+NAME]",
+        help="Ask every world for test variants of its scene: foreground_pillar, exit_wall (v0.2/v1.0)",
     )
     parser.add_argument(
         "--near-m",
         type=float,
         default=None,
         help="Camera near plane of every world in metres (v0.2/v1.0; default: "
-        f"{DEFAULT_NEAR_M} with --occlusion, else each world keeps its own)",
+        f"{DEFAULT_NEAR_M} with --occlusion or --exit-clip, else each world keeps its own)",
     )
     parser.add_argument(
         "--far-m",
         type=float,
         default=None,
         help="Camera far plane of every world in metres (v0.2/v1.0; default: "
-        f"{DEFAULT_FAR_M:g} with --occlusion, else each world keeps its own)",
+        f"{DEFAULT_FAR_M:g} with --occlusion or --exit-clip, else each world keeps its own)",
     )
     parser.add_argument(
         "--debug-frame-barcode",
@@ -719,12 +740,15 @@ def main() -> None:
     if args.debug_frame_barcode and args.protocol not in ("v0.2", "v1.0"):
         parser.error("--debug-frame-barcode requires --protocol v0.2 or v1.0")
     try:
-        projection = ProjectionRange.resolve(args.near_m, args.far_m, args.occlusion)
+        projection = ProjectionRange.resolve(
+            args.near_m, args.far_m, args.occlusion or args.exit_clip
+        )
     except ValueError as exc:
         parser.error(str(exc))
     if args.protocol == "v0.1":
         for flag, used in (
             ("--occlusion", args.occlusion),
+            ("--exit-clip", args.exit_clip),
             ("--scene-variant", bool(args.scene_variant)),
             ("--near-m/--far-m", projection is not None),
         ):
@@ -753,6 +777,7 @@ def main() -> None:
         near_m=args.near_m,
         far_m=args.far_m,
         scene_variant=args.scene_variant,
+        exit_clip=args.exit_clip,
     )
     try:
         session.launch(args.godot)

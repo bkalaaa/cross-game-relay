@@ -6,7 +6,7 @@ import hmac
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from relay.compositor.registry import registered_compositor_transports
 from relay.portal.depth import ProjectionRange
@@ -224,6 +224,28 @@ def negotiate_hello(
             ack["fallback_reason"] = "adapter_mismatch"
             ack["detail"] = mismatch_reason
     return ack
+
+
+def report_feature(title: str, ids: Sequence[str], having: set[str], without: str) -> None:
+    """Print once per session in which worlds an optional feature is on, and what its lack means."""
+    have = [i for i in ids if i in having]
+    lack = [i for i in ids if i not in having]
+    text = f"[relay] {title}: on in {', '.join(have) or 'no world'}"
+    if lack:
+        text += f"; off in {', '.join(lack)} ({without})"
+    print(text, file=sys.stderr)
+
+
+def report_missing_variants(world_id: str, requested: str, hello: dict[str, Any]) -> None:
+    """Print which of the requested test variants ("a+b") a world did not echo."""
+    has = str(hello.get("scene_variant", "")).split("+")
+    missing = [name for name in requested.split("+") if name and name not in has]
+    if missing:
+        print(
+            f"[relay] World {world_id!r} does not have the scene variant {'+'.join(missing)!r}; "
+            "it shows its scene without it",
+            file=sys.stderr,
+        )
 
 
 def load_adapter_manifest(path: Path) -> dict[str, Any]:

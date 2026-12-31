@@ -20,6 +20,7 @@ import numpy as np
 from relay.compositor.registry import registered_compositor_transports
 from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import H, W
+from relay.portal.oblique import exit_clip_plane
 from relay.portal.transforms import (
     CameraPose,
     PortalFrame,
@@ -30,6 +31,8 @@ from relay.portal.transforms import (
 from relay.session.handshake import (
     load_adapter_manifest,
     negotiate_hello,
+    report_feature,
+    report_missing_variants,
     resolve_adapter_command,
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
@@ -288,6 +291,7 @@ class PortalGraph:
                     "camera": link.transform_pose(cam, reverse=reverse),
                     "depth": 1,
                     "via_link_id": link_id,
+                    "exit_portal": link.endpoints(reverse=reverse)[1],
                     "aperture_px": aperture_px,
                 }
             else:
@@ -444,7 +448,7 @@ def load_portal_graph(path: Path) -> PortalGraph:
     if not isinstance(raw_projection, dict):
         raise ValueError(f"Portal graph manifest {graph_path} 'projection' must be a JSON object")
     projection = ProjectionRange.resolve(
-        raw_projection.get("near_m"), raw_projection.get("far_m"), depth=False
+        raw_projection.get("near_m"), raw_projection.get("far_m"), needed=False
     )
     return PortalGraph(worlds, links, projection=projection, _base_dir=graph_path.parent)
 
@@ -462,6 +466,8 @@ class MultiWorldSession:
         out_dir: Path | None = None,
         transport: str = "cpu",
         request_depth: bool = False,
+        exit_clip: bool = False,
+        scene_variant: str = "",
         telemetry: bool = False,
         adapters: dict[str, dict[str, Any]] | None = None,
         host_adapter_luid: str | None = None,
@@ -481,9 +487,12 @@ class MultiWorldSession:
         self.out_dir = out_dir.resolve() if out_dir is not None else None
         self.requested_transport = transport
         self.request_depth = bool(request_depth)
+        self.exit_clip = bool(exit_clip)
+        self.scene_variant = str(scene_variant)
         self.projection = graph.projection
         if self.projection is None:
-            self.projection = ProjectionRange.resolve(None, None, self.request_depth)
+            self.projection = ProjectionRange.resolve(None, None, self.request_depth or self.exit_clip)
+        self.clip_worlds: set[str] = set()
         self.rejected_depth: dict[str, str] = {}
         self._unchecked_depth: set[str] = set()
         self.telemetry = bool(telemetry)
@@ -579,6 +588,8 @@ class MultiWorldSession:
                     env["RELAY_PORT"] = port
                     env["RELAY_ADAPTER_ID"] = world_id
                     env.pop("RELAY_SCENE_VARIANT", None)
+                    if self.scene_variant:
+                        env["RELAY_SCENE_VARIANT"] = self.scene_variant
                     if self.out_dir is not None:
                         self.out_dir.mkdir(parents=True, exist_ok=True)
                         env["RELAY_META_OUT"] = str(self.out_dir / f"env_{world_id}.json")
@@ -656,6 +667,17 @@ class MultiWorldSession:
                     self.negotiated[world_id] = ack
                     if isinstance(msg.get("pid"), int) and not isinstance(msg.get("pid"), bool):
                         self.reported_pids[world_id] = msg["pid"]
+                    report_missing_variants(world_id, self.scene_variant, msg)
+            if self.exit_clip:
+                self.clip_worlds = {
+                    w for w, a in self.negotiated.items() if a["selected_features"].get("oblique_clip")
+                }
+                report_feature(
+                    "Exit clipping",
+                    world_ids,
+                    self.clip_worlds,
+                    "adapter has no clip mode, so objects behind its doorways can block the view into it",
+                )
         except BaseException:
             self.close()
             raise
@@ -686,6 +708,7 @@ class MultiWorldSession:
         dt_s = 0.0 if self._last_sim_t is None else max(0.0, sim_t - self._last_sim_t)
         self._last_sim_t = sim_t
 
+        projector = self.graph._get_projector(self.width, self.height, self.fov_y_deg)
         skip_worlds: set[str] = set()
         depth_world: str | None = None
         for world_id, channel in self.channels.items():
@@ -722,6 +745,17 @@ class MultiWorldSession:
             ):
                 req["request_depth"] = True
                 depth_world = world_id
+            # Only the world seen through a doorway is clipped, at the doorway the view comes out of.
+            if req_cam is not None and not entry["active"] and world_id in self.clip_worlds:
+                clip_plane = exit_clip_plane(
+                    entry["exit_portal"],
+                    req_cam,
+                    self.projection,
+                    projector.fov_x_rad,
+                    projector.fov_y_rad,
+                )
+                if clip_plane is not None:
+                    req["oblique_clip_plane"] = clip_plane
             if self.telemetry:
                 req["telemetry"] = True
             channel.send_frame(req, timeout_s=timeout_s)

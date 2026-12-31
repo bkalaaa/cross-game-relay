@@ -25,8 +25,10 @@ _HEADER = struct.Struct("<I")
 BG_COLOR = np.array([24, 28, 36], dtype=np.uint8)
 NEAR_M = 0.025  # Used until hello_ack.projection replaces them.
 FAR_M = 200.0
-# Test variant of the scene for the depth check: the normal scene plus one opaque box.
+# Test variants for the depth and clip checks: the normal scene plus opaque boxes, and a sky colour.
 FOREGROUND_PILLAR = "foreground_pillar"
+EXIT_WALL = "exit_wall"
+SKY_COLOR = np.array([0, 0, 255], dtype=np.uint8)
 FOV_Y_RAD = math.pi / 3.0  # 60 degrees vertical FOV
 
 
@@ -111,7 +113,8 @@ def render_scene(
     include_depth: bool = False,
     near_m: float = NEAR_M,
     far_m: float = FAR_M,
-    pillar: bool = False,
+    variants: list[str] | None = None,
+    clip_plane: list[float] | None = None,
 ) -> tuple[bytes, bytes | None]:
     """Render deterministic RGB axis markers (+X red, +Y green, -Z blue) in RH space."""
     focal = (height / 2.0) / math.tan(FOV_Y_RAD / 2.0)
@@ -129,7 +132,10 @@ def render_scene(
     # Rays in world space; dot(ray, forward) == 1.0, so t equals planar camera -z depth.
     dirs = forward[None, None, :] + u[None, :, None] * right[None, None, :] + v[:, None, None] * up[None, None, :]
 
-    img = np.broadcast_to(BG_COLOR, (height, width, 3)).copy()
+    variants = variants or []
+    # Only boxes are clipped. The sky is the image's background, so the clip plane never removes it.
+    sky = SKY_COLOR if EXIT_WALL in variants else BG_COLOR
+    img = np.broadcast_to(sky, (height, width, 3)).copy()
     best_t = np.full((height, width), np.inf, dtype=np.float32)
 
     anim_x = -1.25 + 0.22 * math.sin(sim_time_s * 2.0)
@@ -144,14 +150,32 @@ def render_scene(
         # Subtle animated liveness marker (muted amber, avoids red/green/blue dominance > 40)
         (np.array([anim_x, anim_y, 2.8], np.float32), np.array([0.14, 0.14, 0.14], np.float32), np.array([210, 175, 70], np.uint8)),
     ]
-    if pillar:
+    if FOREGROUND_PILLAR in variants:
         boxes.append(
             (np.array([0.7, 1.3, 2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
         )
+    if EXIT_WALL in variants:
+        boxes += [
+            # A wall behind the doorway, which exit clipping must remove.
+            (np.array([0.0, 1.8, -0.8], np.float32), np.array([3.0, 1.8, 0.05], np.float32), np.array([255, 0, 255], np.uint8)),
+            # A marker just in front of the doorway, which must stay.
+            (np.array([-0.9, 1.0, 0.06], np.float32), np.array([0.5, 0.5, 0.05], np.float32), np.array([255, 255, 0], np.uint8)),
+            # A backdrop far beyond the doorway, which must stay too.
+            (np.array([0.0, 16.0, 35.0], np.float32), np.array([6.0, 5.0, 0.5], np.float32), np.array([0, 255, 255], np.uint8)),
+        ]
+
+    # Exit clipping: hide points with dot(plane, (view position, 1)) < 0. View space has forward -z, so
+    # the hit at t is (t * u, t * v, -t). An engine can use the plane in its projection matrix ("matrix"),
+    # as a hardware clip plane ("clip_plane") or in its shaders, as here ("shader_discard").
+    if clip_plane is not None:
+        nx, ny, nz, d = clip_plane
+        slope = nx * u[None, :] + ny * v[:, None] - nz
 
     for center, half, color in boxes:
         t_hit = _ray_aabb_hit(origin, dirs, center - half, center + half)
         t_hit[(t_hit < near_m) | (t_hit > far_m)] = np.inf
+        if clip_plane is not None:
+            t_hit[np.where(np.isfinite(t_hit), t_hit, 0.0) * slope + d < 0.0] = np.inf
         closer = t_hit < best_t
         if np.any(closer):
             best_t[closer] = t_hit[closer]
@@ -183,9 +207,8 @@ def main() -> int:
     sock = socket.create_connection((host, port), timeout=5.0)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sim_ticks = 0
-    scene_variant = os.environ.get("RELAY_SCENE_VARIANT", "")
-    if scene_variant != FOREGROUND_PILLAR:
-        scene_variant = ""
+    requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
+    variants = [name for name in requested if name in (FOREGROUND_PILLAR, EXIT_WALL)]
     try:
         _send_frame(
             sock,
@@ -201,7 +224,7 @@ def main() -> int:
                     "sync_kinds": [],
                     "depth_plane": True,
                     "depth_formats": ["R32_SFLOAT"],
-                    "oblique_clip": [],
+                    "oblique_clip": ["shader_discard"],
                     "origin": "top_left",
                     "colorspace": "srgb_encoded_unorm",
                     "control_mode": "host_locomotion",
@@ -212,8 +235,8 @@ def main() -> int:
                     "multi_portal": False,
                     "max_resolution": [1920, 1080],
                 },
-                # Echo the variant only if this scene has it.
-                **({"scene_variant": scene_variant} if scene_variant else {}),
+                # Echo only the variants that this scene has.
+                **({"scene_variant": "+".join(variants)} if variants else {}),
                 "theme": {"title": "TEMPLATE / SDK"},
             },
         )
@@ -272,7 +295,9 @@ def main() -> int:
                     include_depth=include_depth,
                     near_m=near_m,
                     far_m=far_m,
-                    pillar=bool(scene_variant),
+                    variants=variants,
+                    # Read it from every request: without the field nothing may be clipped.
+                    clip_plane=msg.get("oblique_clip_plane"),
                 )
                 t1 = time.perf_counter_ns()
 

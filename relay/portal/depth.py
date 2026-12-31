@@ -34,14 +34,15 @@ class ProjectionRange:
 
     @classmethod
     def resolve(
-        cls, near_m: float | None, far_m: float | None, depth: bool
+        cls, near_m: float | None, far_m: float | None, needed: bool
     ) -> "ProjectionRange | None":
         """Return the range to send to the adapters, or None to let each keep its own planes.
 
-        Worlds must share the planes once depth is compared. Without depth the planes only move single
-        pixels, so they are left alone unless they were set explicitly.
+        They are ``needed`` once depth is compared (all worlds must share them) or exit clipping is on
+        (the straddle guard depends on the near plane). Otherwise the planes only move single pixels, so
+        they are left alone unless they were set explicitly.
         """
-        if near_m is None and far_m is None and not depth:
+        if near_m is None and far_m is None and not needed:
             return None
         return cls(
             DEFAULT_NEAR_M if near_m is None else near_m, DEFAULT_FAR_M if far_m is None else far_m

@@ -58,6 +58,14 @@ python relay.py --protocol v0.2 --occlusion --scene-variant foreground_pillar
 
 `--occlusion` lets objects in front of the doorway hide it. `--scene-variant foreground_pillar` adds a test pillar to try it with.
 
+### Exit clipping (optional)
+
+```bash
+python relay.py --protocol v0.2 --exit-clip --scene-variant exit_wall
+```
+
+`--exit-clip` hides whatever stands behind the exit doorway in the world you look into. `--scene-variant exit_wall` puts a magenta wall there to try it with: without `--exit-clip` it blocks the view. Both options work together: `--occlusion --exit-clip --scene-variant foreground_pillar+exit_wall`.
+
 ## Tests
 
 ```bash

@@ -22,8 +22,16 @@ from relay.compositor.registry import (
     select_compositor,
 )
 from relay.portal.depth import ProjectionRange, depth_without_background
-from relay.portal.geometry import H, W, Player, camera_pitch, count_aperture_pixels
-from relay.session.handshake import apply_gpu_args, negotiate_hello, resolve_adapter_command
+from relay.portal.geometry import H, HALF, W, Player, camera_pitch, count_aperture_pixels
+from relay.portal.oblique import exit_clip_plane
+from relay.portal.transforms import CameraPose, PortalFrame
+from relay.session.handshake import (
+    apply_gpu_args,
+    negotiate_hello,
+    report_feature,
+    report_missing_variants,
+    resolve_adapter_command,
+)
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.barcode import (
     MIN_BARCODE_HEIGHT,
@@ -49,6 +57,10 @@ _REPLY_TRANSFER_GRACE_S = 0.1
 # Longest single wait for more of such a reply before the grace is checked again.
 _TRANSFER_POLL_S = 0.005
 _RECV_CHUNK_BYTES = 262144
+
+# The one doorway of a two-world session: at z=0 in both worlds, open towards +z, as in Player.view().
+DOORWAY = PortalFrame("", "doorway", 0.0, 0.0, 0.0, 0.0, width_m=2 * HALF)
+_FOV_Y_RAD = math.pi / 3
 
 
 def _load_default_adapters() -> list[dict[str, Any]]:
@@ -83,14 +95,16 @@ class Session:
         near_m: float | None = None,
         far_m: float | None = None,
         scene_variant: str = "",
+        exit_clip: bool = False,
     ) -> None:
         """Create a session.
 
         ``request_depth`` turns on foreground occlusion: the active world's depth decides which of its
-        objects are drawn in front of the doorway. ``near_m`` and ``far_m`` are the camera planes that
-        every world must use; without them and without depth each world keeps its own.
-        ``scene_variant`` names a test variant of the scenes; the host only passes the name on. All of
-        these need protocol v0.2 or later.
+        objects are drawn in front of the doorway. ``exit_clip`` hides what stands between the camera and
+        the doorway in the world seen through it. ``near_m`` and ``far_m`` are the camera planes that
+        every world must use; without them, depth or clipping each world keeps its own.
+        ``scene_variant`` names one or more test variants of the scenes, joined with "+"; the host only
+        passes the names on. All of these need protocol v0.2 or later.
         """
         if protocol not in ("v0.1", "v0.2", "v1.0"):
             raise ValueError(
@@ -109,14 +123,12 @@ class Session:
                 f"gpu_watchdog_timeout_ms must be finite and in (0, 2000.0], got {gpu_watchdog_timeout_ms!r}"
             )
 
-        self.projection = ProjectionRange.resolve(near_m, far_m, bool(request_depth))
+        self.projection = ProjectionRange.resolve(near_m, far_m, bool(request_depth or exit_clip))
         self.scene_variant = str(scene_variant)
-        if protocol == "v0.1" and (
-            request_depth or self.scene_variant or self.projection is not None
-        ):
+        if protocol == "v0.1" and (self.scene_variant or self.projection is not None):
             raise ValueError(
-                "request_depth, scene_variant, near_m and far_m need protocol 'v0.2' or 'v1.0'; "
-                "protocol 'v0.1' cannot carry them"
+                "request_depth, exit_clip, scene_variant, near_m and far_m need protocol 'v0.2' or "
+                "'v1.0'; protocol 'v0.1' cannot carry them"
             )
 
         self.width = int(width)
@@ -139,6 +151,7 @@ class Session:
         self.host_adapter_luid = host_adapter_luid
         self.host_device_uuid = host_device_uuid
         self.request_depth = bool(request_depth)
+        self.exit_clip = bool(exit_clip)
         self._gpu_ring_factory = gpu_ring_factory
         self._host_gl_ring_factory = host_gl_ring_factory
         self.gpu_watchdog_timeout_ms = float(gpu_watchdog_timeout_ms)
@@ -174,6 +187,10 @@ class Session:
         self.depth_sides: set[int] = set()
         self.depth_frames_rx: dict[int, int] = {}
         self._depth_warned: set[tuple[int, str]] = set()
+        # Sides that can clip, and how many clipped frames each has been asked for.
+        self.clip_sides: set[int] = set()
+        self.clip_frames_tx: dict[int, int] = {}
+        self._fov_x_rad = 2.0 * math.atan(self.width / self.height * math.tan(_FOV_Y_RAD / 2))
         self._gpu_surfaces: dict[int, dict[str, Any]] = {}
         self._last_gpu_ready_slots: dict[int, tuple[int, int]] = {}
         self._quarantined_sides: set[int] = set()
@@ -625,35 +642,36 @@ class Session:
                         self.channels[side] = channel
                         self.negotiated[side] = ack
                         self.peer_states[side] = "ACTIVE"
-                        if self.scene_variant and msg.get("scene_variant") != self.scene_variant:
-                            print(
-                                f"[relay] World {adapter_id!r} does not have the scene variant "
-                                f"{self.scene_variant!r}; it shows its normal scene",
-                                file=sys.stderr,
-                            )
+                        report_missing_variants(adapter_id, self.scene_variant, msg)
             if self.request_depth:
-                self._select_depth_sides()
+                self.depth_sides = self._sides_with(
+                    "depth_plane",
+                    "Foreground occlusion",
+                    "adapter has no depth plane, so the doorway is drawn over its foreground objects",
+                )
+            if self.exit_clip:
+                self.clip_sides = self._sides_with(
+                    "oblique_clip",
+                    "Exit clipping",
+                    "adapter has no clip mode, so objects behind its doorway can block the view into it",
+                )
         except BaseException:
             self.close()
             raise
 
-    def _select_depth_sides(self) -> None:
-        """Record which worlds can send depth and say so once."""
-        self.depth_sides = {
-            side
-            for side, ack in self.negotiated.items()
-            if ack["selected_features"].get("depth_plane")
-        }
-        ids = [a["id"] for a in self.adapters]
-        have = [ids[s] for s in sorted(self.depth_sides)]
-        lack = [ids[s] for s in sorted(set(self.negotiated) - self.depth_sides)]
-        text = f"[relay] Foreground occlusion: on in {', '.join(have) or 'no world'}"
-        if lack:
-            text += (
-                f"; off in {', '.join(lack)} (adapter has no depth plane, so the doorway is drawn "
-                "over its foreground objects)"
-            )
-        print(text, file=sys.stderr)
+    def _sides_with(self, feature: str, title: str, without: str) -> set[int]:
+        """Return the sides that negotiated ``feature`` and report them once."""
+        sides = {s for s, ack in self.negotiated.items() if ack["selected_features"].get(feature)}
+        ids = {s: self.adapters[s]["id"] for s in sorted(self.negotiated)}
+        report_feature(title, list(ids.values()), {ids[s] for s in sides}, without)
+        return sides
+
+    def _exit_clip_plane(self, side: int, view: dict[str, Any], pitch: float) -> list[float] | None:
+        """Return the clip plane for one world's view of this frame, None for the active world."""
+        if view["active"] or side not in self.clip_sides:
+            return None
+        cam = CameraPose(view["x"], 1.6, view["z"], view["yaw"], pitch)
+        return exit_clip_plane(DOORWAY, cam, self.projection, self._fov_x_rad, _FOV_Y_RAD)
 
     def _warn_depth(self, side: int, reason: str) -> None:
         if (side, reason) not in self._depth_warned:
@@ -1402,8 +1420,14 @@ class Session:
                 # the world behind the doorway does not have to send any.
                 if view["active"] and side in self.depth_sides:
                     req["request_depth"] = True
-                if side in validated_clip_planes:
-                    req["oblique_clip_plane"] = list(validated_clip_planes[side])
+                # A plane belongs to this one request: without the field the adapter must not clip, so a
+                # crossing cannot leave a plane behind.
+                clip_plane = validated_clip_planes.get(side)
+                if clip_plane is None and not skip_this_side:
+                    clip_plane = self._exit_clip_plane(side, view, pitch)
+                if clip_plane is not None:
+                    req["oblique_clip_plane"] = clip_plane
+                    self.clip_frames_tx[side] = self.clip_frames_tx.get(side, 0) + 1
                 if self.telemetry:
                     req["telemetry"] = True
                 if self.debug_barcode:
@@ -1634,6 +1658,7 @@ class Session:
         self.negotiated.clear()
         self.hud_kv.clear()
         self.depth_sides.clear()
+        self.clip_sides.clear()
         self._last_raw_frames.clear()
         self._last_skipped_sides.clear()
         close_comp = getattr(self.compositor, "close", None)

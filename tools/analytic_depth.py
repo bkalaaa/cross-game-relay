@@ -28,6 +28,13 @@ class Box:
 PILLAR_VARIANT = "foreground_pillar"
 PILLAR = Box((0.7, 1.3, 2.0), (0.4, 2.6, 0.4))
 
+# The scene variant "exit_wall" (Section 5.3) adds an unlit magenta wall behind the doorway, an unlit yellow
+# marker just in front of it, an unlit cyan backdrop far beyond it, and a uniform blue sky.
+WALL_VARIANT = "exit_wall"
+WALL = Box((0.0, 1.8, -0.8), (6.0, 3.6, 0.1))
+EXIT_MARKER = Box((-0.9, 1.0, 0.06), (1.0, 1.0, 0.1))
+BACKDROP = Box((0.0, 16.0, 35.0), (12.0, 10.0, 1.0))
+
 
 _CORNERS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
 
