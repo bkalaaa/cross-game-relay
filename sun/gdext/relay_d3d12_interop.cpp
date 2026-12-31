@@ -201,14 +201,6 @@ bool variant_get_int(GDExtensionConstVariantPtr src, int64_t &out) {
     return true;
 }
 
-void init_empty_packed_i64_variant(OpaqueVariant &out) {
-    alignas(16) uint8_t packed_buf[64] = {};
-    g_api.packed_i64_ctor(packed_buf, nullptr);
-    std::memset(out.bytes, 0, sizeof(out.bytes));
-    g_api.from_packed_i64(out.bytes, packed_buf);
-    g_api.packed_i64_dtor(packed_buf);
-}
-
 bool ascii_iequals(const char *a, const char *b) {
     while (*a != '\0' && *b != '\0') {
         char ca = *a++;
@@ -307,10 +299,19 @@ bool read_packed_i64_variant(GDExtensionConstVariantPtr src, std::vector<int64_t
 }
 
 void write_packed_i64_variant(GDExtensionVariantPtr dst, const std::vector<int64_t> &values) {
-    init_empty_packed_i64_variant(*reinterpret_cast<OpaqueVariant *>(dst));
+    alignas(16) uint8_t packed_buf[64] = {};
+    g_api.packed_i64_ctor(packed_buf, nullptr);
     if (values.empty()) {
+        g_api.from_packed_i64(dst, packed_buf);
+        g_api.packed_i64_dtor(packed_buf);
         return;
     }
+
+    OpaqueVariant tmp_var;
+    std::memset(tmp_var.bytes, 0, sizeof(tmp_var.bytes));
+    g_api.from_packed_i64(tmp_var.bytes, packed_buf);
+    g_api.packed_i64_dtor(packed_buf);
+
     OpaqueStringName m_append;
     make_string_name(m_append, "append");
     for (int64_t v : values) {
@@ -321,11 +322,17 @@ void write_packed_i64_variant(GDExtensionVariantPtr dst, const std::vector<int64
         variant_set_int(elem_var.bytes, v);
         const GDExtensionConstVariantPtr call_args[1] = {elem_var.bytes};
         GDExtensionCallError err = {};
-        g_api.variant_call(dst, m_append.bytes, call_args, 1, call_ret.bytes, &err);
+        g_api.variant_call(tmp_var.bytes, m_append.bytes, call_args, 1, call_ret.bytes, &err);
         g_api.variant_destroy(elem_var.bytes);
         g_api.variant_destroy(call_ret.bytes);
     }
     destroy_string_name(m_append);
+
+    alignas(16) uint8_t out_packed[64] = {};
+    g_api.to_packed_i64(out_packed, tmp_var.bytes);
+    g_api.from_packed_i64(dst, out_packed);
+    g_api.packed_i64_dtor(out_packed);
+    g_api.variant_destroy(tmp_var.bytes);
 }
 
 void assign_ptrcall_string(GDExtensionTypePtr r_ret, const std::string &val) {
@@ -337,6 +344,7 @@ void assign_ptrcall_string(GDExtensionTypePtr r_ret, const std::string &val) {
 
 void assign_ptrcall_packed_i64(GDExtensionTypePtr r_ret, const std::vector<int64_t> &values) {
     OpaqueVariant arr_var;
+    std::memset(arr_var.bytes, 0, sizeof(arr_var.bytes));
     write_packed_i64_variant(arr_var.bytes, values);
     if (g_api.packed_i64_dtor != nullptr) {
         g_api.packed_i64_dtor(r_ret);

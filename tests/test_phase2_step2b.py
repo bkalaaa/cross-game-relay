@@ -66,9 +66,11 @@ class GdextStaticContractTests(unittest.TestCase):
         ):
             self.assertIn(token, cpp, f"Missing expected GDExtension token: {token!r}")
 
-        # Zero godot-cpp dependency and no unused proc loads.
+        # Zero godot-cpp dependency, no unused proc loads, and no 64-byte memset helper on caller Variant.
         self.assertNotIn("godot_cpp", cpp)
         self.assertNotIn("string_to_utf8_chars", cpp)
+        self.assertNotIn("init_empty_packed_i64_variant", cpp)
+        self.assertNotIn("reinterpret_cast<OpaqueVariant *>(dst)", cpp)
 
         ps1 = BUILD_PS1.read_text(encoding="utf-8")
         for token in (
@@ -149,6 +151,7 @@ class GdextStaticContractTests(unittest.TestCase):
             "if-no-files-found: error",
             'ClassDB.instantiate("RelayD3D12Interop")',
             '"get_last_error"',
+            '"open_shared_ring"',
             "_win64_console.exe",
             "Start-Process",
             '"--quit"',

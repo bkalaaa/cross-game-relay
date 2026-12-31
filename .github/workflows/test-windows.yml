@@ -118,7 +118,13 @@ jobs:
                   return
               var err = inst.call("get_last_error")
               var luid = inst.call("get_adapter_luid")
-              print("RelayD3D12Interop instantiated OK (err=", err, ", luid=", luid, ")")
+              var empty_res: PackedInt64Array = inst.call("open_shared_ring", PackedInt64Array(), 0)
+              var err_str: String = inst.call("get_last_error")
+              if empty_res.size() != 0 or err_str == "":
+                  print("FAIL: unexpected open_shared_ring result (size=", empty_res.size(), ", err=", err_str, ")")
+                  quit(1)
+                  return
+              print("RelayD3D12Interop instantiated OK (init_err=", err, ", luid=", luid, ", ring_err=", err_str, ")")
               inst = null
               quit(0)
           '@ | Set-Content -Path $checkScript -Encoding Ascii
