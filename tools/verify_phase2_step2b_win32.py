@@ -1,20 +1,31 @@
 """RTX 3060 Ti hardware verification runner for Phase 2 Step 2B (dual-GPU: Godot + Panda3D).
 
-Executes the 6 Step 2B dual-GPU hardware exit gates with BOTH adapters (sun and moon)
+Executes the 9 Step 2B dual-GPU hardware exit gates with BOTH adapters (sun and moon)
 negotiating ``gpu_win32_nt`` simultaneously under ``--transport gpu --compositor gpu``:
   1. Same-backend parity: forward_plus+d3d12 CPU (RELAY_FORCE_CPU=1) vs forward_plus+d3d12 GPU
      (MAE <= 1.5/255, p99 <= 6.0/255, SSIM >= 0.995; 0 inline bytes in GPU mode), including the
      frames on both sides of a doorway crossing.
   2. 500-frame barcode integrity sweep across BOTH adapters (0 torn, 0 stale, 0 inline bytes).
-  3. 10,000-frame leak soak on the host and the process tree of every adapter: handles <= +16,
+  3. 10,000-frame leak soak in a window presented from the GPU, on the host and the process tree of every adapter: handles <= +16,
      private memory <= +64 MB, dedicated VRAM < +16 MB. An unmeasured value or an exited process
-     fails the gate.
+     fails the gate, and so does a CPU readback.
   4. Mid-frame adapter kill / bounded watchdog test (TerminateProcess -> host survives < 500 ms,
      SEALED_FALLBACK, handle delta <= 16, 0 stale frames over 60 more frames).
-  5. Playable build: the scripted ``relay.py --check`` walk on the GPU and the CPU transport.
-  6. Multi-resolution benchmark (default 640x360, 1280x720, 1920x1080): GPU vs CPU transport on the
-     same engine backends. Phase 1 (38.707 ms p50) and Step 2A (6.436 ms p50) are 640x360 baselines
-     and are only compared at that resolution.
+  5. Direct present (W2.3): the window equals the surface output, HUD included, and 120 more
+     presented frames make no CPU readback.
+  6. 500-frame barcode sweep of BOTH adapters in a presented session: the checks are queued on the
+     GPU and read some frames later, so that they cannot hide a missing fence. One result per peer
+     and frame.
+  7. Adapter kill while presented frames may still be queued on the GPU.
+  8. Playable build: the scripted ``relay.py --check`` walk on the GPU and the CPU transport, and
+     120 frames of ``play`` in the presented window.
+  9. Multi-resolution benchmark (default 640x360, 1280x720, 1920x1080): GPU vs CPU transport on the
+     same engine backends, once up to the finished present and once up to the composited picture as
+     in the earlier reports. Phase 1 (38.707 ms p50, display included) and Step 2A (6.436 ms p50,
+     composited) are 640x360 baselines, only compared there and with the figure that ends alike.
+     Fails if the driver reports vsync.
+
+A gate that needs the presented window fails if the window cannot present from the GPU.
 
 After a GPU fallback the host keeps compositing a sealed doorway, so a gate can look healthy while
 one adapter renders nothing. Every gate therefore requires BOTH peers to still be ACTIVE (ADR-016).
@@ -44,23 +55,34 @@ from tools._process_metrics import process_handle_count
 from tools._verify_common import (
     BASELINE_RESOLUTION,
     MAX_HANDLE_DELTA,
+    MAX_KILL_RECOVERY_MS,
+    POST_KILL_FRAMES,
+    PRESENT_PLAY_FRAMES,
+    PresentCount,
+    bench_key,
     benchmark_markdown,
+    git_label,
+    git_state,
     kill_adapter,
+    open_window,
     parity_poses,
     require_peers_active,
     run_bench_frames,
     run_gate,
+    run_present_barcode_gate,
+    run_present_gate,
+    run_present_kill_gate,
     run_soak,
     slowest_frames_markdown,
     soak_markdown,
     soak_thresholds,
+    vsync_failure,
     write_bench_csv,
 )
 
 PHASE1_RTX3060TI_BASELINE_P50_MS = 38.707
 STEP2A_RTX3060TI_BASELINE_P50_MS = 6.436  # Commit dce8c2f, both peers ACTIVE (ADR-018).
-MAX_KILL_RECOVERY_MS = 500.0
-POST_KILL_FRAMES = 60
+PRESENT_GATE_NAME = "Direct GPU present equals the surface output, without a CPU readback"
 PLAYABLE_GATE_NAME = "Playable build walkthrough (--transport gpu and cpu)"
 _SW_KEYWORDS = ("llvmpipe", "softpipe", "swrast", "swiftshader", "basic render", "warp", "gdi generic")
 
@@ -214,9 +236,39 @@ def _build_plan(args: argparse.Namespace, resolutions: list[tuple[int, int]]) ->
                 },
             },
             {
+                "id": "present",
+                "name": PRESENT_GATE_NAME,
+                "frames": PRESENT_PLAY_FRAMES,
+                "thresholds": {"max_channel_diff": 0, "readbacks": 0},
+            },
+            {
+                "id": "present_barcode",
+                "name": f"{args.barcode_frames}-frame dual-GPU barcode sweep in a presented session",
+                "frames": args.barcode_frames,
+                "thresholds": {
+                    "checks": 2 * args.barcode_frames,
+                    "tearing": 0,
+                    "stale": 0,
+                    "missed": 0,
+                    "readbacks": 0,
+                },
+            },
+            {
+                "id": "present_kill",
+                "name": f"Adapter kill in a presented session ({args.kill_adapter})",
+                "kill_adapter": args.kill_adapter,
+                "thresholds": {
+                    "max_recovery_ms": MAX_KILL_RECOVERY_MS,
+                    "expected_peer_state": "SEALED_FALLBACK",
+                    "expected_survivor_state": "ACTIVE",
+                    "readbacks": 0,
+                },
+            },
+            {
                 "id": "playable",
                 "name": PLAYABLE_GATE_NAME,
-                "thresholds": {"crossings": 2, "scores": [3, 3]},
+                "presented_play_frames": PRESENT_PLAY_FRAMES,
+                "thresholds": {"crossings": 2, "scores": [3, 3], "presented_play_readbacks": 0},
             },
             {
                 "id": "benchmark",
@@ -236,6 +288,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         "# Relay Phase 2 Step 2B Verification Report (Dual-GPU: Godot + Panda3D)",
         "",
         f"- **Provenance:** `{report['provenance']}`",
+        f"- **Commit:** `{git_label(report['git'])}`",
         f"- **Overall Result:** `{'PASS' if report['passed'] else 'FAIL'}`",
         f"- **Resolutions:** `{', '.join(report.get('resolutions', [report['resolution']]))}`",
         f"- **DXGI AdapterLuid:** `{report.get('probe', {}).get('adapter_luid', 'unknown')}`",
@@ -406,19 +459,7 @@ def _run_gate_handle_soak(
     height: int,
     out_dir: Path,
 ) -> dict[str, Any]:
-    sess = relay_mod.Session(
-        width=width,
-        height=height,
-        out_dir=out_dir / "handle_soak",
-        telemetry=True,
-        protocol="v0.2",
-        transport="gpu",
-        compositor="gpu",
-        gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
-    )
-    try:
-        sess.launch(godot=args.godot)
-        _require_dual_gpu_transport(sess, "handle_soak")
+    with _presented_session(relay_mod, args, width, height, out_dir / "handle_soak", "handle_soak") as sess:
         return run_soak(
             sess,
             relay_mod.Player,
@@ -426,8 +467,92 @@ def _run_gate_handle_soak(
             name=f"{args.soak_frames}-frame handle, memory and VRAM leak soak (host + sun + moon)",
             frames=args.soak_frames,
         )
-    finally:
-        sess.close()
+
+
+@contextlib.contextmanager
+def _presented_session(
+    relay_mod: Any,
+    args: argparse.Namespace,
+    width: int,
+    height: int,
+    out_dir: Path,
+    gate_name: str,
+    *,
+    transport: str = "gpu",
+    adapters: list[dict[str, Any]] | None = None,
+    vsync: bool = False,
+    debug_barcode: bool = False,
+) -> Iterator[Any]:
+    """A launched session that presents from the GPU into its own window."""
+    with open_window(relay_mod, vsync=vsync) as presenter:
+        sess = relay_mod.Session(
+            width=width,
+            height=height,
+            out_dir=out_dir,
+            telemetry=True,
+            adapters=adapters,
+            protocol="v0.2",
+            transport=transport,
+            compositor="gpu",
+            debug_barcode=debug_barcode,
+            gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
+            presenter=presenter,
+        )
+        try:
+            sess.launch(godot=args.godot)
+            if transport == "gpu":
+                _require_dual_gpu_transport(sess, gate_name)
+            presenter.show()
+            yield sess
+        finally:
+            sess.close()
+
+
+def _run_gate_present(
+    relay_mod: Any, args: argparse.Namespace, width: int, height: int, out_dir: Path
+) -> dict[str, Any]:
+    with _presented_session(relay_mod, args, width, height, out_dir / "present", "present") as sess:
+        return run_present_gate(
+            sess,
+            relay_mod.Player,
+            spec_id="present",
+            name=PRESENT_GATE_NAME,
+            frames=PRESENT_PLAY_FRAMES,
+            render_label=relay_mod.label_font(26),
+        )
+
+
+def _run_gate_present_barcode(
+    relay_mod: Any, args: argparse.Namespace, width: int, height: int, out_dir: Path
+) -> dict[str, Any]:
+    with _presented_session(
+        relay_mod, args, width, height, out_dir / "present_barcode", "present_barcode", debug_barcode=True
+    ) as sess:
+        return run_present_barcode_gate(
+            sess,
+            relay_mod.Player,
+            spec_id="present_barcode",
+            name=f"{args.barcode_frames}-frame dual-GPU barcode sweep in a presented session",
+            frames=args.barcode_frames,
+        )
+
+
+def _run_gate_present_kill(
+    relay_mod: Any, args: argparse.Namespace, width: int, height: int, out_dir: Path
+) -> dict[str, Any]:
+    # With vsync the swap can hold back queued work, which is the harder case for the teardown.
+    with _presented_session(
+        relay_mod, args, width, height, out_dir / "present_kill", "present_kill", vsync=True
+    ) as sess:
+        sides = {str(cfg["id"]): side for side, cfg in enumerate(sess.adapters)}
+        return run_present_kill_gate(
+            sess,
+            relay_mod.Player,
+            sides[args.kill_adapter],
+            spec_id="present_kill",
+            name=f"Adapter kill in a presented session ({args.kill_adapter})",
+            render_label=relay_mod.label_font(26),
+        )
 
 
 def _run_gate_watchdog_kill(
@@ -554,15 +679,30 @@ def _run_gate_playable(
                 frames[transport] = int(sess.serial)
             finally:
                 sess.close()
+        with _presented_session(
+            relay_mod, args, width, height, out_dir / "playable" / "presented", "playable", vsync=True
+        ) as sess:
+            count = PresentCount(sess)
+            relay_mod.play(sess, PRESENT_PLAY_FRAMES)
+            require_peers_active(sess, "playable:presented")
+            failures = count.failures(PRESENT_PLAY_FRAMES)
+            window = sess.presenter.describe()
     finally:
         # No later gate handles window events, so the game window would hang through the benchmark.
         pg.display.quit()
     return {
         "id": "playable",
         "name": PLAYABLE_GATE_NAME,
-        "passed": True,
-        "metrics": {"frames": frames},
-        "summary": ", ".join(f"{t}: {n} frames, two crossings, scores kept" for t, n in frames.items()),
+        "passed": not failures,
+        "metrics": {"frames": frames, "presented_play": {**count.metrics(), "window": window}},
+        "summary": ", ".join(
+            [
+                *(f"{t}: {n} frames, two crossings, scores kept" for t, n in frames.items()),
+                f"presented play: {count.metrics()['presented_frames']} frames, "
+                f"readbacks={count.metrics()['readbacks']} ({window})",
+                *(f"FAILED {failure}" for failure in failures),
+            ]
+        ),
     }
 
 
@@ -583,17 +723,45 @@ def _run_gate_benchmark(
     rows: list[dict[str, Any]] = []
     per_res: dict[str, Any] = {}
 
-    def _measure(width: int, height: int, transport: str, run_id: int) -> dict[str, Any]:
+    def _measure(width: int, height: int, transport: str, presented: bool, run_id: int) -> dict[str, Any]:
         res_label = f"{width}x{height}"
-        gate_name = f"benchmark:{res_label}:{transport}"
+        key = bench_key(transport, presented)
+        gate_name = f"benchmark:{res_label}:{key}"
         on_cpu = transport == "cpu"
+        adapters = _adapters_with_windows_gpu_args(relay_mod.ADAPTERS) if on_cpu else None
+
+        def _frames(sess: Any) -> dict[str, Any]:
+            return run_bench_frames(
+                sess,
+                relay_mod.Player,
+                frames=args.bench_cpu_frames if on_cpu else args.bench_frames,
+                label=f"{res_label} {key}",
+                gate_name=gate_name,
+                renderer_kind=renderer_kind,
+                notes=f"step2b_{key}",
+                rows=rows,
+                run_id=run_id,
+            )
+
         with _force_cpu_env(on_cpu):
+            if presented:
+                with _presented_session(
+                    relay_mod,
+                    args,
+                    width,
+                    height,
+                    bench_dir / res_label / key,
+                    gate_name,
+                    transport=transport,
+                    adapters=adapters,
+                ) as sess:
+                    return _frames(sess)
             sess = relay_mod.Session(
                 width=width,
                 height=height,
-                out_dir=bench_dir / res_label / transport,
+                out_dir=bench_dir / res_label / key,
                 telemetry=True,
-                adapters=_adapters_with_windows_gpu_args(relay_mod.ADAPTERS) if on_cpu else None,
+                adapters=adapters,
                 protocol="v0.2",
                 transport=transport,
                 compositor="gpu",
@@ -603,64 +771,65 @@ def _run_gate_benchmark(
                 sess.launch(godot=args.godot)
                 if not on_cpu:
                     _require_dual_gpu_transport(sess, gate_name)
-                return run_bench_frames(
-                    sess,
-                    relay_mod.Player,
-                    frames=args.bench_cpu_frames if on_cpu else args.bench_frames,
-                    label=f"{res_label} {transport}",
-                    gate_name=gate_name,
-                    renderer_kind=renderer_kind,
-                    notes="step2b_cpu_reference" if on_cpu else "step2b_dual_gpu_uncapped",
-                    rows=rows,
-                    run_id=run_id,
-                )
+                return _frames(sess)
             finally:
                 sess.close()
 
     run_id = 0
     for width, height in resolutions:
         entry: dict[str, Any] = {"errors": [], "frame_timings": {}}
-        for transport in ("gpu", "cpu"):
+        for transport, presented in (("gpu", True), ("cpu", True), ("gpu", False), ("cpu", False)):
             run_id += 1
+            key = bench_key(transport, presented)
             try:
-                stats = _measure(width, height, transport, run_id)
-                entry[transport] = stats
-                entry["frame_timings"][transport] = stats.pop("frame_timing")
+                stats = _measure(width, height, transport, presented, run_id)
+                entry[key] = stats
+                if why := vsync_failure(stats):
+                    entry["errors"].append(f"{key}: {why}")
+                entry["frame_timings"][key] = stats.pop("frame_timing")
             except Exception as exc:
-                entry["errors"].append(f"{transport}: {type(exc).__name__}: {exc}")
+                entry["errors"].append(f"{key}: {type(exc).__name__}: {exc}")
                 timings = getattr(exc, "frame_timings", None)
                 if timings is not None:
-                    entry["frame_timings"][transport] = timings.metrics()
-        gpu, cpu = entry.get("gpu"), entry.get("cpu")
-        if gpu is not None and (any(gpu["readback_p50_ms"].values()) or gpu["max_bytes_rx_total"]):
-            entry["errors"].append(
-                f"gpu: pixels crossed the CPU (readback p50 {gpu['readback_p50_ms']} ms, "
-                f"bytes_rx={gpu['max_bytes_rx_total']})"
-            )
-        if gpu is not None and cpu is not None:
-            entry["speedup_vs_cpu"] = cpu["e2e_p50_ms"] / gpu["e2e_p50_ms"]
-        if gpu is not None and f"{width}x{height}" == BASELINE_RESOLUTION:
-            entry["speedup_vs_phase1"] = PHASE1_RTX3060TI_BASELINE_P50_MS / gpu["e2e_p50_ms"]
-            entry["speedup_vs_step2a"] = STEP2A_RTX3060TI_BASELINE_P50_MS / gpu["e2e_p50_ms"]
+                    entry["frame_timings"][key] = timings.metrics()
+        for presented in (True, False):
+            key = bench_key("gpu", presented)
+            gpu, cpu = entry.get(key), entry.get(bench_key("cpu", presented))
+            if gpu is not None and (any(gpu["readback_p50_ms"].values()) or gpu["max_bytes_rx_total"]):
+                entry["errors"].append(
+                    f"{key}: pixels crossed the CPU (readback p50 {gpu['readback_p50_ms']} ms, "
+                    f"bytes_rx={gpu['max_bytes_rx_total']})"
+                )
+            if gpu is not None and cpu is not None:
+                entry[bench_key("speedup_vs_cpu", presented)] = cpu["e2e_p50_ms"] / gpu["e2e_p50_ms"]
+        if f"{width}x{height}" == BASELINE_RESOLUTION:
+            # Each baseline is compared with the figure that ends where the baseline ended.
+            if "gpu" in entry:
+                entry["speedup_vs_phase1"] = PHASE1_RTX3060TI_BASELINE_P50_MS / entry["gpu"]["e2e_p50_ms"]
+            if "gpu_composited" in entry:
+                entry["speedup_vs_step2a"] = (
+                    STEP2A_RTX3060TI_BASELINE_P50_MS / entry["gpu_composited"]["e2e_p50_ms"]
+                )
         entry["passed"] = not entry["errors"]
         per_res[f"{width}x{height}"] = entry
     write_bench_csv(csv_path, relay_mod.BENCH_COLUMNS, rows)
 
     summaries: list[str] = []
     for res, m in per_res.items():
-        parts = [
-            f"{t} p50={m[t]['e2e_p50_ms']:.3f} ms (p95={m[t]['e2e_p95_ms']:.3f}, "
-            f"p99={m[t]['e2e_p99_ms']:.3f}, {m[t]['timing_summary']}, {m[t]['frames']} frames)"
-            for t in ("gpu", "cpu")
-            if t in m
-        ]
-        if "speedup_vs_cpu" in m:
-            parts.append(f"{m['speedup_vs_cpu']:.2f}x vs CPU transport")
-        if "speedup_vs_phase1" in m:
-            parts.append(
-                f"{m['speedup_vs_phase1']:.2f}x vs Phase 1 and {m['speedup_vs_step2a']:.2f}x vs "
-                f"Step 2A ({BASELINE_RESOLUTION} baselines)"
-            )
+        parts = []
+        for presented in (True, False):
+            parts += [
+                f"{t} {'presented' if presented else 'composited'} p50={r['e2e_p50_ms']:.3f} ms "
+                f"(p95={r['e2e_p95_ms']:.3f}, p99={r['e2e_p99_ms']:.3f}, {r['timing_summary']}, "
+                f"{r['frames']} frames)"
+                for t in ("gpu", "cpu")
+                if (r := m.get(bench_key(t, presented))) is not None
+            ]
+            if (speedup := m.get(bench_key("speedup_vs_cpu", presented))) is not None:
+                parts.append(f"{speedup:.2f}x vs CPU transport")
+        for baseline, label in (("phase1", "Phase 1 (presented"), ("step2a", "Step 2A (composited")):
+            if f"speedup_vs_{baseline}" in m:
+                parts.append(f"{m[f'speedup_vs_{baseline}']:.2f}x vs {label}, {BASELINE_RESOLUTION} baseline)")
         parts += [f"FAILED {err}" for err in m["errors"]]
         summaries.append(f"{res}: {', '.join(parts)}")
     return {
@@ -693,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--resolutions",
         default="640x360,1280x720,1920x1080",
-        help="Comma-separated WxH list for W2.6 benchmark; first entry is used for gates 1-4",
+        help="Comma-separated WxH list for W2.6 benchmark; the first entry is used for the other gates",
     )
     parser.add_argument("--barcode-frames", type=int, default=500)
     parser.add_argument("--soak-frames", type=int, default=10000)
@@ -709,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the 6-gate dual-GPU verification plan and exit 0 without running hardware tests",
+        help="Print the 9-gate dual-GPU verification plan and exit 0 without running hardware tests",
     )
     args = parser.parse_args(argv)
 
@@ -745,10 +914,13 @@ def main(argv: list[str] | None = None) -> int:
     provenance = _provenance_label(probe)
     renderer_kind = "software" if provenance.startswith("[SW:") else "hardware"
     primary_w, primary_h = resolutions[0]
+    git = git_state(REPO_ROOT)
     print(f"=== Relay Phase 2 Step 2B Dual-GPU Verification {provenance} ===")
+    print(f"Commit: {git_label(git)}")
     if not probe.get("step2a_ready"):
         report = {
             "provenance": provenance,
+            "git": git,
             "resolution": f"{primary_w}x{primary_h}",
             "resolutions": [f"{w}x{h}" for w, h in resolutions],
             "probe": probe,
@@ -783,6 +955,13 @@ def main(argv: list[str] | None = None) -> int:
             "barcode": lambda: _run_gate_barcode(relay_mod, args, primary_w, primary_h, args.out_dir, renderer_kind),
             "handle_soak": lambda: _run_gate_handle_soak(relay_mod, args, primary_w, primary_h, args.out_dir),
             "watchdog_kill": lambda: _run_gate_watchdog_kill(relay_mod, args, primary_w, primary_h, args.out_dir),
+            "present": lambda: _run_gate_present(relay_mod, args, primary_w, primary_h, args.out_dir),
+            "present_barcode": lambda: _run_gate_present_barcode(
+                relay_mod, args, primary_w, primary_h, args.out_dir
+            ),
+            "present_kill": lambda: _run_gate_present_kill(
+                relay_mod, args, primary_w, primary_h, args.out_dir
+            ),
             "playable": lambda: _run_gate_playable(relay_mod, args, primary_w, primary_h, args.out_dir),
             "benchmark": lambda: _run_gate_benchmark(
                 relay_mod, args, resolutions, args.out_dir, provenance, renderer_kind
@@ -799,6 +978,7 @@ def main(argv: list[str] | None = None) -> int:
     passed = all(g["passed"] for g in gates)
     report = {
         "provenance": provenance,
+        "git": git,
         "renderer_kind": renderer_kind,
         "resolution": f"{primary_w}x{primary_h}",
         "resolutions": [f"{w}x{h}" for w, h in resolutions],

@@ -89,6 +89,55 @@ def grows_by(mb_per_read: float, start: float = 200.0) -> Callable[[], float]:
     return _read
 
 
+class StubPresenter:
+    """Window double: counts frames and readbacks, and never opens anything."""
+
+    size = (96, 54)
+    swap_interval = 0
+    opened: list[StubPresenter] = []
+
+    def __init__(self, vsync: bool = False) -> None:
+        self.vsync = vsync
+        self.frames = 0
+        self.readbacks = 0
+        self.shown = False
+        self.closed = False
+
+    @classmethod
+    def open(cls, mode: str, compositor: str, *, caption: str, vsync: bool) -> StubPresenter:
+        assert (mode, compositor) == ("gpu", "gpu"), "a gate must not allow a fallback"
+        cls.opened.append(cls(vsync))
+        return cls.opened[-1]
+
+    def show(self) -> None:
+        self.shown = True
+
+    def describe(self) -> str:
+        return "stub window"
+
+    def __enter__(self) -> StubPresenter:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.closed = True
+
+
+def stub_label(text: str) -> Any:
+    import pygame as pg
+
+    surface = pg.Surface((4 + len(text) % 5, 4))
+    surface.fill("#14203a")
+    return surface
+
+
+def stub_play(session: Any, frame_limit: int) -> None:
+    from relay.portal.geometry import Player
+
+    for _ in range(frame_limit):
+        session.frame(Player(), 0.0)
+        session.present()
+
+
 class StubVerifySession:
     """Session double on a machine where every interop library is built.
 
@@ -103,6 +152,13 @@ class StubVerifySession:
     terminated_pids: list[int] = []
     frames_after_kill = 0
     frames_before_death = 0  # frames the killed adapter still delivers
+    readbacks_per_present = 0  # like a present path that still copies pixels to the CPU
+    window_error = 0  # added to every pixel of the window, like a wrong scaling shader
+    drop_present_at: int | None = None  # this frame never reaches the window
+    # What happens to the check of `barcode_fault_frame`: tearing, stale, missed, absent, twice or
+    # wrong_source.
+    barcode_fault: str | None = None
+    barcode_fault_frame = 12
 
     def __init__(
         self,
@@ -110,8 +166,13 @@ class StubVerifySession:
         height: int = 360,
         transport: str = "auto",
         adapters: list[dict[str, Any]] | None = None,
+        presenter: Any = None,
         **_kwargs: Any,
     ) -> None:
+        type(self).terminated_pids.clear()  # Every kill gate starts with living adapters.
+        type(self).frames_after_kill = 0
+        self.presenter = presenter
+        self._readbacks = 0
         self.width = width
         self.height = height
         self.protocol = "v0.2"
@@ -132,7 +193,10 @@ class StubVerifySession:
         )
         self.peer_states = {0: "ACTIVE", 1: "ACTIVE"}
         self.last_watchdog_error = ""
-        self.barcode_stats = {"checked_frames": 0, "tearing_frames": 0, "stale_frames": 0}
+        self.barcode_stats = {
+            "checked_frames": 0, "tearing_frames": 0, "stale_frames": 0, "gpu_unfinished": 0,
+        }
+        self._barcode_results: list[dict[str, Any]] = []
         self.serial = 0
         self.last_metrics: dict[str, Any] = {}
 
@@ -143,10 +207,34 @@ class StubVerifySession:
         self.peer_states[side] = "SEALED_FALLBACK"
         self.last_watchdog_error = reason
 
-    def frame(self, p: Any, _t: float) -> Any:
+    @property
+    def readbacks(self) -> int:
+        return self._readbacks + self.presenter.readbacks
+
+    def read_surface(self) -> Any:
+        self._readbacks += 1
+        return self._surface()
+
+    def present(self, labels: Any = (), *, wait_complete: bool = False, capture: bool = False) -> Any:
         import numpy as np
         import pygame as pg
 
+        cls = type(self)
+        if self.serial != cls.drop_present_at:
+            self.presenter.frames += 1
+        self.presenter.readbacks += cls.readbacks_per_present
+        self.last_metrics.update(scale_ms=0.0, present_ms=0.0, gpu_wait_ms=0.5 if wait_complete else 0.0)
+        if not capture:
+            return None
+        self.presenter.readbacks += 1
+        window = pg.transform.scale(self._surface(), self.presenter.size)
+        for pos, text in labels:
+            window.blit(stub_label(text), pos)
+        width, height = self.presenter.size
+        shown = np.frombuffer(pg.image.tobytes(window, "RGB"), np.uint8).reshape(height, width, 3)
+        return shown + np.uint8(cls.window_error)
+
+    def frame(self, p: Any, _t: float) -> Any:
         self.serial += 1
         cls = type(self)
         if cls.raise_at_frame is not None and self.serial == cls.raise_at_frame:
@@ -158,6 +246,7 @@ class StubVerifySession:
             if cls.frames_after_kill > cls.frames_before_death:
                 self._seal(0 if cls.terminated_pids[0] == 3100 else 1, "disconnected mid-frame")
         self.barcode_stats["checked_frames"] += cls.checks_per_frame
+        self._queue_barcode_results()
         self.last_metrics = {
             "bytes_rx_total": 0,
             "t_frame_start_ns": time.perf_counter_ns(),
@@ -167,13 +256,38 @@ class StubVerifySession:
             "straggler_id": "sun",
             **dict.fromkeys(
                 (
-                    "aperture_px", "aperture_frac", "dispatch_ms", "host_wait_first_ms",
-                    "host_wait_second_ms", "ipc_overhead_ms", "flip_ms", "mask_ms",
-                    "copy_blend_ms", "facade_trim_ms", "surf_ms",
+                    "aperture_px", "aperture_frac", "release_wait_ms", "dispatch_ms",
+                    "host_wait_first_ms", "host_wait_second_ms", "ipc_overhead_ms", "flip_ms", "mask_ms",
+                    "copy_blend_ms", "facade_trim_ms", "surf_ms", "composite_ms", "readback_ms",
                 ),
                 0.0,
             ),
         }
+        return None if self.presenter is not None else self._surface()
+
+    def _queue_barcode_results(self) -> None:
+        cls = type(self)
+        for side, info in self.negotiated.items():
+            source = "inline" if info["selected_transport"] == "cpu_rgb8_tcp" else "gpu"
+            fault = cls.barcode_fault if (self.serial, side) == (cls.barcode_fault_frame, 1) else None
+            res = {
+                "frame_id": self.serial, "side": side, "ids": [self.serial] * 4,
+                "source": "other" if fault == "wrong_source" else source,
+                **{key: fault == key for key in ("tearing", "stale", "missed")},
+            }
+            self._barcode_results += [res] * {"absent": 0, "twice": 2}.get(fault or "", 1)
+
+    def take_barcode_results(self, *, finish: bool = False) -> list[dict[str, Any]]:
+        # The newest frame's results come later, as from a GPU.
+        ready = [r for r in self._barcode_results if finish or r["frame_id"] < self.serial]
+        self._barcode_results = [r for r in self._barcode_results if r not in ready]
+        return ready
+
+    @staticmethod
+    def _surface() -> Any:
+        import numpy as np
+        import pygame as pg
+
         pixels = np.random.default_rng(0).integers(0, 255, (36, 64, 3), dtype=np.uint8)
         return pg.image.frombuffer(pixels.tobytes(), (64, 36), "RGB")
 

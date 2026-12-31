@@ -1,16 +1,25 @@
 """RTX 3060 Ti hardware verification runner for Phase 2 Step 2A (Panda3D Win32 zero-copy interop).
 
-Executes the 5 Step 2A hardware exit gates:
+Executes the 8 Step 2A hardware exit gates:
   1. Same-backend parity: cpu vs gpu_win32_nt (MAE <= 1.5/255, p99 <= 6.0/255, SSIM >= 0.995;
      strictly stronger than the Step 2A floor MAE < 2.0/255, SSIM > 0.99), including the frames on
      both sides of a doorway crossing.
   2. 500-frame barcode integrity sweep (0 torn, 0 stale, 0 out-of-order frames).
-  3. 10,000-frame leak soak on the host and the process tree of every adapter: handles <= +16,
+  3. 10,000-frame leak soak in a window presented from the GPU, on the host and the process tree of every adapter: handles <= +16,
      private memory <= +64 MB, dedicated VRAM < +16 MB. An unmeasured value or an exited process
-     fails the gate.
+     fails the gate, and so does a CPU readback.
   4. Mid-frame adapter kill / bounded watchdog test (TerminateProcess -> host survives < 500 ms,
      SEALED_FALLBACK, handle delta <= 16, 0 stale frames over 60 more frames).
-  5. 500-frame throughput benchmark vs Phase 1 RTX 3060 Ti baseline (38.707 ms p50 at 640x360).
+  5. Direct present (W2.3): the window equals the surface output, HUD included, and 120 more
+     presented frames make no CPU readback.
+  6. 500-frame barcode sweep in a presented session: the checks are queued on the GPU and read some
+     frames later, so that they cannot hide a missing fence. One result per peer and frame.
+  7. Adapter kill while presented frames may still be queued on the GPU.
+  8. 500-frame benchmark on the GPU and the CPU transport, up to the finished present. Only that
+     figure is compared with the Phase 1 RTX 3060 Ti baseline (38.707 ms p50 at 640x360), which also
+     included the display. It fails if the driver reports vsync. The composited figure of the earlier reports is kept beside it.
+
+A gate that needs the presented window fails if the window cannot present from the GPU.
 
 Sun always runs over CPU transport here, even if its Step 2B interop library is built, so results
 stay comparable with the earlier Step 2A runs. A gate fails if any other adapter negotiates the GPU.
@@ -23,6 +32,7 @@ surviving peer after 60 more frames (ADR-016).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import os
@@ -30,7 +40,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
@@ -43,21 +53,33 @@ from tools._process_metrics import process_handle_count
 from tools._verify_common import (
     BASELINE_RESOLUTION,
     MAX_HANDLE_DELTA,
+    MAX_KILL_RECOVERY_MS,
+    POST_KILL_FRAMES,
+    PRESENT_PLAY_FRAMES,
+    bench_key,
+    benchmark_markdown,
+    git_label,
+    git_state,
     kill_adapter,
+    open_window,
     parity_poses,
     require_peers_active,
     run_bench_frames,
     run_gate,
+    run_present_barcode_gate,
+    run_present_gate,
+    run_present_kill_gate,
     run_soak,
     slowest_frames_markdown,
     soak_markdown,
     soak_thresholds,
+    vsync_failure,
     write_bench_csv,
 )
 
 PHASE1_RTX3060TI_BASELINE_P50_MS = 38.707
-MAX_KILL_RECOVERY_MS = 500.0
-POST_KILL_FRAMES = 60
+PRESENT_GATE_NAME = "Direct GPU present equals the surface output, without a CPU readback"
+PRESENT_KILL_GATE_NAME = "Adapter kill in a presented session"
 ADAPTER_UNDER_TEST = "moon"
 _SW_KEYWORDS = ("llvmpipe", "softpipe", "swrast", "swiftshader", "basic render", "warp", "gdi generic")
 
@@ -162,9 +184,38 @@ def _build_plan(args: argparse.Namespace) -> dict[str, Any]:
                 },
             },
             {
+                "id": "present",
+                "name": PRESENT_GATE_NAME,
+                "frames": PRESENT_PLAY_FRAMES,
+                "thresholds": {"max_channel_diff": 0, "readbacks": 0},
+            },
+            {
+                "id": "present_barcode",
+                "name": f"{args.barcode_frames}-frame barcode sweep in a presented session",
+                "frames": args.barcode_frames,
+                "thresholds": {
+                    "checks": 2 * args.barcode_frames,
+                    "tearing": 0,
+                    "stale": 0,
+                    "missed": 0,
+                    "readbacks": 0,
+                },
+            },
+            {
+                "id": "present_kill",
+                "name": PRESENT_KILL_GATE_NAME,
+                "thresholds": {
+                    "max_recovery_ms": MAX_KILL_RECOVERY_MS,
+                    "expected_peer_state": "SEALED_FALLBACK",
+                    "expected_survivor_state": "ACTIVE",
+                    "readbacks": 0,
+                },
+            },
+            {
                 "id": "benchmark",
                 "name": f"{args.bench_frames}-frame throughput benchmark vs Phase 1 baseline",
                 "frames": args.bench_frames,
+                "cpu_reference_frames": args.bench_cpu_frames,
                 "phase1_baseline_p50_ms": PHASE1_RTX3060TI_BASELINE_P50_MS,
             },
         ],
@@ -176,6 +227,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         "# Relay Phase 2 Step 2A Verification Report",
         "",
         f"- **Provenance:** `{report['provenance']}`",
+        f"- **Commit:** `{git_label(report['git'])}`",
         f"- **Overall Result:** `{'PASS' if report['passed'] else 'FAIL'}`",
         f"- **Resolution:** `{report['resolution']}`",
         f"- **DXGI AdapterLuid:** `{report.get('probe', {}).get('adapter_luid', 'unknown')}`",
@@ -188,6 +240,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         summary = gate.get("summary", "")
         lines.append(f"| {gate['name']} | **{status}** | {summary} |")
     lines.append("")
+    lines += benchmark_markdown(report["gates"])
     lines += soak_markdown(report["gates"])
     lines += slowest_frames_markdown(report["gates"])
     return "\n".join(lines)
@@ -325,20 +378,7 @@ def _run_gate_handle_soak(
     args: argparse.Namespace,
     out_dir: Path,
 ) -> dict[str, Any]:
-    sess = relay_mod.Session(
-        width=args.width,
-        height=args.height,
-        out_dir=out_dir / "handle_soak",
-        telemetry=True,
-        adapters=_step2a_adapters(relay_mod),
-        protocol="v0.2",
-        transport="auto",
-        compositor="gpu",
-        gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
-    )
-    try:
-        sess.launch(godot=args.godot)
-        _require_step2a_transports(sess, "handle_soak")
+    with _presented_session(relay_mod, args, out_dir / "handle_soak", "handle_soak") as sess:
         return run_soak(
             sess,
             relay_mod.Player,
@@ -346,8 +386,82 @@ def _run_gate_handle_soak(
             name=f"{args.soak_frames}-frame handle, memory and VRAM leak soak",
             frames=args.soak_frames,
         )
-    finally:
-        sess.close()
+
+
+@contextlib.contextmanager
+def _presented_session(
+    relay_mod: Any,
+    args: argparse.Namespace,
+    out_dir: Path,
+    gate_name: str,
+    *,
+    transport: str = "auto",
+    vsync: bool = False,
+    debug_barcode: bool = False,
+) -> Iterator[Any]:
+    """A launched session that presents from the GPU into its own window."""
+    with open_window(relay_mod, vsync=vsync) as presenter:
+        sess = relay_mod.Session(
+            width=args.width,
+            height=args.height,
+            out_dir=out_dir,
+            telemetry=True,
+            adapters=_step2a_adapters(relay_mod),
+            protocol="v0.2",
+            transport=transport,
+            compositor="gpu",
+            debug_barcode=debug_barcode,
+            gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
+            presenter=presenter,
+        )
+        try:
+            sess.launch(godot=args.godot)
+            if transport != "cpu":
+                _require_step2a_transports(sess, gate_name)
+            presenter.show()
+            yield sess
+        finally:
+            sess.close()
+
+
+def _run_gate_present(relay_mod: Any, args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+    with _presented_session(relay_mod, args, out_dir / "present", "present") as sess:
+        return run_present_gate(
+            sess,
+            relay_mod.Player,
+            spec_id="present",
+            name=PRESENT_GATE_NAME,
+            frames=PRESENT_PLAY_FRAMES,
+            render_label=relay_mod.label_font(26),
+        )
+
+
+def _run_gate_present_barcode(relay_mod: Any, args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+    with _presented_session(
+        relay_mod, args, out_dir / "present_barcode", "present_barcode", debug_barcode=True
+    ) as sess:
+        return run_present_barcode_gate(
+            sess,
+            relay_mod.Player,
+            spec_id="present_barcode",
+            name=f"{args.barcode_frames}-frame barcode sweep in a presented session",
+            frames=args.barcode_frames,
+        )
+
+
+def _run_gate_present_kill(relay_mod: Any, args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+    # With vsync the swap can hold back queued work, which is the harder case for the teardown.
+    with _presented_session(
+        relay_mod, args, out_dir / "present_kill", "present_kill", vsync=True
+    ) as sess:
+        return run_present_kill_gate(
+            sess,
+            relay_mod.Player,
+            _require_step2a_transports(sess, "present_kill"),
+            spec_id="present_kill",
+            name=PRESENT_KILL_GATE_NAME,
+            render_label=relay_mod.label_font(26),
+        )
 
 
 def _run_gate_watchdog_kill(
@@ -453,36 +567,59 @@ def _run_gate_benchmark(
     csv_path = bench_dir / "bench_phase2_step2a.csv"
     resolution = f"{args.width}x{args.height}"
     rows: list[dict[str, Any]] = []
-    sess = relay_mod.Session(
-        width=args.width,
-        height=args.height,
-        out_dir=bench_dir,
-        telemetry=True,
-        adapters=_step2a_adapters(relay_mod),
-        protocol="v0.2",
-        transport="auto",
-        compositor="gpu",
-        gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
-    )
-    try:
-        sess.launch(godot=args.godot)
-        _require_step2a_transports(sess, "benchmark")
+    entry: dict[str, Any] = {"frame_timings": {}}
+
+    def _measure(sess: Any, transport: str, key: str) -> None:
         stats = run_bench_frames(
             sess,
             relay_mod.Player,
-            frames=args.bench_frames,
-            label="",
-            gate_name="benchmark",
+            frames=args.bench_cpu_frames if transport == "cpu" else args.bench_frames,
+            label=f"{resolution} {key}",
+            gate_name=f"benchmark:{key}",
             renderer_kind=renderer_kind,
-            notes="step2a_uncapped",
+            notes=f"step2a_{key}",
             rows=rows,
+            run_id=len(entry["frame_timings"]) + 1,
         )
+        entry["frame_timings"][key] = stats.pop("frame_timing")
+        entry[key] = stats
+
+    try:
+        for transport in ("gpu", "cpu"):
+            session_transport = "cpu" if transport == "cpu" else "auto"
+            key = bench_key(transport, True)
+            with _presented_session(
+                relay_mod, args, bench_dir / key, "benchmark", transport=session_transport
+            ) as sess:
+                _measure(sess, transport, key)
+        key = bench_key("gpu", False)
+        sess = relay_mod.Session(
+            width=args.width,
+            height=args.height,
+            out_dir=bench_dir / key,
+            telemetry=True,
+            adapters=_step2a_adapters(relay_mod),
+            protocol="v0.2",
+            transport="auto",
+            compositor="gpu",
+            gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
+        )
+        try:
+            sess.launch(godot=args.godot)
+            _require_step2a_transports(sess, "benchmark")
+            _measure(sess, "gpu", key)
+        finally:
+            sess.close()
     finally:
-        sess.close()
         write_bench_csv(csv_path, relay_mod.BENCH_COLUMNS, rows)
 
-    p50 = stats["e2e_p50_ms"]
-    readback = stats["readback_p50_ms"][ADAPTER_UNDER_TEST]
+    gpu, cpu, composited = entry["gpu"], entry["cpu"], entry["gpu_composited"]
+    p50 = gpu["e2e_p50_ms"]
+    readback = max(
+        stats["readback_p50_ms"][ADAPTER_UNDER_TEST] for stats in (gpu, composited)
+    )
+    capped = [f"{key}: {why}" for key in ("gpu", "cpu") if (why := vsync_failure(entry[key]))]
+    entry["speedup_vs_cpu"] = cpu["e2e_p50_ms"] / p50
     speedup = None
     versus = f"Phase 1 baseline not comparable at {resolution}"
     if resolution == BASELINE_RESOLUTION:
@@ -491,18 +628,23 @@ def _run_gate_benchmark(
     return {
         "id": "benchmark",
         "name": f"{args.bench_frames}-frame throughput benchmark vs Phase 1 baseline",
-        "passed": readback == 0.0,
+        "passed": readback == 0.0 and not capped,
         "metrics": {
             "provenance": provenance,
-            **stats,
+            "resolutions": {resolution: entry},
             "phase1_baseline_p50_ms": PHASE1_RTX3060TI_BASELINE_P50_MS,
             "speedup_vs_phase1": speedup,
             "csv_path": str(csv_path),
         },
         "summary": (
-            f"{provenance} p50={p50:.3f} ms (p95={stats['e2e_p95_ms']:.3f}, "
-            f"p99={stats['e2e_p99_ms']:.3f}) {versus}, "
-            f"{ADAPTER_UNDER_TEST}_readback={readback:.3f} ms, {stats['timing_summary']}"
+            f"{provenance} presented p50={p50:.3f} ms (p95={gpu['e2e_p95_ms']:.3f}, "
+            f"p99={gpu['e2e_p99_ms']:.3f}) {versus}, "
+            f"{entry['speedup_vs_cpu']:.2f}x vs CPU transport ({cpu['e2e_p50_ms']:.3f} ms), "
+            f"{gpu['timing_summary']}; composited, as in earlier reports: "
+            f"p50={composited['e2e_p50_ms']:.3f} ms (p95={composited['e2e_p95_ms']:.3f}, "
+            f"p99={composited['e2e_p99_ms']:.3f}), {composited['timing_summary']}; "
+            f"{ADAPTER_UNDER_TEST}_readback={readback:.3f} ms"
+            + "".join(f"; FAILED {why}" for why in capped)
         ),
     }
 
@@ -523,11 +665,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--barcode-frames", type=int, default=500)
     parser.add_argument("--soak-frames", type=int, default=10000)
     parser.add_argument("--bench-frames", type=int, default=500)
+    parser.add_argument(
+        "--bench-cpu-frames",
+        type=int,
+        default=200,
+        help="Frames for the CPU-transport reference (fewer, because they are slow)",
+    )
     parser.add_argument("--watchdog-timeout-ms", type=float, default=DEFAULT_FRAME_TIMEOUT_MS)
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the 5-gate verification plan and exit 0 without running hardware tests",
+        help="Print the 8-gate verification plan and exit 0 without running hardware tests",
     )
     args = parser.parse_args(argv)
 
@@ -549,10 +697,13 @@ def main(argv: list[str] | None = None) -> int:
     probe = run_probe()
     provenance = _provenance_label(probe)
     renderer_kind = "software" if provenance.startswith("[SW:") else "hardware"
+    git = git_state(REPO_ROOT)
     print(f"=== Relay Phase 2 Step 2A Verification {provenance} ===")
+    print(f"Commit: {git_label(git)}")
     if not probe.get("step2a_ready"):
         report = {
             "provenance": provenance,
+            "git": git,
             "resolution": f"{args.width}x{args.height}",
             "probe": probe,
             "passed": False,
@@ -586,6 +737,9 @@ def main(argv: list[str] | None = None) -> int:
             "barcode": lambda: _run_gate_barcode(relay_mod, args, args.out_dir, renderer_kind),
             "handle_soak": lambda: _run_gate_handle_soak(relay_mod, args, args.out_dir),
             "watchdog_kill": lambda: _run_gate_watchdog_kill(relay_mod, args, args.out_dir),
+            "present": lambda: _run_gate_present(relay_mod, args, args.out_dir),
+            "present_barcode": lambda: _run_gate_present_barcode(relay_mod, args, args.out_dir),
+            "present_kill": lambda: _run_gate_present_kill(relay_mod, args, args.out_dir),
             "benchmark": lambda: _run_gate_benchmark(
                 relay_mod, args, args.out_dir, provenance, renderer_kind
             ),
@@ -601,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
     passed = all(g["passed"] for g in gates)
     report = {
         "provenance": provenance,
+        "git": git,
         "renderer_kind": renderer_kind,
         "resolution": f"{args.width}x{args.height}",
         "probe": probe,

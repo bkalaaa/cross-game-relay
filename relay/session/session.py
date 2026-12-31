@@ -10,6 +10,7 @@ import selectors
 import socket
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -79,7 +80,14 @@ class Session:
         host_gl_ring_factory: Callable[[], Any] | None = None,
         gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
+        presenter: Any = None,
     ) -> None:
+        """Without a ``presenter``, ``frame`` returns the picture as a surface (the default).
+
+        With one (see ``relay.compositor.present``) the picture stays on the GPU, ``frame`` returns
+        None, ``present`` shows it and ``read_surface`` copies it back on demand. The presenter must
+        outlive the session.
+        """
         if protocol not in ("v0.1", "v0.2", "v1.0"):
             raise ValueError(
                 f"Unsupported protocol {protocol!r}; expected 'v0.1', 'v0.2', or 'v1.0'"
@@ -127,7 +135,9 @@ class Session:
             width=self.width,
             height=self.height,
             compositor_mode=compositor,
+            **({} if presenter is None else {"window_context": presenter.context}),
         )
+        self.presenter = presenter
         self.u = self.compositor.u
         self.v = self.compositor.v
         self._win32_gpu_enabled = (
@@ -163,7 +173,13 @@ class Session:
             "tearing_frames": 0,
             "stale_frames": 0,
             "last_results": {},
+            # Presented sessions only: checks without a result, and frames that the GPU had not
+            # finished when the host moved on.
+            "missed_frames": 0,
+            "gpu_unfinished": 0,
         }
+        self._barcode_probe: Any = None
+        self._barcode_results: deque[dict[str, Any]] = deque(maxlen=4096)
         self.serial = 0
         self.scores = [0] * len(self.adapters)
         self.last_metrics: dict[str, Any] = {}
@@ -194,6 +210,14 @@ class Session:
     def _close_gl_ring(self, gl_ring: Any) -> None:
         if gl_ring is None:
             return
+        if self.presenter is not None:
+            # Without a readback the GPU may still be sampling the textures deleted below.
+            try:
+                drained = self.presenter.drain()
+            except Exception:
+                drained = False
+            if not drained:
+                print("[relay] GPU still busy while closing a shared surface", file=sys.stderr)
         ctx = getattr(self.compositor, "_ctx", None)
         if ctx is not None and not getattr(self.compositor, "_closed", False):
             try:
@@ -245,6 +269,108 @@ class Session:
             surf_info["d3d_ring"].close()
         except Exception:
             pass
+
+    def _await_release_fences(self) -> None:
+        """Check (bounded) that the GPU executed every release signal before asking for new frames.
+
+        Host and producer signal one shared timeline. If a release signal were still queued when the
+        producer signals its next, higher value, the fence would go back down afterwards and the host
+        could wait for that value until the watchdog seals a healthy peer (ADR-021).
+        """
+        deadline = time.monotonic() + self.gpu_watchdog_timeout_ms / 1000.0
+        for side, surf_info in list(self._gpu_surfaces.items()):
+            value = int(surf_info["last_fence_value"])
+            if surf_info["quarantined"] or not value:
+                continue
+            remaining_ms = max(0.0, (deadline - time.monotonic()) * 1000.0)
+            if surf_info["d3d_ring"].wait_fence_bounded(value, timeout_ms=remaining_ms):
+                continue
+            self.watchdog_timeouts += 1
+            self._teardown_gpu_surface(
+                side,
+                reason=f"host GPU did not release the last frame of side {side} in time",
+            )
+            popped = self.channels.pop(side, None)
+            if popped is not None:
+                popped.close()
+
+    def _count_barcode(self, side: int, res: dict[str, Any]) -> None:
+        self.barcode_stats["checked_frames"] += 1
+        self.barcode_stats["tearing_frames"] += bool(res["tearing"])
+        self.barcode_stats["stale_frames"] += bool(res["stale"])
+        self.barcode_stats["last_results"][side] = res
+
+    def _start_barcode_probe(self, textures: dict[int, int]) -> Any:
+        """In a presented barcode session, queue the check of this frame's shared source textures."""
+        checked = {s: tex for s, tex in textures.items() if s not in self._last_skipped_sides}
+        if not self.debug_barcode or self.presenter is None or not checked:
+            return None
+        if self._barcode_probe is None:
+            from relay.compositor.barcode_probe import BarcodeProbe
+
+            self._barcode_probe = BarcodeProbe(
+                self.presenter.context, self.width, self.height, len(self.adapters)
+            )
+        self._barcode_probe.before_sampling(self.serial, checked)
+        return self._barcode_probe
+
+    def _collect_barcode_checks(self, finish_timeout_ms: float | None = None) -> None:
+        """Take the finished checks of earlier frames. Only waits if given a timeout."""
+        if self._barcode_probe is None:
+            return
+        with self.presenter.context:
+            if finish_timeout_ms is None:
+                results = self._barcode_probe.collect()
+            else:
+                results = self._barcode_probe.finish(finish_timeout_ms)
+        for res in results:
+            if res["missed"]:
+                self.barcode_stats["missed_frames"] += 1
+            else:
+                self._count_barcode(res["side"], res)
+            self._barcode_results.append(res)
+
+    def take_barcode_results(self, *, finish: bool = False) -> list[dict[str, Any]]:
+        """Barcode checks of a presented session since the last call, each with its ``frame_id``.
+
+        Checks of shared textures are collected at the start of a later frame, so that they never make
+        the CPU wait for the GPU (see ``relay.compositor.barcode_probe``). ``finish`` waits, bounded,
+        for the rest: use it after the last measured frame.
+        """
+        if finish:
+            self._collect_barcode_checks(self.gpu_watchdog_timeout_ms)
+        results = list(self._barcode_results)
+        self._barcode_results.clear()
+        return results
+
+    @property
+    def readbacks(self) -> int:
+        """GPU to CPU copies the host has made in this session (0 with the CPU compositor)."""
+        own = getattr(self.compositor, "readbacks", 0)
+        return own + (self.presenter.readbacks if self.presenter is not None else 0)
+
+    def present(
+        self,
+        labels: Any = (),
+        *,
+        wait_complete: bool = False,
+        capture: bool = False,
+    ) -> np.ndarray | None:
+        """Show the last composited frame in the presenter's window, with ``((x, y), text)`` labels.
+
+        Adds the stage times to ``last_metrics``. Returns the window's picture if ``capture`` is set.
+        """
+        if self.presenter is None:
+            raise RuntimeError("present() needs a session with a presenter")
+        times, picture = self.presenter.present(
+            self.compositor.output_texture, labels, wait_complete=wait_complete, capture=capture
+        )
+        self.last_metrics.update(times)
+        return picture
+
+    def read_surface(self) -> Any:
+        """The last composited frame of a presented session as a surface, read back on demand."""
+        return self.compositor.to_surface(self.compositor.read_output())
 
     def launch(
         self,
@@ -725,8 +851,10 @@ class Session:
         ring = self._gpu_surfaces[side]["d3d_ring"]
         gone = False
         while True:
-            t0 = time.monotonic()
-            remaining_ms = 0.0 if gone else max(0.0, (deadline - t0) * 1000.0)
+            # The ring times its slice with perf_counter, so measure it with the same clock:
+            # time.monotonic() can show a full slice as shorter (15.6 ms steps on some Windows).
+            t0 = time.perf_counter()
+            remaining_ms = 0.0 if gone else max(0.0, (deadline - time.monotonic()) * 1000.0)
             slice_ms = min(_FENCE_POLL_SLICE_MS, remaining_ms)
             if ring.wait_fence_bounded(fence_value, timeout_ms=slice_ms):
                 return ""
@@ -734,7 +862,7 @@ class Session:
                 return "producer exited"
             if slice_ms == 0.0:
                 return "timeout"
-            if (time.monotonic() - t0) * 1000.0 < slice_ms - 1.0:
+            if (time.perf_counter() - t0) * 1000.0 < slice_ms - 1.0:
                 # The ring only gives up before its timeout when the device was removed.
                 return "fence poll aborted, GPU device removed?"
             gone = self._producer_gone(side)
@@ -1006,11 +1134,12 @@ class Session:
                         inline_meta = msg.get("inline_planes") or []
                         depth_payload = _extract_inline_depth(side, inline_meta, planes)
 
-                        t_fence = time.monotonic()
+                        # Not time.monotonic(): it ticks in 15.6 ms steps on Windows before Python 3.13.
+                        t_fence = time.perf_counter_ns()
                         fence_failure = self._await_producer_fence(
                             side, fence_val, gpu_deadlines[side]
                         )
-                        self._last_fence_wait_ms[side] = (time.monotonic() - t_fence) * 1000.0
+                        self._last_fence_wait_ms[side] = (time.perf_counter_ns() - t_fence) / 1e6
                         try:
                             accepted = surf_info["channel"].commit_and_begin_read(
                                 slot_val,
@@ -1263,6 +1392,10 @@ class Session:
             )
             skip_hidden = aperture_est == 0
 
+        t_before_release_wait = time.perf_counter_ns()
+        self._await_release_fences()
+        release_wait_ms = (time.perf_counter_ns() - t_before_release_wait) / 1e6
+        self._collect_barcode_checks()
         depth_frames: dict[int, np.ndarray] = {}
         pending_gpu_slots: dict[int, int] = {}
         if self.protocol == "v0.1":
@@ -1367,13 +1500,14 @@ class Session:
                 if bottom_up:
                     arr = arr[::-1]
                 res = verify_frame_barcode(arr, self.serial)
-                self.barcode_stats["checked_frames"] += 1
-                if res["tearing"]:
-                    self.barcode_stats["tearing_frames"] += 1
-                if res["stale"]:
-                    self.barcode_stats["stale_frames"] += 1
-                self.barcode_stats["last_results"][side] = res
+                self._count_barcode(side, res)
                 barcode_this_frame[side] = res
+                if self.presenter is not None:
+                    ids = [res["top_id"], res["bottom_id"]]
+                    self._barcode_results.append(
+                        {"frame_id": self.serial, "side": side, "source": "inline", "ids": ids,
+                         "missed": False, "tearing": res["tearing"], "stale": res["stale"]}
+                    )
             if side not in gpu_ready_slots:
                 images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
@@ -1388,18 +1522,18 @@ class Session:
                     gl_ring = surf_info["gl_ring"]
                     gl_ring.wait_slot(slot_idx, write_fence)
                     ext_tex_ids[side] = int(gl_ring.textures[slot_idx])
-                    if self.debug_barcode and side not in self._last_skipped_sides:
+                    if (
+                        self.debug_barcode
+                        and self.presenter is None
+                        and side not in self._last_skipped_sides
+                    ):
                         arr = self.compositor.read_fbo_rgb(gl_ring.fbos[slot_idx])
                         if bottom_up_by_side.get(side, False):
                             arr = arr[::-1]
                         res = verify_frame_barcode(arr, self.serial)
-                        self.barcode_stats["checked_frames"] += 1
-                        if res["tearing"]:
-                            self.barcode_stats["tearing_frames"] += 1
-                        if res["stale"]:
-                            self.barcode_stats["stale_frames"] += 1
-                        self.barcode_stats["last_results"][side] = res
+                        self._count_barcode(side, res)
                         barcode_this_frame[side] = res
+                probe = self._start_barcode_probe(ext_tex_ids)
                 out = self.compositor.composite_external_gl_textures(
                     ext_tex_ids,
                     p,
@@ -1408,6 +1542,8 @@ class Session:
                     z_local_m=z_local_m,
                 )
                 comp_stats = dict(self.compositor.last_stats)
+                if probe is not None:
+                    probe.after_sampling()
                 # Immediately signal F_read and send slot_release without CPU-waiting on compositor completion.
                 for side, (slot_idx, write_fence) in gpu_ready_slots.items():
                     surf_info = self._gpu_surfaces[side]
@@ -1415,6 +1551,8 @@ class Session:
                     surf_info["last_fence_value"] = release_fence
                     surf_info["gl_ring"].signal_slot_and_flush(slot_idx, release_fence)
                     release_plan.append((side, slot_idx, release_fence))
+                if probe is not None:
+                    self.barcode_stats["gpu_unfinished"] += probe.newest_unfinished()
             for side, slot_idx, release_fence in release_plan:
                 surf_info = self._gpu_surfaces[side]
                 rel_msg = surf_info["channel"].release_slot(slot_idx, release_fence)
@@ -1445,7 +1583,7 @@ class Session:
             )
         t_after_composite = time.perf_counter_ns()
 
-        surf = self.compositor.to_surface(out)
+        surf = self.compositor.to_surface(out) if out is not None else None
         t_after_surf = time.perf_counter_ns()
 
         active_sides = (
@@ -1475,7 +1613,8 @@ class Session:
             "side": p.side,
             "aperture_px": comp_stats["aperture_px"],
             "aperture_frac": comp_stats["aperture_frac"],
-            "dispatch_ms": (t_after_dispatch - t_frame_start) / 1e6,
+            "release_wait_ms": release_wait_ms,
+            "dispatch_ms": (t_after_dispatch - t_frame_start) / 1e6 - release_wait_ms,
             "adapter_telemetry": adapter_telemetry,
             "max_adapter_ms": max_adapter_ms,
             "host_wait_first_ms": wait_first_ms,
@@ -1487,6 +1626,8 @@ class Session:
             "mask_ms": comp_stats["mask_ms"],
             "copy_blend_ms": comp_stats["copy_blend_ms"],
             "facade_trim_ms": comp_stats["facade_trim_ms"],
+            "composite_ms": comp_stats.get("composite_ms", (t_after_composite - t_after_flip) / 1e6),
+            "readback_ms": comp_stats.get("readback_ms", 0.0),
             "surf_ms": (t_after_surf - t_after_composite) / 1e6,
             "t_frame_start_ns": t_frame_start,
             "has_depth": bool(depth_frames),
@@ -1542,6 +1683,10 @@ class Session:
         self.hud_kv.clear()
         self._last_raw_frames.clear()
         self._last_skipped_sides.clear()
+        if self._barcode_probe is not None:
+            with self.presenter.context:
+                self._barcode_probe.close()
+            self._barcode_probe = None
         close_comp = getattr(self.compositor, "close", None)
         if callable(close_comp):
             close_comp()

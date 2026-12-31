@@ -37,6 +37,8 @@ D3D12_RESOURCE_STATE_COMMON = 0
 D3D12_FENCE_FLAG_SHARED = 0x1
 
 DEVICE_REMOVED_FENCE_VALUE = 0xFFFFFFFFFFFFFFFF
+# How long wait_fence_bounded polls without sleeping.
+FENCE_SPIN_S = 0.0005
 
 # Official COM interface IIDs
 IID_IDXGIFactory1 = "{770aae78-f26f-4dba-a829-253c83d1b387}"
@@ -434,17 +436,20 @@ class D3D12SharedRing:
         host never queues an unbounded GPU wait (Windows TDR protection).
         """
         target = int(target_value)
-        deadline = time.monotonic() + max(0.0, float(timeout_ms)) / 1000.0
+        # Not time.monotonic(): it ticks in 15.6 ms steps on Windows before Python 3.13.
+        start = time.perf_counter()
+        deadline = start + max(0.0, float(timeout_ms)) / 1000.0
         while True:
             completed = self.fence_completed_value()
             if completed == DEVICE_REMOVED_FENCE_VALUE:
                 return False
             if completed >= target:
                 return True
-            remaining = deadline - time.monotonic()
+            remaining = deadline - time.perf_counter()
             if remaining <= 0.0:
                 return False
-            time.sleep(min(0.0005, remaining))
+            # A sleep lasts at least 0.5 ms, longer than many waits: only yield at first.
+            time.sleep(min(0.0005, remaining) if time.perf_counter() - start > FENCE_SPIN_S else 0)
 
     def _close_owned_handle(self, handle: int) -> None:
         """Close an NT handle at most once if still owned by this ring."""

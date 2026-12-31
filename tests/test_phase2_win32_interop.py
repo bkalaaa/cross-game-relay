@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import importlib.util
+import io
 import json
 import os
 import re
@@ -50,6 +52,7 @@ from relay.transport.win32_gl_interop import (
     GL_RGBA8,
     GL_TEXTURE_2D,
     Win32GLSharedRing,
+    clear_gl_errors,
 )
 from tests.diff_frames import compare_arrays
 
@@ -333,6 +336,29 @@ class D3D12SharedRingTests(unittest.TestCase):
         ):
             self.assertFalse(ring.wait_fence_bounded(target_value=1, timeout_ms=50.0))
 
+    def test_a_fence_that_is_almost_done_is_not_slept_on(self) -> None:
+        ring = D3D12SharedRing.__new__(D3D12SharedRing)
+        ring._closed = False
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def _sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds or 0.0001
+
+        # time.monotonic() stands still for 15.6 ms on Windows before Python 3.13.
+        time_module = mock.Mock(monotonic=lambda: 0.0, perf_counter=lambda: clock[0], sleep=_sleep)
+        for polls, slept in ((3, False), (12, True)):
+            values = iter([1] * (polls - 1) + [2])
+            clock[0] = 0.0
+            sleeps.clear()
+            with (
+                mock.patch("relay.transport.d3d12_ring.time", time_module),
+                mock.patch.object(ring, "fence_completed_value", side_effect=lambda: next(values)),
+            ):
+                self.assertTrue(ring.wait_fence_bounded(target_value=2, timeout_ms=50.0))
+            self.assertEqual(any(sleeps), slept, sleeps)  # A long wait does not burn a core.
+
     def test_to_win32_channel_preserves_exact_allocation_size_and_schema(self) -> None:
         ring = D3D12SharedRing.__new__(D3D12SharedRing)
         ring.width = 640
@@ -512,6 +538,26 @@ class Win32GLSharedRingTests(unittest.TestCase):
         self.assertEqual(ring.textures, [])
         self.assertEqual(ring.memory_objects, [])
         self.assertEqual(ring.semaphore, 0)
+
+    def test_an_earlier_gl_error_is_not_blamed_on_the_import(self) -> None:
+        desc = _sample_surface_init(width=64, height=64, allocation_size_bytes=65536)
+        mock_gl = _MockWin32GLApi()
+        mock_gl.pending_error = 0x0502
+        ring = Win32GLSharedRing(gl_api=mock_gl, close_fn=lambda _h: None)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ring.import_from_surface_init(desc)
+        self.assertEqual(len(ring.textures), 3)
+        self.assertIn("errors from before the import: 0x0502", err.getvalue())
+
+        # An error of the import itself is still reported, also with an earlier one pending.
+        mock_gl = _MockWin32GLApi(fail_on_import=0x0501)
+        mock_gl.pending_error = 0x0502
+        ring = Win32GLSharedRing(gl_api=mock_gl, close_fn=lambda _h: None)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "0x0501"):
+            ring.import_from_surface_init(desc)
+
+        # Without a current context glGetError may never return 0.
+        self.assertEqual(len(clear_gl_errors(lambda: 0x0502)), 16)
 
     def test_rejects_non_rgba8_format_before_gl_calls(self) -> None:
         mock_gl = _MockWin32GLApi()

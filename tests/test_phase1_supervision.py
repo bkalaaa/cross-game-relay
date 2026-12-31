@@ -55,6 +55,7 @@ def _make_row(
         "side": side,
         "aperture_px": aperture_px,
         "aperture_frac": f"{aperture_px / (640 * 360):.6f}",
+        "release_wait_ms": "0.0100",
         "dispatch_ms": "0.1000",
         "sun_render_ms": f"{sun_render_ms:.4f}",
         "sun_readback_ms": f"{sun_readback_ms:.4f}",
@@ -423,6 +424,23 @@ class BenchToolTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("fullscreen", r.stdout)
             self.assertIn("median aperture_frac", r.stdout)
+
+    def test_files_from_before_the_release_wait_column_stay_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "bench_frames.csv"
+            _write_csv(csv_path, _make_valid_rows("software"))
+            with csv_path.open(newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            for column, code in (("release_wait_ms", 0), ("dispatch_ms", 1)):
+                for row in rows:
+                    del row[column]
+                with csv_path.open("w", newline="", encoding="utf-8") as fh:
+                    writer = csv.DictWriter(fh, list(rows[0]))
+                    writer.writeheader()
+                    writer.writerows(rows)
+                for script in (VALIDATE_SCRIPT, ANALYZE_SCRIPT):
+                    res = self._run_tool(script, str(csv_path))
+                    self.assertEqual(res.returncode, code, res.stdout + res.stderr)
 
     def test_analyze_bench_software_provenance_and_warmup_discard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
