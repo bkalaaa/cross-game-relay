@@ -37,8 +37,17 @@ from relay.transport.framing import (
 )
 from relay.transport.gpu_win32 import query_dxgi_primary_adapter_luid
 from relay.transport.registry import CPU_TRANSPORT
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Longest the host polls one fence before re-checking that its producer is still alive.
+_FENCE_POLL_SLICE_MS = 50.0
+# After the frame budget, how long a reply that is already part-way through the socket may take to finish.
+_REPLY_TRANSFER_GRACE_S = 0.1
+# Longest single wait for more of such a reply before the grace is checked again.
+_TRANSFER_POLL_S = 0.005
+_RECV_CHUNK_BYTES = 262144
 
 
 def _load_default_adapters() -> list[dict[str, Any]]:
@@ -68,7 +77,7 @@ class Session:
         request_depth: bool = False,
         gpu_ring_factory: Callable[[int, int, int], Any] | None = None,
         host_gl_ring_factory: Callable[[], Any] | None = None,
-        gpu_watchdog_timeout_ms: float = 100.0,
+        gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
     ) -> None:
         if protocol not in ("v0.1", "v0.2", "v1.0"):
@@ -146,6 +155,7 @@ class Session:
         self.peer_states: dict[int, str] = {}
         self.watchdog_timeouts: int = 0
         self.last_watchdog_error: str = ""
+        self._last_fence_wait_ms: dict[int, float] = {}
         self._last_raw_frames: dict[int, bytes] = {}
         self._last_skipped_sides: set[int] = set()
         self.barcode_stats: dict[str, Any] = {
@@ -691,6 +701,44 @@ class Session:
         straggler_id = self.adapters[straggler_side]["id"]
         return raw_frames, adapter_tel, host_wait_first_ms, host_wait_second_ms, straggler_id
 
+    def _producer_gone(self, side: int) -> bool:
+        """Non-blocking check that a GPU producer's process ended or its socket closed."""
+        if self.supervisor.has_exited(side):
+            return True
+        channel = self.channels.get(side)
+        if channel is None:
+            return True
+        try:
+            return channel.sock.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
+    def _await_producer_fence(self, side: int, fence_value: int, deadline: float) -> str:
+        """Poll a producer fence until ``deadline``; return "" if complete, else why not.
+
+        The fence always gets one fresh sample after the deadline or after the producer is seen
+        to be gone, so a late host accepts work that is already complete. A dead producer's fence
+        may never signal, so liveness is checked every slice instead of waiting out the budget.
+        """
+        ring = self._gpu_surfaces[side]["d3d_ring"]
+        gone = False
+        while True:
+            t0 = time.monotonic()
+            remaining_ms = 0.0 if gone else max(0.0, (deadline - t0) * 1000.0)
+            slice_ms = min(_FENCE_POLL_SLICE_MS, remaining_ms)
+            if ring.wait_fence_bounded(fence_value, timeout_ms=slice_ms):
+                return ""
+            if gone:
+                return "producer exited"
+            if slice_ms == 0.0:
+                return "timeout"
+            if (time.monotonic() - t0) * 1000.0 < slice_ms - 1.0:
+                # The ring only gives up before its timeout when the device was removed.
+                return "fence poll aborted, GPU device removed?"
+            gone = self._producer_gone(side)
+
     def _receive_all_frames_v02(
         self,
         timeout_s: float = 10.0,
@@ -727,11 +775,27 @@ class Session:
             bytes_rx_by_side[qside] = 0
             adapter_tel[qside] = {}
 
+        # One budget per frame, shared by a side's reply and its fence. Passing the deadline never
+        # seals a side by itself: its socket and fence are sampled once more first (Section 4.4).
+        dispatched_at = time.monotonic()
         gpu_deadlines = {
-            side: time.monotonic() + (self.gpu_watchdog_timeout_ms / 1000.0)
+            side: dispatched_at + (self.gpu_watchdog_timeout_ms / 1000.0)
             for side in gpu_pending
             if side in self.channels
         }
+        transfer_limits: dict[int, float] = {}
+        # Reads that a reply already in the socket can need after its grace has run out: enough for
+        # the largest reply, plus a few short reads. This keeps the overrun bounded.
+        late_reads_left = dict.fromkeys(
+            gpu_deadlines, 4 + (expected_bytes + expected_depth_bytes) // _RECV_CHUNK_BYTES
+        )
+        self._last_fence_wait_ms = {}
+
+        def _sealable(rside: int) -> bool:
+            """True for a peer on the GPU path, including one skipped this frame, which has no slot."""
+            return rside in gpu_pending or (
+                rside in self._gpu_surfaces and rside not in self._quarantined_sides
+            )
 
         def _fallback_gpu_side(
             sel_obj: selectors.BaseSelector,
@@ -770,6 +834,31 @@ class Session:
             else:
                 t_second = now_ns
                 straggler_side = fside
+
+        def _recv_side(sel_obj: selectors.BaseSelector, rside: int) -> int | None:
+            """Read once without blocking. Returns bytes read (0: none waiting), None if ``rside`` was sealed."""
+            aid = self.adapters[rside]["id"]
+            try:
+                n = self.channels[rside].recv_some(_RECV_CHUNK_BYTES)
+            except (BlockingIOError, InterruptedError):
+                return 0
+            except OSError as exc:
+                if not _sealable(rside):
+                    raise
+                reason = f"GPU adapter side {rside} ({aid}) socket error mid-frame: {exc}"
+            else:
+                if n > 0:
+                    return n
+                if not _sealable(rside):
+                    raise RuntimeError(f"Adapter {rside} ({aid}) disconnected")
+                reason = f"GPU adapter side {rside} ({aid}) disconnected mid-frame"
+            _fallback_gpu_side(sel_obj, rside, reason=reason)
+            return None
+
+        def _read_ready(ready: list[tuple[selectors.SelectorKey, int]]) -> None:
+            for key, _ in ready:
+                if key.data not in raw_frames and key.data in self.channels:
+                    _recv_side(sel, key.data)
 
         def _extract_inline_depth(
             side: int,
@@ -917,44 +1006,26 @@ class Session:
                         inline_meta = msg.get("inline_planes") or []
                         depth_payload = _extract_inline_depth(side, inline_meta, planes)
 
-                        ready = bool(
-                            surf_info["d3d_ring"].wait_fence_bounded(
-                                fence_val,
-                                timeout_ms=self.gpu_watchdog_timeout_ms,
-                            )
+                        t_fence = time.monotonic()
+                        fence_failure = self._await_producer_fence(
+                            side, fence_val, gpu_deadlines[side]
                         )
-                        if not ready:
-                            try:
-                                surf_info["channel"].commit_and_begin_read(
-                                    slot_val,
-                                    frame_id,
-                                    fence_val,
-                                    fence_completed=False,
-                                )
-                            except TimeoutError:
-                                pass
-                            _fallback_gpu_side(
-                                sel,
-                                side,
-                                reason=(
-                                    f"GPU watchdog timeout on surface {surf_info['surface_id']!r} "
-                                    f"slot {slot_val} frame {frame_id} (fence {fence_val})"
-                                ),
-                                is_timeout=True,
-                            )
-                            continue
+                        self._last_fence_wait_ms[side] = (time.monotonic() - t_fence) * 1000.0
                         try:
                             accepted = surf_info["channel"].commit_and_begin_read(
                                 slot_val,
                                 frame_id,
                                 fence_val,
-                                fence_completed=True,
+                                fence_completed=not fence_failure,
                             )
                         except TimeoutError as exc:
                             _fallback_gpu_side(
                                 sel,
                                 side,
-                                reason=str(exc),
+                                reason=(
+                                    f"GPU fence watchdog ({fence_failure}) on side {side} "
+                                    f"({self.adapters[side]['id']}) frame {frame_id}: {exc}"
+                                ),
                                 is_timeout=True,
                             )
                             continue
@@ -1039,17 +1110,42 @@ class Session:
                     if side not in raw_frames and now_mono >= dl
                 ]
                 if expired_gpu:
+                    received = False
+                    awaiting_rest = False
                     for gside in expired_gpu:
-                        gpu_deadlines.pop(gside, None)
+                        # The host may be the late one, so read what the peer already sent and let
+                        # the loop above process it. Only a peer with nothing left to read is sealed.
+                        in_grace = now_mono < transfer_limits.setdefault(
+                            gside, now_mono + _REPLY_TRANSFER_GRACE_S
+                        )
+                        got = _recv_side(sel, gside)
+                        if got is None:
+                            continue
+                        partial = self.channels[gside].decoder.mid_frame
+                        if got > 0 and (in_grace or late_reads_left[gside] > 0):
+                            # Even past the grace these bytes may complete the reply: decode first.
+                            late_reads_left[gside] -= not in_grace
+                            received = True
+                            continue
+                        if partial and in_grace:
+                            awaiting_rest = True
+                            continue
+                        elapsed_ms = (time.monotonic() - dispatched_at) * 1000.0
                         _fallback_gpu_side(
                             sel,
                             gside,
                             reason=(
                                 f"GPU frame_resp watchdog timeout on side {gside} "
-                                f"frame {self.serial}"
+                                f"({self.adapters[gside]['id']}) frame {self.serial}: "
+                                f"{'reply incomplete' if partial else 'no reply'} "
+                                f"{elapsed_ms:.1f} ms after dispatch "
+                                f"(budget {self.gpu_watchdog_timeout_ms:.0f} ms)"
                             ),
                             is_timeout=True,
                         )
+                    if awaiting_rest and not received:
+                        # Wake as soon as the sender refills the socket.
+                        _read_ready(sel.select(timeout=_TRANSFER_POLL_S))
                     continue
 
                 rem = deadline - now_mono
@@ -1064,11 +1160,13 @@ class Session:
                     raise TimeoutError(f"Timed out waiting for frame {self.serial} from adapters")
                 events = sel.select(timeout=min(0.05 if active_gpu_rems else 0.25, rem))
                 if not events:
-                    # A quarantined peer exits normally once its channel is closed.
-                    dead = self.supervisor.check_alive(ignore=self._quarantined_sides)
+                    # A quarantined peer exits normally once its channel is closed. A GPU peer that
+                    # already delivered this frame is sealed on the next one if it has died since.
+                    delivered = {s for s in self._gpu_surfaces if s in raw_frames}
+                    dead = self.supervisor.check_alive(ignore=self._quarantined_sides | delivered)
                     if dead is not None:
                         idx, rc = dead
-                        if idx in gpu_pending and idx not in raw_frames:
+                        if _sealable(idx):
                             gpu_deadlines.pop(idx, None)
                             _fallback_gpu_side(
                                 sel,
@@ -1083,40 +1181,7 @@ class Session:
                             f"Adapter '{self.adapters[idx]['id']}' crashed mid-session (rc={rc})"
                         )
                     continue
-                for key, _ in events:
-                    side = key.data
-                    if side in raw_frames or side not in self.channels:
-                        continue
-                    try:
-                        n = self.channels[side].recv_some(262144)
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except OSError as exc:
-                        if side in gpu_pending:
-                            gpu_deadlines.pop(side, None)
-                            _fallback_gpu_side(
-                                sel,
-                                side,
-                                reason=(
-                                    f"GPU adapter side {side} ({self.adapters[side]['id']}) "
-                                    f"socket error mid-frame: {exc}"
-                                ),
-                            )
-                            continue
-                        raise
-                    if n == 0:
-                        if side in gpu_pending:
-                            gpu_deadlines.pop(side, None)
-                            _fallback_gpu_side(
-                                sel,
-                                side,
-                                reason=(
-                                    f"GPU adapter side {side} ({self.adapters[side]['id']}) "
-                                    "disconnected mid-frame"
-                                ),
-                            )
-                            continue
-                        raise RuntimeError(f"Adapter {side} ({self.adapters[side]['id']}) disconnected")
+                _read_ready(events)
         finally:
             sel.close()
 
@@ -1426,6 +1491,9 @@ class Session:
             "t_frame_start_ns": t_frame_start,
             "has_depth": bool(depth_frames),
             "watchdog_timeouts": self.watchdog_timeouts,
+            "fence_wait_ms": {
+                self.adapters[side]["id"]: ms for side, ms in self._last_fence_wait_ms.items()
+            },
         }
         if self.protocol != "v0.1":
             self.last_metrics["transports"] = {

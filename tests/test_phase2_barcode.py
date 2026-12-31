@@ -178,15 +178,22 @@ class Win32ChannelTests(unittest.TestCase):
         )
         self.assertEqual(ch.ring.states[slot], SlotState.FREE)
 
-        # Watchdog timeout quarantines slot without reuse (TDR prevention).
-        stuck_slot = ch.begin_frame(2, now_monotonic=20.0)
-        with self.assertRaises(TimeoutError):
-            ch.commit_and_begin_read(stuck_slot, 2, 20, fence_completed=True, now_monotonic=20.1)
+        # A complete fence is accepted however late the host gets here (the 50 ms budget is over).
+        late_slot = ch.begin_frame(2, now_monotonic=15.0)
+        self.assertTrue(
+            ch.commit_and_begin_read(late_slot, 2, 15, fence_completed=True, now_monotonic=19.0)
+        )
+        ch.release_slot(late_slot, 16)
+
+        # An incomplete fence quarantines slot without reuse (TDR prevention).
+        stuck_slot = ch.begin_frame(3, now_monotonic=20.0)
+        with self.assertRaisesRegex(TimeoutError, r"fence not complete .* 100\.0 ms after dispatch"):
+            ch.commit_and_begin_read(stuck_slot, 3, 20, fence_completed=False, now_monotonic=20.1)
         self.assertEqual(ch.ring.states[stuck_slot], SlotState.QUARANTINED)
         self.assertTrue(ch.ring.faulted)
         self.assertTrue(ch.ring.sealed_fallback)
         with self.assertRaises(RuntimeError):
-            ch.begin_frame(3, now_monotonic=21.0)
+            ch.begin_frame(4, now_monotonic=21.0)
 
         ch.teardown()
         self.assertEqual(ch.ring.states[stuck_slot], SlotState.FAULTED)
@@ -289,9 +296,16 @@ class LinuxDmaBufChannelTests(unittest.TestCase):
             rel = ch.release_slot(s0, 2)
             self.assertEqual(rel["type"], "slot_release")
 
-            s1 = ch.begin_frame(2, now_monotonic=2.0)
+            # A signaled semaphore is accepted however late the host gets here.
+            s_late = ch.begin_frame(2, now_monotonic=2.0)
+            self.assertTrue(
+                ch.commit_and_begin_read(s_late, 2, 2, semaphore_ready=True, now_monotonic=60.0)
+            )
+            ch.release_slot(s_late, 3)
+
+            s1 = ch.begin_frame(3, now_monotonic=70.0)
             with self.assertRaises(TimeoutError):
-                ch.commit_and_begin_read(s1, 2, 2, semaphore_ready=False, now_monotonic=2.01)
+                ch.commit_and_begin_read(s1, 3, 4, semaphore_ready=False, now_monotonic=70.01)
             self.assertEqual(ch.ring.states[s1], SlotState.QUARANTINED)
             self.assertTrue(ch.ring.faulted)
         finally:

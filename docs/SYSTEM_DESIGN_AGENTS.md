@@ -177,6 +177,7 @@ Adapters declare **composable capability traits** — NOT hardcoded `engine_type
 - `connect_timeout_ms = 25,000` (with `proc.poll()` fail-fast in `accept()` loop)
 - `handshake_timeout_ms = 5,000`
 - `frame_timeout_ms = 2,000` (interactive) / `10,000` (CI `--check`)
+  - *Current implementation (ADR-017):* the GPU watchdog is `2,000` in every mode (`DEFAULT_FRAME_TIMEOUT_MS`, also its cap); inline CPU frames use `10,000` in every mode.
 - `heartbeat_interval_ms = 1,000`
 - `heartbeat_miss_limit = 3` (`3,000 ms` dead-peer detection)
 
@@ -309,6 +310,11 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 4. **Bounded Host Watchdog & Slot Quarantine (Windows TDR Prevention):**
    - Before queuing a compositor GPU wait on a producer's fence/semaphore, the host MUST verify readiness within a bounded watchdog (`frame_timeout_ms`).
    - Host MUST **NEVER** submit an unbounded GPU wait on a potentially dead producer (prevents Windows TDR / `DXGI_ERROR_DEVICE_REMOVED`).
+   - **Expiry semantics *(ADR-017)*:** `frame_timeout_ms` is **one budget per frame**, started at dispatch and shared by a peer's reply and its fence.
+     - Elapsed time alone MUST NOT seal a peer: the host itself may be late (descheduled, or blocked on another peer's fence). After the deadline the host MUST read the peer's socket without blocking and process any complete reply, then sample the fence once more. A delivered reply with a complete fence MUST be accepted. A reply already part-way through the socket gets at most `100 ms` to finish; after that the host only reads what the socket already holds, so a reply completed while the host was stalled is still accepted.
+     - A peer with no reply, or whose fence is still incomplete at that sample, MUST be sealed. The host's receive phase therefore blocks for at most `frame_timeout_ms + 100 ms` per frame, plus a fixed number of non-blocking reads, whatever the number of GPU peers (excluding OS scheduling delays, socket sends and inline CPU peers).
+     - Producer death MUST be detected by socket EOF or process exit, including while polling its fence (every `50 ms`), and MUST NOT wait for the budget to run out: a killed producer's fence may never signal. This applies on frames that skip the peer (`skip_render`) too: a dead GPU peer is sealed and MUST NOT end the session.
+     - Timeout messages MUST name the peer, the phase (`no reply`, `reply incomplete`, `fence not complete`) and the milliseconds since dispatch.
    - On timeout or producer disconnect: host MUST **NEVER** reuse the in-flight slot. Transition slot to `QUARANTINED`, transition peer to `FAULTED` / `SEALED_FALLBACK`, drop any late replies where `frame_id < current_frame_id`, and tear down the peer's ring cleanly.
    - A sealed peer's process is expected to exit. Host liveness checks MUST skip quarantined peers, and MUST still detect the death of any other peer.
 
@@ -320,7 +326,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 | `WRITING` | Producer sends `frame_resp` after GPU submit + flush | Watchdog verifies bounded fence readiness | `READY` |
 | `READY` | Watchdog passes | Acquire `VK_QUEUE_FAMILY_EXTERNAL` / layout; submit compositor read | `READING` |
 | `READING` | Compositor command buffer submitted | Signal `F_read` / `read_done[N]`; immediately send `slot_release` | `FREE` |
-| `WRITING` | `frame_timeout_ms` exceeded or socket EOF/error | Do NOT queue GPU wait; do NOT reuse slot `N` | `QUARANTINED` |
+| `WRITING` | No reply or incomplete fence when `frame_timeout_ms` ends, or socket EOF/error/process exit | Do NOT queue GPU wait; do NOT reuse slot `N` | `QUARANTINED` |
 | `QUARANTINED` | Cleanup handler runs | Tear down peer ring; transition peer to `SEALED_FALLBACK` | `FAULTED` |
 
 ### 4.5 Locked Color Contract & Same-Backend Parity Gate
@@ -332,7 +338,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
   - **p99 ≤ `6.0 / 255`**
   - **SSIM ≥ `0.995`**
   *(Any visual delta between Godot `gl_compatibility` and `forward_plus` MUST be documented separately, never conflated with interop bugs.)*
-- **Hardware Gate Validity:** The host keeps compositing after a GPU fallback, so metrics alone can look healthy with one adapter rendering nothing. Every dual-GPU gate MUST fail unless both peers are still `ACTIVE` in `Session.peer_states` after its measured frames (kill gate: both before the kill, the survivor after it) *(ADR-016)*.
+- **Hardware Gate Validity:** The host keeps compositing after a GPU fallback, so metrics alone can look healthy with one adapter rendering nothing. Every dual-GPU gate MUST fail unless both peers are still `ACTIVE` in `Session.peer_states` after its measured frames (kill gate: both before the kill, the survivor after it) *(ADR-016)*. The Step 2A gates MUST apply the same checks. They compare one GPU peer against the CPU path, so every other adapter MUST run without its `gpu_args` (CPU reference included) and a GPU gate MUST fail if one negotiates anything but `cpu_rgb8_tcp`, even when its interop library is built *(ADR-017)*. A handle soak MUST fail if any observed process reports 0 handles (it has exited), and soak and benchmark gates MUST report the maximum frame time, the number of frames over `100 ms` and the slowest frames in both `report.json` and `report.md`, also when the gate ends early *(ADR-017)*.
 
 ---
 

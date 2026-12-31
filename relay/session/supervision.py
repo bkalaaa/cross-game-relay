@@ -180,6 +180,10 @@ class ProcessSupervisor:
                 return idx, rc
         return None
 
+    def has_exited(self, index: int) -> bool:
+        """True if the child at ``index`` was spawned and its process has ended."""
+        return index < len(self.children) and self.children[index].poll() is not None
+
     def close(self, timeout_s: float = 2.0) -> None:
         for proc in self.children:
             if proc.poll() is not None:

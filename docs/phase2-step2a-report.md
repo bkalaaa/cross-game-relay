@@ -2,6 +2,13 @@
 
 > Archived from local Windows RTX 3060 Ti run (`.\run-local-windows.bat -VerifyPhase2`) on commit `79fc03a`.
 
+> **Correction (ADR-017).** The figures below are archived unchanged, but not all of them support a PASS. The runner of commit `79fc03a` never checked that `moon` stayed on the GPU path.
+> - **Handle soak: not established.** `moon_delta = -137 (137 -> 0)` means the `moon` process had exited before the soak ended, because a live process never has 0 handles. The claim of zero NT handle leaks over 10,000 frames is withdrawn. When and why `moon` exited is unknown.
+> - **Benchmark: unconfirmed.** Nothing in this report shows that `moon` was still delivering frames. `moon_readback = 0.000 ms` is not evidence, because a sealed adapter also reports `0`. `p50 = 8.163 ms` and `4.74x` need a re-run.
+> - **Parity, barcode and kill stand as reported.** Barcode is direct evidence: `1000` checks over 500 frames means both adapters were checked on every frame, and a sealed adapter is not checked. The kill gate did not record that `moon` was `ACTIVE` before the kill.
+>
+> The runner now requires every peer to be `ACTIVE` in each gate and fails on a zero handle count. It also keeps `sun` on `cpu_rgb8_tcp`, as in this run, even if the Step 2B interop library has been built since. Step 2A needs a re-run.
+
 - **Provenance:** `[HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71]`
 - **Overall Result:** `PASS` (5 / 5 gates)
 - **Resolution:** `640x360`

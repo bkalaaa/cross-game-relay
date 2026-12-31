@@ -30,3 +30,10 @@ Whenever implementing code changes in this repository:
 1. Delegate implementation to a **fresh Opus 5.6 (`model: "opus"`) subagent**.
 2. After implementation completes, invoke a **separate Opus 5.6 (`model: "opus"`) reviewer subagent** to audit the full diff against `docs/SYSTEM_DESIGN_AGENTS.md` and `ROADMAP.md`.
 3. Resolve any blocking review findings and obtain reviewer approval before pushing.
+
+## 6. Commit Messages
+Every commit message MUST end with this trailer, and MUST NOT contain a `Claude-Session` line:
+
+```text
+Co-Authored-By: Brij <155278668+bkalaaa@users.noreply.github.com>
+```

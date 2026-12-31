@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import configparser
-import importlib.util
 import json
 import re
+import selectors
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,9 +20,13 @@ from unittest import mock
 
 from relay.portal.geometry import Player
 from relay.session.handshake import apply_gpu_args
-from relay.session.session import Session
+from relay.session.session import _TRANSFER_POLL_S, Session
 from relay.session.supervision import SocketBuffer
-from relay.transport.framing import FrameChannel
+from relay.transport.d3d12_ring import DEVICE_REMOVED_FENCE_VALUE, D3D12SharedRing
+from relay.transport.framing import FrameChannel, encode_frame
+from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
+from tests.verifier_stubs import StubVerifySession, load_root_cli
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -428,21 +433,28 @@ class GenericGpuArgsTests(unittest.TestCase):
             self.assertNotIn("--fast-gpu", spawned[0])
 
 
-class QuarantinedPeerLivenessTests(unittest.TestCase):
-    """A sealed peer's process exit is expected and must not end the session or mask real crashes."""
+class _PeerHarness(unittest.TestCase):
+    """Session whose peers are real child processes and socket pairs, without a GPU or engine."""
 
     W, H = 4, 4
 
-    def _session(self, *exit_codes: int | None) -> Session:
-        """Two-peer session with real child processes: an int exits with that code, None stays alive."""
+    def _session(
+        self,
+        *exit_codes: int | None,
+        width: int = W,
+        height: int = H,
+        budget_ms: float | None = None,
+    ) -> Session:
+        """One peer per exit code: an int exits with that code, None stays alive."""
+        kwargs = {} if budget_ms is None else {"gpu_watchdog_timeout_ms": budget_ms}
         sess = Session(
-            width=self.W,
-            height=self.H,
-            adapters=[{"id": "w0", "title": "W0"}, {"id": "w1", "title": "W1"}],
+            width=width,
+            height=height,
+            adapters=[{"id": f"w{i}", "title": f"W{i}"} for i in range(len(exit_codes))],
             protocol="v0.2",
             transport="cpu",
             compositor="cpu",
-            gpu_watchdog_timeout_ms=2000.0,
+            **kwargs,
         )
         self.addCleanup(sess.close)
         sess.serial = 1
@@ -464,6 +476,10 @@ class QuarantinedPeerLivenessTests(unittest.TestCase):
         sess.negotiated[side] = {"selected_features": {"origin": "top_left"}}
         sess.peer_states[side] = "ACTIVE"
         return FrameChannel(SocketBuffer(adapter_sock))
+
+
+class QuarantinedPeerLivenessTests(_PeerHarness):
+    """A sealed peer's process exit is expected and must not end the session or mask real crashes."""
 
     def test_exited_quarantined_peer_does_not_end_session_while_other_peer_is_slow(self) -> None:
         sess = self._session(0, None)
@@ -513,83 +529,341 @@ class QuarantinedPeerLivenessTests(unittest.TestCase):
             sess._receive_all_frames_v02(timeout_s=5.0)
 
 
-def _load_root_cli() -> Any:
-    spec = importlib.util.spec_from_file_location("relay_root_cli_step2b_test", ROOT / "relay.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+class _FakeFenceRing:
+    """Runs the real D3D12SharedRing CPU poll against a scripted fence value."""
 
+    wait_fence_bounded = D3D12SharedRing.wait_fence_bounded
 
-class _StubVerifySession:
-    """Dual-GPU session double. The host keeps returning frames after a peer is sealed."""
+    def __init__(self, *, completed: int = 1) -> None:
+        self.completed = completed
 
-    # Test knobs (reset by _VerifierGateHarness): frame number at which `seal_side` is quarantined.
-    seal_at_frame: int | None = None
-    seal_side = 0
-    checks_per_frame = 2
-    terminated_pids: list[int] = []
-    frames_after_kill = 0
-
-    def __init__(self, width: int = 640, height: int = 360, **_kwargs: Any) -> None:
-        self.width = width
-        self.height = height
-        self.protocol = "v0.2"
-        self.requested_compositor = "gpu"
-        self.adapters = [{"id": "sun"}, {"id": "moon"}]
-        self.negotiated = {
-            0: {"selected_transport": "gpu_win32_nt"},
-            1: {"selected_transport": "gpu_win32_nt"},
-        }
-        self.supervisor = SimpleNamespace(
-            children=[SimpleNamespace(pid=3100), SimpleNamespace(pid=3200)]
-        )
-        self.peer_states = {0: "ACTIVE", 1: "ACTIVE"}
-        self.last_watchdog_error = ""
-        self.barcode_stats = {"checked_frames": 0, "tearing_frames": 0, "stale_frames": 0}
-        self.serial = 0
-        self.last_metrics: dict[str, Any] = {}
-
-    def launch(self, godot: str = "") -> None:
-        del godot
-
-    def _seal(self, side: int, reason: str) -> None:
-        self.peer_states[side] = "SEALED_FALLBACK"
-        self.last_watchdog_error = reason
-
-    def frame(self, p: Any, _t: float) -> Any:
-        import numpy as np
-        import pygame as pg
-
-        self.serial += 1
-        cls = type(self)
-        if cls.seal_at_frame is not None and self.serial == cls.seal_at_frame:
-            self._seal(cls.seal_side, "copy_texture_and_signal format mismatch: src=27 dst=28")
-        if cls.terminated_pids:
-            self._seal(0 if cls.terminated_pids[0] == 3100 else 1, "disconnected mid-frame")
-            cls.frames_after_kill += 1
-        self.barcode_stats["checked_frames"] += cls.checks_per_frame
-        self.last_metrics = {
-            "bytes_rx_total": 0,
-            "t_frame_start_ns": 0,
-            "adapter_telemetry": {},
-            "frame_id": self.serial,
-            "side": p.side,
-            "straggler_id": "sun",
-            **dict.fromkeys(
-                (
-                    "aperture_px", "aperture_frac", "dispatch_ms", "host_wait_first_ms",
-                    "host_wait_second_ms", "ipc_overhead_ms", "flip_ms", "mask_ms",
-                    "copy_blend_ms", "facade_trim_ms", "surf_ms",
-                ),
-                0.0,
-            ),
-        }
-        pixels = np.random.default_rng(0).integers(0, 255, (36, 64, 3), dtype=np.uint8)
-        return pg.image.frombuffer(pixels.tobytes(), (64, 36), "RGB")
+    def fence_completed_value(self) -> int:
+        return self.completed
 
     def close(self) -> None:
         pass
+
+
+class _OverrunningFenceRing(_FakeFenceRing):
+    """A fence that uses this side's whole budget: the host sees it complete after the deadline."""
+
+    def __init__(self, budget_ms: float) -> None:
+        super().__init__(completed=0)
+        self.budget_s = budget_ms / 1000.0
+        self.first_poll: float | None = None
+
+    def fence_completed_value(self) -> int:
+        now = time.monotonic()
+        if self.first_poll is None:
+            self.first_poll = now
+        if now - self.first_poll >= self.budget_s / 4:
+            time.sleep(max(0.0, self.first_poll + 1.1 * self.budget_s - now))
+            self.completed = 1
+        return self.completed
+
+
+class FrameWatchdogSemanticsTests(_PeerHarness):
+    """A peer is sealed for what it did not deliver, never because the host was late to look."""
+
+    # Upper bound for "bounded" assertions on a slow CI runner, on top of the frame budget.
+    SLACK_S = 1.5
+
+    def _gpu_session(self, *rings: _FakeFenceRing, budget_ms: float | None = None, **kw: Any) -> Session:
+        sess = self._session(*[None] * len(rings), budget_ms=budget_ms, **kw)
+        self.adapters = []
+        self.pending: dict[int, int] = {}
+        for side, ring in enumerate(rings):
+            self.adapters.append(self._connect(sess, side))
+            channel = Win32SharedSurfaceChannel(
+                surface_id=f"w{side}_color",
+                width=sess.width,
+                height=sess.height,
+                adapter_luid="0x00000000_0x00000001",
+                source_handles=[1, 2, 3],
+                fence_handle=4,
+                frame_timeout_ms=sess.gpu_watchdog_timeout_ms,
+                close_fn=lambda _h: None,
+            )
+            sess._gpu_surfaces[side] = {
+                "d3d_ring": ring,
+                "channel": channel,
+                "gl_ring": None,
+                "surface_id": f"w{side}_color",
+            }
+            self.pending[side] = channel.begin_frame(sess.serial)
+        return sess
+
+    def _reply(self, side: int, **extra: Any) -> None:
+        payloads = extra.pop("payloads", None)
+        self.adapters[side].send_frame(
+            {
+                "type": "frame_resp",
+                "frame_id": 1,
+                "status": "ok",
+                "surface_slot": self.pending[side],
+                "fence_value": 1,
+                **extra,
+            },
+            payloads,
+        )
+
+    def _receive(self, sess: Session) -> float:
+        t0 = time.monotonic()
+        sess._receive_all_frames_v02(pending_gpu_slots=dict(self.pending))
+        return time.monotonic() - t0
+
+    def _assert_sealed(self, sess: Session, side: int) -> None:
+        self.assertEqual(sess.peer_states[side], "SEALED_FALLBACK")
+        self.assertNotIn(side, sess._last_gpu_ready_slots, "host would queue a GPU wait on it")
+        ring = sess._gpu_surfaces[side]["channel"].ring
+        self.assertEqual(ring.states[self.pending[side]], SlotState.FAULTED)
+        with self.assertRaises(RuntimeError):
+            ring.acquire_for_write(2)
+
+    def _stall_host_once(self, sess: Session, seconds: float, before: Any) -> Any:
+        """Deschedule the host inside its idle poll; `before` runs first, while it is not looking."""
+        stalled: list[bool] = []
+
+        def _check_alive(ignore: Any = ()) -> None:
+            del ignore
+            if not stalled:
+                stalled.append(True)
+                before()
+                time.sleep(seconds)
+
+        return mock.patch.object(sess.supervisor, "check_alive", side_effect=_check_alive)
+
+    def test_one_peers_slow_fence_does_not_seal_the_other_or_itself(self) -> None:
+        for slow in (0, 1):
+            with self.subTest(slow_side=slow):
+                rings = [_FakeFenceRing(), _FakeFenceRing()]
+                rings[slow] = _OverrunningFenceRing(1000.0)
+                sess = self._gpu_session(*rings, budget_ms=1000.0)
+                self._reply(0)
+                # The other peer replies while the host is blocked in the slow peer's fence wait.
+                timer = threading.Timer(0.1, self._reply, args=(1,))
+                timer.start()
+                self.addCleanup(timer.join)
+                elapsed = self._receive(sess)
+                self.assertGreaterEqual(elapsed, 1.0)
+                self.assertEqual(sess.peer_states, {0: "ACTIVE", 1: "ACTIVE"}, sess.last_watchdog_error)
+                self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+                self.assertEqual(sess.watchdog_timeouts, 0)
+
+    def test_reply_that_arrived_during_a_host_stall_is_accepted(self) -> None:
+        sess = self._gpu_session(_FakeFenceRing(), budget_ms=1000.0)
+        with self._stall_host_once(sess, 1.1, before=lambda: self._reply(0)):
+            self.assertGreaterEqual(self._receive(sess), 1.1)
+        self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
+        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+
+    def test_reply_larger_than_the_socket_buffer_survives_a_host_stall(self) -> None:
+        # An inline depth plane does not fit in the socket buffer, so the sender is still blocked
+        # part-way through its reply when the host wakes up.
+        sess = self._gpu_session(_FakeFenceRing(), budget_ms=1000.0, width=1280, height=720)
+        depth = bytes(1280 * 720 * 4)
+        meta = [{"plane": "depth", "format": "R32_SFLOAT", "byte_len": len(depth)}]
+        sender = threading.Thread(
+            target=self._reply, args=(0,), kwargs={"inline_planes": meta, "payloads": [depth]}
+        )
+        self.addCleanup(sender.join)
+        with self._stall_host_once(sess, 1.1, before=sender.start):
+            self._receive(sess)
+        self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
+
+    def test_reply_completed_while_the_host_stalled_in_the_grace_is_accepted(self) -> None:
+        # First visit after the deadline: only part of the reply is there. The rest arrives while
+        # the host is descheduled past the grace, so it is complete in the socket on the next visit.
+        sess = self._gpu_session(_FakeFenceRing(), budget_ms=200.0)
+        depth = bytes(self.W * self.H * 4)
+        data = encode_frame(
+            {
+                "type": "frame_resp", "frame_id": 1, "status": "ok",
+                "surface_slot": self.pending[0], "fence_value": 1,
+                "inline_planes": [{"plane": "depth", "format": "R32_SFLOAT", "byte_len": len(depth)}],
+            },
+            [depth],
+        )
+        self.adapters[0].sock.sendall(data[:-1])
+        real_select = selectors.DefaultSelector.select
+        stalls: list[float] = []
+
+        def _select(sel: Any, timeout: float | None = None) -> Any:
+            if timeout == _TRANSFER_POLL_S and not stalls:  # the wait inside the grace
+                stalls.append(timeout)
+                time.sleep(0.15)
+                self.adapters[0].sock.sendall(data[-1:])
+                return []
+            return real_select(sel, timeout)
+
+        with mock.patch.object(selectors.DefaultSelector, "select", _select):
+            self._receive(sess)
+        self.assertEqual(len(stalls), 1)
+        self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
+        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+
+    def test_peer_that_trickles_bytes_is_sealed_in_bounded_time(self) -> None:
+        # Every visit reads something, but the reply never completes.
+        sess = self._gpu_session(_FakeFenceRing(), budget_ms=200.0)
+        channel = sess.channels[0]
+        channel.decoder.feed(b"\x00\x10\x00\x00")  # a 4096-byte control message follows
+
+        def _one_byte(_max: int = 0) -> int:
+            time.sleep(0.001)
+            channel.decoder.feed(b"{")
+            return 1
+
+        with mock.patch.object(channel, "recv_some", side_effect=_one_byte):
+            self.assertLess(self._receive(sess), 0.3 + self.SLACK_S)
+        self._assert_sealed(sess, 0)
+        self.assertIn("reply incomplete", sess.last_watchdog_error)
+
+    def test_dead_gpu_peer_is_sealed_on_a_frame_that_skips_it(self) -> None:
+        def _exit(sess: Session) -> None:
+            sess.supervisor.children[0].kill()
+            sess.supervisor.children[0].wait(timeout=30)
+
+        for name, kill in (("exit", _exit), ("EOF", lambda _s: self.adapters[0].close())):
+            with self.subTest(case=name):
+                sess = self._gpu_session(_FakeFenceRing(), _FakeFenceRing())
+                kill(sess)
+                # The host polls liveness while it waits for side 1.
+                timer = threading.Timer(0.3, self._reply, args=(1,))
+                timer.start()
+                self.addCleanup(timer.join)
+                sess._receive_all_frames_v02(
+                    expected_skip_sides={0}, pending_gpu_slots={1: self.pending[1]}
+                )
+                self.assertEqual(sess.peer_states, {0: "SEALED_FALLBACK", 1: "ACTIVE"})
+                self.assertEqual(sess._last_gpu_ready_slots, {1: (0, 1)})
+
+    def test_dead_cpu_peer_still_ends_the_session_on_a_frame_that_skips_it(self) -> None:
+        sess = self._session(None)
+        self._connect(sess, 0).close()
+        with self.assertRaisesRegex(RuntimeError, r"Adapter 0 \(w0\) disconnected"):
+            sess._receive_all_frames_v02(timeout_s=5.0, expected_skip_sides={0})
+
+    def test_missing_or_partial_reply_is_sealed_in_bounded_time(self) -> None:
+        def _heartbeats() -> None:
+            for seq in range(20):
+                self.adapters[0].send_frame({"type": "heartbeat", "seq": seq})
+
+        cases = {
+            "no reply": lambda: None,
+            "no reply ": _heartbeats,
+            "reply incomplete": lambda: self.adapters[0].sock.send(b"\x40\x00\x00\x00{"),
+        }
+        for phase, send in cases.items():
+            with self.subTest(phase=phase):
+                sess = self._gpu_session(_FakeFenceRing(), budget_ms=200.0)
+                send()
+                elapsed = self._receive(sess)
+                self.assertGreaterEqual(elapsed, 0.2)
+                self.assertLess(elapsed, 0.2 + self.SLACK_S)
+                self._assert_sealed(sess, 0)
+                self.assertEqual(sess.watchdog_timeouts, 1)
+                self.assertRegex(
+                    sess.last_watchdog_error,
+                    rf"side 0 \(w0\) frame 1: {phase.strip()} \d+\.\d ms after dispatch \(budget 200 ms\)",
+                )
+
+    def test_incomplete_fence_is_sealed_in_bounded_time_even_when_the_host_is_late(self) -> None:
+        for host_stall_s in (0.0, 1.1):
+            with self.subTest(host_stall_s=host_stall_s):
+                sess = self._gpu_session(_FakeFenceRing(completed=0), budget_ms=1000.0)
+                if host_stall_s:
+                    with self._stall_host_once(sess, host_stall_s, before=lambda: self._reply(0)):
+                        elapsed = self._receive(sess)
+                else:
+                    self._reply(0)
+                    elapsed = self._receive(sess)
+                self.assertGreaterEqual(elapsed, 1.0)
+                self.assertLess(elapsed, 1.1 + self.SLACK_S)
+                self._assert_sealed(sess, 0)
+                self.assertRegex(
+                    sess.last_watchdog_error,
+                    r"\(timeout\) on side 0 \(w0\) frame 1: .*fence not complete \(value 1\) "
+                    r"\d+\.\d ms after dispatch",
+                )
+
+    def test_two_incomplete_fences_share_one_budget(self) -> None:
+        sess = self._gpu_session(
+            _FakeFenceRing(completed=0), _FakeFenceRing(completed=0), budget_ms=1500.0
+        )
+        self._reply(0)
+        self._reply(1)
+        # One budget, not one per peer (3.0 s).
+        self.assertLess(self._receive(sess), 2.8)
+        self._assert_sealed(sess, 0)
+        self._assert_sealed(sess, 1)
+
+    def test_dead_producer_is_detected_quickly_at_the_default_budget(self) -> None:
+        def _die(sess: Session) -> None:
+            proc = sess.supervisor.children[0]
+            proc.kill()
+            proc.wait(timeout=30)
+
+        cases = {
+            "exit before reply": (False, _die, "crashed mid-frame"),
+            "EOF before reply": (False, lambda _s: self.adapters[0].close(), "disconnected mid-frame"),
+            "exit after reply": (True, _die, "producer exited"),
+            "EOF after reply": (True, lambda _s: self.adapters[0].close(), "producer exited"),
+        }
+        for name, (replied, kill, expected) in cases.items():
+            with self.subTest(case=name):
+                # A killed producer's fence never signals.
+                sess = self._gpu_session(_FakeFenceRing(completed=0))
+                self.assertEqual(sess.gpu_watchdog_timeout_ms, 2000.0)
+                if replied:
+                    self._reply(0)
+                kill(sess)
+                # Far below the 2.0 s budget, so only exit/EOF detection can pass.
+                self.assertLess(self._receive(sess), 1.0)
+                self._assert_sealed(sess, 0)
+                self.assertIn(expected, sess.last_watchdog_error)
+
+    def test_removed_device_is_not_waited_out(self) -> None:
+        sess = self._gpu_session(_FakeFenceRing(completed=DEVICE_REMOVED_FENCE_VALUE))
+        self._reply(0)
+        self.assertLess(self._receive(sess), 1.0)
+        self._assert_sealed(sess, 0)
+        self.assertIn("GPU device removed?", sess.last_watchdog_error)
+
+    def test_peer_that_delivered_then_died_does_not_end_the_session(self) -> None:
+        sess = self._gpu_session(_FakeFenceRing(), _FakeFenceRing())
+        self._reply(0)
+        sess.supervisor.children[0].kill()
+        sess.supervisor.children[0].wait(timeout=30)
+        # Long enough for the host to poll child liveness while it waits for side 1.
+        timer = threading.Timer(0.3, self._reply, args=(1,))
+        timer.start()
+        self.addCleanup(timer.join)
+        self._receive(sess)
+        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+
+    def test_every_default_matches_the_spec(self) -> None:
+        import inspect
+
+        from relay.transport.gpu_linux import LinuxDmaBufChannel
+
+        spec = (ROOT / "docs" / "SYSTEM_DESIGN_AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("`frame_timeout_ms = 2,000` (interactive)", spec)
+        self.assertEqual(DEFAULT_FRAME_TIMEOUT_MS, 2000.0)
+        for cls, param in (
+            (Session, "gpu_watchdog_timeout_ms"),
+            (load_root_cli().Session, "gpu_watchdog_timeout_ms"),
+            (D3D12SharedRing, "frame_timeout_ms"),
+            (Win32SharedSurfaceChannel, "frame_timeout_ms"),
+            (LinuxDmaBufChannel, "frame_timeout_ms"),
+        ):
+            self.assertEqual(inspect.signature(cls).parameters[param].default, 2000.0, cls)
+        for step in ("2a", "2b"):
+            tool = ROOT / "tools" / f"verify_phase2_step{step}_win32.py"
+            res = subprocess.run(
+                [sys.executable, str(tool), "--dry-run"], capture_output=True, text=True, check=True
+            )
+            gates = {g["id"]: g for g in json.loads(res.stdout)["plan"]["gates"]}
+            self.assertEqual(gates["watchdog_kill"]["watchdog_timeout_ms"], 2000.0)
 
 
 class VerifierGateHonestyTests(unittest.TestCase):
@@ -597,7 +871,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.cli = _load_root_cli()
+        cls.cli = load_root_cli()
 
     def _run_all_gates(
         self,
@@ -606,14 +880,18 @@ class VerifierGateHonestyTests(unittest.TestCase):
         seal_side: int = 0,
         checks_per_frame: int = 2,
         kill_adapter: str = "sun",
+        raise_at_frame: int | None = None,
+        handle_count: Any = lambda _pid: 120,
     ) -> dict[str, dict[str, Any]]:
         from tools import verify_phase2_step2b_win32 as verify_mod
+        from tools._verify_common import run_gate
 
-        class _Sess(_StubVerifySession):
+        class _Sess(StubVerifySession):
             terminated_pids: list[int] = []
 
         _Sess.seal_at_frame = seal_at_frame
         _Sess.seal_side = seal_side
+        _Sess.raise_at_frame = raise_at_frame
         _Sess.checks_per_frame = checks_per_frame
         self.stub = _Sess
         relay_mod = SimpleNamespace(
@@ -636,7 +914,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
         specs = {g["id"]: g for g in verify_mod._build_plan(args, res)["gates"]}
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(verify_mod, "_get_process_handle_count", return_value=120),
+            mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=handle_count),
             mock.patch.object(
                 verify_mod,
                 "_terminate_process_win32",
@@ -660,7 +938,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
                 ),
             }
             self.assertEqual(set(fns), set(specs))
-            results = {gid: verify_mod._run_gate(specs[gid], fn) for gid, fn in fns.items()}
+            results = {gid: run_gate(specs[gid], fn) for gid, fn in fns.items()}
         for gid, gate in results.items():
             self.assertEqual((gate["id"], gate["name"]), (gid, specs[gid]["name"]))
         return results
@@ -685,6 +963,108 @@ class VerifierGateHonestyTests(unittest.TestCase):
         # Past the soak's 50-frame warmup.
         soak = self._run_all_gates(seal_at_frame=52)["handle_soak"]
         self.assertFalse(soak["passed"], soak)
+        # The failed soak must still say which frames were slow.
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], 4)
+        self.assertRegex(soak["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
+
+    def test_soak_fails_when_an_observed_process_has_zero_handles(self) -> None:
+        for name, pid in (("sun", 3100), ("moon", 3200)):
+            counts = {3100: iter((90, 90)), 3200: iter((137, 137)), pid: iter((137, 0))}
+            soak = self._run_all_gates(
+                handle_count=lambda p: next(counts[p]) if p in counts else 600
+            )["handle_soak"]
+            self.assertFalse(soak["passed"], soak)
+            self.assertIn(f"zero handle count (process had exited): {name}_after", soak["summary"])
+
+    def test_soak_and_benchmark_report_frame_times(self) -> None:
+        results = self._run_all_gates()
+        self.assertEqual(results["handle_soak"]["metrics"]["frame_timing"]["frames"], 4)
+        self.assertRegex(results["handle_soak"]["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
+        per_res = results["benchmark"]["metrics"]["resolutions"]
+        self.assertEqual([m["frame_timing"]["frames"] for m in per_res.values()], [6, 6])
+        self.assertEqual(results["benchmark"]["summary"].count("frames>100ms="), 2)
+
+    def test_session_crash_keeps_the_frame_times_measured_so_far(self) -> None:
+        results = self._run_all_gates(raise_at_frame=53)  # third measured frame
+        for gid, label in (("handle_soak", ""), ("benchmark", "640x360")):
+            with self.subTest(gate=gid):
+                self.assertFalse(results[gid]["passed"])
+                self.assertIn("crashed mid-session", results[gid]["summary"])
+                timing = results[gid]["metrics"]["frame_timing"]
+                self.assertEqual((timing["frames"], timing["label"]), (2, label))
+
+    def test_markdown_report_names_the_slowest_frames(self) -> None:
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        for raise_at_frame, titles in (
+            (None, [r"4-frame NT handle.*", "benchmark 640x360", "benchmark 1920x1080"]),
+            (53, [r"4-frame NT handle.*", r"Multi-resolution .* \[640x360\]"]),
+        ):
+            gates = list(self._run_all_gates(raise_at_frame=raise_at_frame).values())
+            text = verify_mod._render_markdown_report(
+                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates}
+            )
+            self.assertEqual(text.count("### Slowest frames: "), len(titles), text)
+            for title in titles:
+                self.assertRegex(text, rf"### Slowest frames: {title}\n")
+
+    def test_slowest_frame_row_shows_who_was_waited_for(self) -> None:
+        from tools._verify_common import FrameTimings, slowest_frames_markdown
+
+        timings = FrameTimings()
+        last_metrics = {
+            "frame_id": 4559,
+            "dispatch_ms": 0.1,
+            "host_wait_first_ms": 1.0,
+            "host_wait_second_ms": 899.0,
+            "straggler_id": "moon",
+            "fence_wait_ms": {"moon": 0.5},
+            "adapter_telemetry": {"sun": {"render_ms": 0.9}, "moon": {"render_ms": 898.0}},
+        }
+        timings.add(SimpleNamespace(last_metrics=last_metrics), 900.0)
+        lines = slowest_frames_markdown(
+            [{"id": "x", "name": "Soak", "metrics": {"frame_timing": timings.metrics()}}]
+        )
+        self.assertIn(
+            "| 4559 | 900.0 | moon | 1.0 / 899.0 | moon=0.5 | sun=0.9, moon=898.0 |", lines
+        )
+
+    def test_frame_timings_name_the_slowest_frames_and_straggler(self) -> None:
+        from tools._verify_common import FrameTimings
+
+        timings = FrameTimings()
+        for frame_id, ms in enumerate((5.0, 140.0, 6.0, 100.0, 7.0, 900.0, 8.0, 101.0), start=1):
+            timings.add(
+                SimpleNamespace(
+                    last_metrics={
+                        "frame_id": frame_id,
+                        "dispatch_ms": 0.1,
+                        "host_wait_first_ms": 1.0,
+                        "host_wait_second_ms": ms - 1.0,
+                        "straggler_id": "moon",
+                        "fence_wait_ms": {"moon": 0.5},
+                        "adapter_telemetry": {"moon": {"render_ms": ms - 2.0, "readback_ms": 0.0}},
+                    }
+                ),
+                ms,
+            )
+        m = timings.metrics()
+        self.assertEqual((m["frames"], m["hitch_frames"], m["e2e_max_ms"]), (8, 3, 900.0))
+        self.assertEqual([f["frame_id"] for f in m["slowest_frames"]], [6, 2, 8, 4, 7])
+        self.assertEqual(
+            m["slowest_frames"][0],
+            {
+                "frame_id": 6,
+                "e2e_ms": 900.0,
+                "dispatch_ms": 0.1,
+                "host_wait_first_ms": 1.0,
+                "host_wait_second_ms": 899.0,
+                "straggler_id": "moon",
+                "fence_wait_ms": {"moon": 0.5},
+                "render_ms": {"moon": 898.0},
+            },
+        )
+        self.assertEqual(timings.summary(), "max=900.0 ms, frames>100ms=3")
 
     def test_kill_gate_fails_when_the_survivor_is_sealed_after_the_kill(self) -> None:
         kill = self._run_all_gates(seal_at_frame=30, seal_side=1)["watchdog_kill"]
@@ -738,7 +1118,7 @@ class Step2BRunnerAndComplianceTests(unittest.TestCase):
         handle_queries: list[int] = []
         terminated_pids: list[int] = []
 
-        class _StubSession(_StubVerifySession):
+        class _StubSession(StubVerifySession):
             pass
 
         _StubSession.terminated_pids = terminated_pids

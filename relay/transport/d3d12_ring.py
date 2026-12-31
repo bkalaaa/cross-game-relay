@@ -17,6 +17,7 @@ from relay.transport.gpu_win32 import (
     _format_luid,
 )
 from relay.transport.handles import close_win32_handle
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 # DXGI / D3D12 constants (Windows SDK dxgiformat.h / d3d12.h)
 DXGI_FORMAT_R8G8B8A8_UNORM = 28
@@ -148,7 +149,7 @@ class D3D12SharedRing:
         slot_count: int = 3,
         *,
         initial_fence_value: int = 0,
-        frame_timeout_ms: float = 2000.0,
+        frame_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         close_fn: Callable[[int], None] | None = None,
     ) -> None:
         if sys.platform != "win32":

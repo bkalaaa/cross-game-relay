@@ -13,7 +13,12 @@ from typing import Any, Callable, Sequence
 
 from relay.transport.framing import ERR_FORMAT_UNSUPPORTED, ProtocolError
 from relay.transport.handles import recv_fds_unix, send_fds_unix
-from relay.transport.ring import SharedSurfaceDesc, SlotHandle, SurfaceRing
+from relay.transport.ring import (
+    DEFAULT_FRAME_TIMEOUT_MS,
+    SharedSurfaceDesc,
+    SlotHandle,
+    SurfaceRing,
+)
 
 
 def _close_fd_quietly(fd: int) -> None:
@@ -49,7 +54,7 @@ class LinuxDmaBufChannel:
         stride_bytes: int | None = None,
         dedicated_allocation: bool = True,
         sync_kind: str = "binary_semaphore_pair",
-        frame_timeout_ms: float = 2000.0,
+        frame_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         socket_dir: str | Path | None = None,
         close_fn: Callable[[int], None] | None = None,
     ) -> None:
@@ -105,7 +110,7 @@ class LinuxDmaBufChannel:
         )
         self._fds_closed = False
         self._close_fn: Callable[[int], None] = close_fn or os.close
-        self._inflight_deadlines: dict[int, float] = {}
+        self._inflight_since: dict[int, float] = {}
 
         if socket_dir is None:
             self._owns_socket_dir = True
@@ -219,27 +224,11 @@ class LinuxDmaBufChannel:
             raise
 
     def begin_frame(self, frame_id: int, *, now_monotonic: float | None = None) -> int:
-        """Acquire a FREE ring slot for ``frame_id`` and arm the watchdog deadline."""
+        """Acquire a FREE ring slot for ``frame_id`` and record its dispatch time."""
         slot = self.ring.acquire_for_write(frame_id)
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)
-        self._inflight_deadlines[slot] = now + (self.frame_timeout_ms / 1000.0)
+        self._inflight_since[slot] = now
         return slot
-
-    def is_watchdog_ready(
-        self,
-        slot: int,
-        semaphore_ready: bool,
-        *,
-        now_monotonic: float | None = None,
-    ) -> bool:
-        """Check whether ``slot`` signaled within its bounded watchdog deadline."""
-        if not semaphore_ready:
-            return False
-        deadline = self._inflight_deadlines.get(slot)
-        if deadline is None:
-            return True
-        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
-        return now <= deadline
 
     def commit_and_begin_read(
         self,
@@ -250,27 +239,39 @@ class LinuxDmaBufChannel:
         semaphore_ready: bool,
         now_monotonic: float | None = None,
     ) -> bool:
-        """Gate slot transition READY -> READING behind bounded semaphore readiness."""
-        if not self.is_watchdog_ready(slot, semaphore_ready, now_monotonic=now_monotonic):
-            self._inflight_deadlines.pop(slot, None)
-            self.ring.begin_read(slot, watchdog_ready=False)
+        """Mark ``slot`` READY and gate READING on an observed-complete semaphore.
+
+        Elapsed time never rejects a completed semaphore: the host may reach this call late
+        because it was descheduled or blocked on another peer. The caller bounds how long
+        an incomplete one is polled. Returns ``False`` if a stale frame was dropped cleanly;
+        quarantines ``slot`` and raises ``TimeoutError`` if the semaphore is not complete.
+        """
+        dispatched_at = self._inflight_since.pop(slot, None)
+        if not semaphore_ready:
+            now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+            try:
+                self.ring.begin_read(slot, watchdog_ready=False)
+            except TimeoutError as exc:
+                if dispatched_at is None:
+                    raise
+                raise TimeoutError(
+                    f"{exc}: semaphore not complete (value {write_fence_value}) "
+                    f"{(now - dispatched_at) * 1000.0:.1f} ms after dispatch "
+                    f"(budget {self.frame_timeout_ms:.0f} ms)"
+                ) from exc
+        if not self.ring.mark_ready(slot, frame_id, write_fence_value):
             return False
-        accepted = self.ring.mark_ready(slot, frame_id, write_fence_value)
-        if not accepted:
-            self._inflight_deadlines.pop(slot, None)
-            return False
-        self._inflight_deadlines.pop(slot, None)
         self.ring.begin_read(slot, watchdog_ready=True)
         return True
 
     def release_slot(self, slot: int, release_fence_value: int) -> dict[str, Any]:
         """Transition ``slot`` READING -> FREE and return the ``slot_release`` message."""
-        self._inflight_deadlines.pop(slot, None)
+        self._inflight_since.pop(slot, None)
         return self.ring.release_after_submit(slot, release_fence_value)
 
     def quarantine(self, slot: int) -> None:
         """Quarantine an in-flight slot and mark the ring faulted/sealed."""
-        self._inflight_deadlines.pop(slot, None)
+        self._inflight_since.pop(slot, None)
         self.ring.quarantine_slot(slot)
 
     def close_fds(self) -> None:
@@ -290,7 +291,7 @@ class LinuxDmaBufChannel:
 
     def teardown(self) -> None:
         """Tear down ring state, listener socket, private socket directory, and owned FDs."""
-        self._inflight_deadlines.clear()
+        self._inflight_since.clear()
         self.ring.teardown()
         if self._listener is not None:
             try:

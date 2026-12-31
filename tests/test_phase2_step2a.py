@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from relay.session.session import Session
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import SlotState
 from tests.diff_frames import compare_arrays
+from tests.verifier_stubs import STUB_ADAPTERS, StubVerifySession, load_root_cli
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -751,8 +753,6 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
         if not gpu_is_available():
             self.skipTest("moderngl standalone OpenGL 3.3+ context unavailable")
 
-        import time
-
         w, h = 32, 18
         rgba = bytes([50, 90, 140, 255]) * (w * h)
         with tempfile.TemporaryDirectory() as tmp:
@@ -801,7 +801,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 session_t.close()
             self.assertEqual(closed_t, [0x1001, 0x1002, 0x1003, 0x1010])
 
-            # Case 2: Mid-frame disconnect on frame 2 -> SEALED_FALLBACK in < 500 ms.
+            # Case 2: Mid-frame disconnect on frame 2 -> SEALED_FALLBACK in < 500 ms. With the
+            # default 2000 ms budget this must come from EOF, not from the timeout.
             closed_k: list[int] = []
             session_k = Session(
                 width=w,
@@ -815,7 +816,6 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 transport="auto",
                 compositor="gpu",
                 platform_name="windows",
-                gpu_watchdog_timeout_ms=100.0,
                 gpu_ring_factory=lambda rw, rh, slots: _FakeD3D12Ring(
                     rw, rh, slots, closed_host_handles=closed_k
                 ),
@@ -829,6 +829,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 0.5)
                 self.assertEqual(session_k.peer_states[1], "SEALED_FALLBACK")
+                self.assertEqual(session_k.gpu_watchdog_timeout_ms, 2000.0)
+                self.assertEqual(session_k.watchdog_timeouts, 0)
             finally:
                 session_k.close()
             self.assertEqual(closed_k, [0x1001, 0x1002, 0x1003, 0x1010])
@@ -930,7 +932,7 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 s_gpu_ack.launch()
             self.assertEqual(closed_st, [0x1001, 0x1002, 0x1003, 0x1010])
 
-    def test_watchdog_deadline_crossed_after_fence_ready_seals_fallback(self) -> None:
+    def test_fence_seen_complete_after_the_deadline_is_accepted(self) -> None:
         if not gpu_is_available():
             self.skipTest("moderngl standalone OpenGL 3.3+ context unavailable")
 
@@ -942,10 +944,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
         class _LateReadyRing(_FakeD3D12Ring):
             def wait_fence_bounded(self, target_value: int, timeout_ms: float) -> bool:
                 self.wait_calls.append((int(target_value), float(timeout_ms)))
-                # Simulate fence completing strictly after the channel deadline has elapsed.
-                assert self.channel_ref is not None
-                for slot_key in list(self.channel_ref._inflight_deadlines.keys()):
-                    self.channel_ref._inflight_deadlines[slot_key] = -1.0
+                # The host only gets to see the completed fence after the whole budget has passed.
+                time.sleep(0.08)
                 return True
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -975,11 +975,11 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
             try:
                 session.launch()
                 session.frame(Player(x=0.0, z=4.3, yaw=0.0, side=0), 0.1)
-                self.assertEqual(session.watchdog_timeouts, 1)
-                self.assertEqual(session.peer_states[1], "SEALED_FALLBACK")
+                self.assertEqual(session.watchdog_timeouts, 0, session.last_watchdog_error)
+                self.assertEqual(session.peer_states[1], "ACTIVE")
                 assert rings[0].channel_ref is not None
-                self.assertEqual(rings[0].channel_ref.ring.states[0], SlotState.FAULTED)
-                self.assertTrue(rings[0].channel_ref.ring.sealed_fallback)
+                self.assertEqual(rings[0].channel_ref.ring.states[0], SlotState.FREE)
+                self.assertGreaterEqual(session.last_metrics["fence_wait_ms"]["world_b"], 50.0)
             finally:
                 session.close()
             self.assertEqual(closed, [0x1001, 0x1002, 0x1003, 0x1010])
@@ -1031,6 +1031,183 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
         finally:
             left.close()
             right.close()
+
+
+class Step2AVerifierHonestyTests(unittest.TestCase):
+    """No Step 2A gate may pass once the zero-copy adapter has left the GPU path (ADR-016)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cli = load_root_cli()
+
+    def _run_all_gates(
+        self,
+        *,
+        seal_at_frame: int | None = None,
+        seal_side: int = 1,
+        raise_at_frame: int | None = None,
+        handle_count: Any = lambda _pid: 120,
+    ) -> dict[str, dict[str, Any]]:
+        from types import SimpleNamespace
+        from tools import verify_phase2_step2a_win32 as verify_mod
+        from tools._verify_common import run_gate
+
+        sess_cls = type(
+            "_Sess",
+            (StubVerifySession,),
+            {
+                "terminated_pids": [],
+                "seal_at_frame": seal_at_frame,
+                "seal_side": seal_side,
+                "raise_at_frame": raise_at_frame,
+            },
+        )
+        self.stub = sess_cls
+        relay_mod = SimpleNamespace(
+            Session=sess_cls,
+            Player=Player,
+            ADAPTERS=STUB_ADAPTERS,
+            BENCH_COLUMNS=self.cli.BENCH_COLUMNS,
+            run_barcode_sweep=self.cli.run_barcode_sweep,
+        )
+        args = SimpleNamespace(
+            godot="godot", width=640, height=360, barcode_frames=6, soak_frames=4,
+            bench_frames=6, watchdog_timeout_ms=2000.0, out_dir="unused",
+        )
+        specs = {g["id"]: g for g in verify_mod._build_plan(args)["gates"]}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=handle_count),
+            mock.patch.object(
+                verify_mod,
+                "_terminate_process_win32",
+                side_effect=lambda pid: sess_cls.terminated_pids.append(int(pid)),
+            ),
+        ):
+            out = Path(tmp)
+            fns = {
+                "parity": lambda: verify_mod._run_gate_parity(relay_mod, args, out),
+                "barcode": lambda: verify_mod._run_gate_barcode(relay_mod, args, out, "software"),
+                "handle_soak": lambda: verify_mod._run_gate_handle_soak(relay_mod, args, out),
+                "benchmark": lambda: verify_mod._run_gate_benchmark(
+                    relay_mod, args, out, "[SW: stub]", "software"
+                ),
+                "watchdog_kill": lambda: verify_mod._run_gate_watchdog_kill(relay_mod, args, out),
+            }
+            self.assertEqual(set(fns), set(specs))
+            return {gid: run_gate(specs[gid], fn) for gid, fn in fns.items()}
+
+    def test_gates_pass_and_report_frame_times_while_every_adapter_is_active(self) -> None:
+        results = self._run_all_gates()
+        self.assertEqual({g: r["passed"] for g, r in results.items()}, dict.fromkeys(results, True), results)
+        for gid, frames in (("handle_soak", 4), ("benchmark", 6)):
+            self.assertEqual(results[gid]["metrics"]["frame_timing"]["frames"], frames)
+            self.assertRegex(results[gid]["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
+
+    def test_every_gate_fails_when_the_zero_copy_adapter_is_sealed(self) -> None:
+        for gid, gate in self._run_all_gates(seal_at_frame=4).items():
+            with self.subTest(gate=gid):
+                self.assertFalse(gate["passed"], gate)
+                self.assertIn("moon=SEALED_FALLBACK", gate["summary"])
+        # Past the 50-frame warmup, the soak still reports the frame times it measured.
+        soak = self._run_all_gates(seal_at_frame=52)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], 4)
+
+    def test_kill_gate_requires_the_survivor_to_stay_active_after_the_kill(self) -> None:
+        kill = self._run_all_gates()["watchdog_kill"]
+        self.assertEqual(kill["metrics"]["survivor_states"], {"sun": "ACTIVE"})
+        # First post-kill frame plus a sustained run with the dead peer sealed.
+        self.assertGreaterEqual(self.stub.frames_after_kill, 60)
+        # 5 frames run before the kill: seal the survivor with the first frame after it, and later.
+        for frame in (6, 30):
+            with self.subTest(sealed_at_frame=frame):
+                kill = self._run_all_gates(seal_at_frame=frame, seal_side=0)["watchdog_kill"]
+                self.assertFalse(kill["passed"], kill)
+                self.assertEqual(kill["metrics"]["peer_state"], "SEALED_FALLBACK")
+                self.assertIn("survivors=sun=SEALED_FALLBACK", kill["summary"])
+
+    def test_every_session_keeps_the_other_adapter_on_cpu_when_its_interop_is_built(self) -> None:
+        from types import SimpleNamespace
+        from relay.session.handshake import apply_gpu_args
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        passed_adapters: list[Any] = []
+        real_init = StubVerifySession.__init__
+
+        def _spy(self_: Any, *args: Any, **kwargs: Any) -> None:
+            passed_adapters.append(kwargs.get("adapters"))
+            real_init(self_, *args, **kwargs)
+
+        with mock.patch.object(StubVerifySession, "__init__", _spy):
+            self._run_all_gates()
+        self.assertEqual(len(passed_adapters), 6)  # five gates; parity also has a CPU reference
+        for adapters in passed_adapters:
+            self.assertEqual(adapters, [{"id": "sun"}, {"id": "moon"}])
+
+        # The shipped manifest, launched on Windows with the interop library present.
+        shipped = self.cli.ADAPTERS
+        before = json.dumps(shipped)
+        copies = verify_mod._step2a_adapters(SimpleNamespace(ADAPTERS=shipped))
+        self.assertEqual(json.dumps(shipped), before, "the global manifest was mutated")
+        with tempfile.TemporaryDirectory() as tmp:
+            for cfg in shipped:
+                for rel in cfg.get("gpu_requires_file", {}).values():
+                    (Path(tmp) / rel).parent.mkdir(parents=True)
+                    (Path(tmp) / rel).touch()
+
+            def _launch(cfg: dict[str, Any]) -> list[str]:
+                return apply_gpu_args(
+                    cfg["command"],
+                    cfg,
+                    requested_transport="auto",
+                    platform_name="windows",
+                    root_dir=Path(tmp),
+                )
+
+            self.assertIn("d3d12", _launch(shipped[0]))
+            for cfg, original in zip(copies, shipped, strict=True):
+                self.assertEqual(_launch(cfg), original["command"])
+
+    def test_every_gate_fails_if_the_other_adapter_negotiates_gpu(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        with mock.patch.object(verify_mod, "_step2a_adapters", lambda relay_mod: relay_mod.ADAPTERS):
+            for gid, gate in self._run_all_gates().items():
+                with self.subTest(gate=gid):
+                    self.assertFalse(gate["passed"], gate)
+                    self.assertIn("Expected 'sun' on cpu_rgb8_tcp, got 'gpu_win32_nt'", gate["summary"])
+
+    def test_session_crash_keeps_the_frame_times_measured_so_far(self) -> None:
+        results = self._run_all_gates(raise_at_frame=53)  # third measured frame
+        for gid in ("handle_soak", "benchmark"):
+            with self.subTest(gate=gid):
+                self.assertFalse(results[gid]["passed"])
+                self.assertIn("crashed mid-session", results[gid]["summary"])
+                timing = results[gid]["metrics"]["frame_timing"]
+                self.assertEqual(timing["frames"], 2)
+                self.assertEqual({f["frame_id"] for f in timing["slowest_frames"]}, {51, 52})
+
+    def test_markdown_report_names_the_slowest_frames(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        # Also for gates that ended early, which is when the report matters most.
+        for raise_at_frame, frames in ((None, {"soak": 4, "benchmark": 6}), (53, {"soak": 2, "benchmark": 2})):
+            gates = list(self._run_all_gates(raise_at_frame=raise_at_frame).values())
+            text = verify_mod._render_markdown_report(
+                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates}
+            )
+            self.assertEqual(text.count("### Slowest frames: "), 2, text)
+            for word, count in frames.items():
+                self.assertRegex(text, rf"### Slowest frames: .*{word}.*\n\n{count} frames, ")
+            self.assertRegex(text, r"\| 51 \| [\d.]+ \| sun \| 0\.0 / 0\.0 \| - \| - \|")
+
+    def test_soak_fails_on_the_archived_exited_process_handle_counts(self) -> None:
+        # docs/phase2-step2a-report.md: moon 137 -> 0 was a dead process reported as "no leak".
+        counts = {os.getpid(): iter((627, 550, 600, 600)), 3200: iter((137, 0))}
+        soak = self._run_all_gates(handle_count=lambda pid: next(counts[pid]))["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("zero handle count (process had exited): moon_after", soak["summary"])
 
 
 class ToolsAndComplianceTests(unittest.TestCase):
@@ -1093,7 +1270,7 @@ class ToolsAndComplianceTests(unittest.TestCase):
             def close(self) -> None:
                 self.closed = True
 
-        stub_relay = SimpleNamespace(Session=_StubSession, Player=Player)
+        stub_relay = SimpleNamespace(Session=_StubSession, Player=Player, ADAPTERS=[])
         args = SimpleNamespace(
             width=32,
             height=18,

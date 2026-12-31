@@ -10,7 +10,12 @@ from typing import Any, Callable, Sequence
 
 from relay.transport.framing import ERR_FORMAT_UNSUPPORTED, ProtocolError
 from relay.transport.handles import close_win32_handle, duplicate_handle_to_child
-from relay.transport.ring import SharedSurfaceDesc, SlotHandle, SurfaceRing
+from relay.transport.ring import (
+    DEFAULT_FRAME_TIMEOUT_MS,
+    SharedSurfaceDesc,
+    SlotHandle,
+    SurfaceRing,
+)
 
 _DXGI_ERROR_NOT_FOUND = 0x887A0002
 _DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
@@ -147,7 +152,7 @@ class Win32SharedSurfaceChannel:
         allocation_size_bytes: int | None = None,
         stride_bytes: int | None = None,
         dedicated_allocation: bool = True,
-        frame_timeout_ms: float = 2000.0,
+        frame_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         dup_fn: Callable[[int, int], int] | None = None,
         close_fn: Callable[[int], None] | None = None,
     ) -> None:
@@ -187,7 +192,7 @@ class Win32SharedSurfaceChannel:
         self._host_handles_closed = False
         self._dup_fn: Callable[[int, int], int] = dup_fn or duplicate_handle_to_child
         self._close_fn: Callable[[int], None] = close_fn or close_win32_handle
-        self._inflight_deadlines: dict[int, float] = {}
+        self._inflight_since: dict[int, float] = {}
         self.exported_handles: dict[str, Any] | None = None
 
         self.ring: SurfaceRing = self._build_ring(self._source_handles, self._source_fence_handle)
@@ -239,7 +244,7 @@ class Win32SharedSurfaceChannel:
             "slots": tuple(dup_slots),
             "fence": dup_fence,
         }
-        self._inflight_deadlines.clear()
+        self._inflight_since.clear()
         self.ring = self._build_ring(dup_slots, dup_fence)
         return self.surface_init_message()
 
@@ -248,27 +253,11 @@ class Win32SharedSurfaceChannel:
         return self.ring.desc.to_wire()
 
     def begin_frame(self, frame_id: int, *, now_monotonic: float | None = None) -> int:
-        """Acquire a FREE ring slot for ``frame_id`` and arm the TDR watchdog deadline."""
+        """Acquire a FREE ring slot for ``frame_id`` and record its dispatch time."""
         slot = self.ring.acquire_for_write(frame_id)
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)
-        self._inflight_deadlines[slot] = now + (self.frame_timeout_ms / 1000.0)
+        self._inflight_since[slot] = now
         return slot
-
-    def is_watchdog_ready(
-        self,
-        slot: int,
-        fence_completed: bool,
-        *,
-        now_monotonic: float | None = None,
-    ) -> bool:
-        """Check whether ``slot`` completed within its bounded watchdog deadline."""
-        if not fence_completed:
-            return False
-        deadline = self._inflight_deadlines.get(slot)
-        if deadline is None:
-            return True
-        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
-        return now <= deadline
 
     def commit_and_begin_read(
         self,
@@ -279,32 +268,39 @@ class Win32SharedSurfaceChannel:
         fence_completed: bool,
         now_monotonic: float | None = None,
     ) -> bool:
-        """Mark ``slot`` READY and gate READING behind bounded watchdog readiness.
+        """Mark ``slot`` READY and gate READING on an observed-complete fence.
 
-        Returns ``False`` if a stale frame was dropped cleanly; raises
-        ``TimeoutError`` and quarantines ``slot`` if the watchdog fails.
+        Elapsed time never rejects a completed fence: the host may reach this call late
+        because it was descheduled or blocked on another peer. The caller bounds how long
+        an incomplete one is polled. Returns ``False`` if a stale frame was dropped cleanly;
+        quarantines ``slot`` and raises ``TimeoutError`` if the fence is not complete.
         """
-        ready = self.is_watchdog_ready(slot, fence_completed, now_monotonic=now_monotonic)
-        if not ready:
-            self._inflight_deadlines.pop(slot, None)
-            self.ring.begin_read(slot, watchdog_ready=False)
+        dispatched_at = self._inflight_since.pop(slot, None)
+        if not fence_completed:
+            now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+            try:
+                self.ring.begin_read(slot, watchdog_ready=False)
+            except TimeoutError as exc:
+                if dispatched_at is None:
+                    raise
+                raise TimeoutError(
+                    f"{exc}: fence not complete (value {write_fence_value}) "
+                    f"{(now - dispatched_at) * 1000.0:.1f} ms after dispatch "
+                    f"(budget {self.frame_timeout_ms:.0f} ms)"
+                ) from exc
+        if not self.ring.mark_ready(slot, frame_id, write_fence_value):
             return False
-        accepted = self.ring.mark_ready(slot, frame_id, write_fence_value)
-        if not accepted:
-            self._inflight_deadlines.pop(slot, None)
-            return False
-        self._inflight_deadlines.pop(slot, None)
         self.ring.begin_read(slot, watchdog_ready=True)
         return True
 
     def release_slot(self, slot: int, release_fence_value: int) -> dict[str, Any]:
         """Transition ``slot`` READING -> FREE and return the ``slot_release`` message."""
-        self._inflight_deadlines.pop(slot, None)
+        self._inflight_since.pop(slot, None)
         return self.ring.release_after_submit(slot, release_fence_value)
 
     def quarantine(self, slot: int) -> None:
         """Quarantine an in-flight slot and mark the ring faulted/sealed."""
-        self._inflight_deadlines.pop(slot, None)
+        self._inflight_since.pop(slot, None)
         self.ring.quarantine_slot(slot)
 
     def close_host_handles(self) -> None:
@@ -326,7 +322,7 @@ class Win32SharedSurfaceChannel:
 
     def teardown(self) -> None:
         """Quarantine-to-FAULTED ring teardown and symmetric host handle close."""
-        self._inflight_deadlines.clear()
+        self._inflight_since.clear()
         self.ring.teardown()
         self.close_host_handles()
 

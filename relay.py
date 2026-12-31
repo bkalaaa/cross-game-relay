@@ -30,6 +30,7 @@ from relay.portal.geometry import (
     mask,
 )
 from relay.session.session import Session as _CoreSession
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 ROOT = Path(__file__).resolve().parent
 ADAPTERS = json.loads((ROOT / "adapters.json").read_text(encoding="utf-8"))
@@ -91,7 +92,7 @@ class Session(_CoreSession):
         request_depth: bool = False,
         gpu_ring_factory: Any = None,
         host_gl_ring_factory: Any = None,
-        gpu_watchdog_timeout_ms: float = 100.0,
+        gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
     ) -> None:
         super().__init__(

@@ -3,7 +3,7 @@
 > **Alignment:** 100% aligned with [`ROADMAP.md`](../ROADMAP.md) (**rev v1.2**) and anchored to [`docs/handoff-v0.1.md`](handoff-v0.1.md).  
 > **Companion Docs:** [`ROADMAP.md`](../ROADMAP.md) (phased plan, ADRs, exit criteria) · [`docs/SYSTEM_DESIGN_AGENTS.md`](SYSTEM_DESIGN_AGENTS.md) (agent & implementation contracts)  
 > **Target Platform:** **Windows (`RTX 3060 Ti` priority)**; **Linux** supported for cross-platform engines and PR-blocking CI.  
-> **W1.6 Decision Status:** Phase 1 baseline completed on `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` ([`docs/phase1-decision-memo.md`](phase1-decision-memo.md)). Locked Phase 2 order: (1) GPU shader compositor first (`W2.3`) to remove the `32.089 ms` (`82.9%`) CPU compositing bottleneck, (2) `skip_render` when `aperture_px == 0` (`hidden` vs `fullscreen = 0.95x`), (3) zero-copy GPU interop Step 2A `moon` (`GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32`; all 6 Windows GL interop extensions confirmed present → `shm_staging` contingency formally NOT needed) → Step 2B `sun` (Godot 4.8 `forward_plus`). Step 2B is **not hardware-verified yet**: its first `[HW: RTX 3060 Ti]` run failed and awaits a re-run (ADR-016).
+> **W1.6 Decision Status:** Phase 1 baseline completed on `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` ([`docs/phase1-decision-memo.md`](phase1-decision-memo.md)). Locked Phase 2 order: (1) GPU shader compositor first (`W2.3`) to remove the `32.089 ms` (`82.9%`) CPU compositing bottleneck, (2) `skip_render` when `aperture_px == 0` (`hidden` vs `fullscreen = 0.95x`), (3) zero-copy GPU interop Step 2A `moon` (`GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32`; all 6 Windows GL interop extensions confirmed present → `shm_staging` contingency formally NOT needed) → Step 2B `sun` (Godot 4.8 `forward_plus`). Step 2B is **not hardware-verified yet**: its second `[HW: RTX 3060 Ti]` run passed 4/5 gates and failed the handle soak (ADR-017). The Step 2A handle soak is not established either.
 
 ---
 
@@ -153,7 +153,7 @@ stateDiagram-v2
     READY --> COMPOSITING: Host bounded watchdog sees fence ready & submits compositor read pass
     COMPOSITING --> FREE: Host signals F_read / read_done[N] & sends slot_release IMMEDIATELY after submit
 
-    WRITING --> QUARANTINED: frame_timeout_ms exceeded or peer disconnect (slot never reused)
+    WRITING --> QUARANTINED: no reply within frame_timeout_ms or peer disconnect (slot never reused)
     READY --> QUARANTINED: Bounded fence check fails / GPU device lost
     QUARANTINED --> FAULTED: Host tears down peer ring & seals doorway (SEALED_FALLBACK)
     FAULTED --> [*]: Clean handle close & peer termination
@@ -164,7 +164,8 @@ stateDiagram-v2
 - **Explicit layout & queue-family handoff:** Vulkan producers and consumers execute `VK_QUEUE_FAMILY_EXTERNAL` release/acquire barriers matching `handoff_layout` (`GENERAL` or `SHADER_READ_ONLY_OPTIMAL`) and OpenGL `srcLayouts`/`dstLayouts`.
 - **Non-stalling release:** `slot_release` is sent right after compositor command submission; the producer waits GPU-side on `F_read` (or `read_done[N]`), avoiding CPU stalls on the host.
 - **Producer copy contract (ADR-016):** Source and slot share one DXGI typeless family (Godot D3D12 targets are `R8G8B8A8_TYPELESS`) and the exact session resolution. Sol renders into a `SubViewport` independent of the OS window; the root viewport samples it each frame so it ends in the `SHADER_RESOURCE` layout (enhanced barriers) or the `PIXEL_SHADER_RESOURCE` state (legacy). The producer copy uses the same barrier model as Godot.
-- **Sealed peers:** A quarantined peer's exit is expected and never ends the session. Dual-GPU hardware gates are valid only while both peers stay `ACTIVE`.
+- **Frame watchdog (ADR-017):** `frame_timeout_ms` (`2,000 ms`) is one budget for a peer's reply and fence. After it ends, the host reads the socket and samples the fence once more, so a peer that delivered is never sealed because the host was late. Dead producers are detected by EOF or process exit, not by the timeout.
+- **Sealed peers:** A quarantined peer's exit is expected and never ends the session. GPU hardware gates are valid only while both peers stay `ACTIVE`.
 
 ---
 

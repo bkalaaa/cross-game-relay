@@ -4,10 +4,18 @@ Executes the 5 Step 2A hardware exit gates:
   1. Same-backend parity: cpu vs gpu_win32_nt (MAE <= 1.5/255, p99 <= 6.0/255, SSIM >= 0.995;
      strictly stronger than the Step 2A floor MAE < 2.0/255, SSIM > 0.99).
   2. 500-frame barcode integrity sweep (0 torn, 0 stale, 0 out-of-order frames).
-  3. 10,000-frame NT handle leak soak (GetProcessHandleCount delta <= 16 on host and adapter).
+  3. 10,000-frame NT handle leak soak (GetProcessHandleCount delta <= 16 on host and adapter;
+     a zero count means the process exited and fails the gate).
   4. Mid-frame adapter kill / bounded watchdog test (TerminateProcess -> host survives < 500 ms,
      0 TDRs, SEALED_FALLBACK, handle delta <= 16).
   5. 500-frame throughput benchmark vs Phase 1 RTX 3060 Ti baseline (38.707 ms p50).
+
+Sun always runs over CPU transport here, even if its Step 2B interop library is built, so results
+stay comparable with the earlier Step 2A runs. A gate fails if any other adapter negotiates the GPU.
+
+A sealed adapter leaves healthy-looking metrics behind (including 0 ms readback), so every gate
+requires all peers to still be ACTIVE after its measured frames; the kill gate requires that of the
+surviving peer after 60 more frames (ADR-016).
 """
 
 from __future__ import annotations
@@ -31,9 +39,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
+from tools._verify_common import (
+    FrameTimings,
+    exited_process_note,
+    require_peers_active,
+    run_gate,
+    slowest_frames_markdown,
+)
+
 PHASE1_RTX3060TI_BASELINE_P50_MS = 38.707
 MAX_HANDLE_DELTA = 16
 MAX_KILL_RECOVERY_MS = 500.0
+POST_KILL_FRAMES = 60
+ADAPTER_UNDER_TEST = "moon"
 PROCESS_TERMINATE = 0x0001
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SW_KEYWORDS = ("llvmpipe", "softpipe", "swrast", "swiftshader", "basic render", "warp", "gdi generic")
@@ -116,20 +135,38 @@ def _percentile(values: list[float], pct: float) -> float:
     return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
 
 
-def _require_moon_gpu_transport(session: Any, gate_name: str) -> int:
+def _step2a_adapters(relay_mod: Any) -> list[dict[str, Any]]:
+    """Copy the adapter configs so that only the adapter under test can take the GPU path.
+
+    An adapter that declares ``gpu_args`` switches renderer and becomes a second GPU peer under
+    ``--transport auto`` once its interop library is built (Step 2B). The Step 2A reference and
+    baseline have a single GPU peer.
+    """
+    copied = [dict(cfg) for cfg in relay_mod.ADAPTERS]
+    for entry in copied:
+        if entry["id"] != ADAPTER_UNDER_TEST:
+            entry.pop("gpu_args", None)
+            entry.pop("gpu_requires_file", None)
+    return copied
+
+
+def _require_step2a_transports(session: Any, gate_name: str) -> int:
+    """Require the adapter under test on the GPU and every other one on CPU; return its side."""
     names = [a["id"] for a in session.adapters]
-    if "moon" not in names:
-        raise RuntimeError(f"[{gate_name}] Adapter 'moon' not present in session adapters: {names}")
-    moon_side = names.index("moon")
-    selected = session.negotiated.get(moon_side, {}).get("selected_transport")
-    if selected != "gpu_win32_nt":
-        reason = session.negotiated.get(moon_side, {}).get("fallback_reason", "")
-        detail = session.negotiated.get(moon_side, {}).get("detail", "")
+    if ADAPTER_UNDER_TEST not in names:
         raise RuntimeError(
-            f"[{gate_name}] Expected 'moon' on gpu_win32_nt, got {selected!r} "
-            f"(fallback_reason={reason!r}, detail={detail!r})"
+            f"[{gate_name}] Adapter {ADAPTER_UNDER_TEST!r} not present in session adapters: {names}"
         )
-    return moon_side
+    for side, name in enumerate(names):
+        expected = "gpu_win32_nt" if name == ADAPTER_UNDER_TEST else "cpu_rgb8_tcp"
+        neg = session.negotiated.get(side, {})
+        selected = neg.get("selected_transport")
+        if selected != expected:
+            raise RuntimeError(
+                f"[{gate_name}] Expected {name!r} on {expected}, got {selected!r} "
+                f"(fallback_reason={neg.get('fallback_reason', '')!r}, detail={neg.get('detail', '')!r})"
+            )
+    return names.index(ADAPTER_UNDER_TEST)
 
 
 def _build_plan(args: argparse.Namespace) -> dict[str, Any]:
@@ -171,6 +208,7 @@ def _build_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "thresholds": {
                     "max_recovery_ms": MAX_KILL_RECOVERY_MS,
                     "expected_peer_state": "SEALED_FALLBACK",
+                    "expected_survivor_state": "ACTIVE",
                     "max_handle_delta": MAX_HANDLE_DELTA,
                 },
             },
@@ -201,6 +239,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         summary = gate.get("summary", "")
         lines.append(f"| {gate['name']} | **{status}** | {summary} |")
     lines.append("")
+    lines += slowest_frames_markdown(report["gates"])
     return "\n".join(lines)
 
 
@@ -234,6 +273,7 @@ def _run_gate_parity(
             width=args.width,
             height=args.height,
             out_dir=parity_dir / tag,
+            adapters=_step2a_adapters(relay_mod),
             protocol="v0.2",
             transport=transport,
             compositor="gpu",
@@ -242,7 +282,7 @@ def _run_gate_parity(
         try:
             sess.launch(godot=args.godot)
             if transport != "cpu":
-                _require_moon_gpu_transport(sess, "parity")
+                _require_step2a_transports(sess, "parity")
             # Warmup for deterministic animation state parity
             for i in range(2):
                 sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), 0.25 * i)
@@ -251,6 +291,8 @@ def _run_gate_parity(
                 path = parity_dir / f"{label}_{tag}.png"
                 pg.image.save(surf, str(path))
                 saved[label] = path
+            if transport != "cpu":
+                require_peers_active(sess, "parity")
         finally:
             sess.close()
         return saved
@@ -300,6 +342,7 @@ def _run_gate_barcode(
         width=args.width,
         height=args.height,
         out_dir=barcode_dir,
+        adapters=_step2a_adapters(relay_mod),
         protocol="v0.2",
         transport="auto",
         compositor="gpu",
@@ -308,13 +351,14 @@ def _run_gate_barcode(
     )
     try:
         sess.launch(godot=args.godot)
-        _require_moon_gpu_transport(sess, "barcode")
+        _require_step2a_transports(sess, "barcode")
         report = relay_mod.run_barcode_sweep(
             sess,
             n_frames=args.barcode_frames,
             out_dir=barcode_dir,
             renderer_kind=renderer_kind,
         )
+        require_peers_active(sess, "barcode")
     finally:
         sess.close()
 
@@ -336,10 +380,13 @@ def _run_gate_handle_soak(
     out_dir: Path,
 ) -> dict[str, Any]:
     soak_dir = out_dir / "handle_soak"
+    timings = FrameTimings()
     sess = relay_mod.Session(
         width=args.width,
         height=args.height,
         out_dir=soak_dir,
+        telemetry=True,
+        adapters=_step2a_adapters(relay_mod),
         protocol="v0.2",
         transport="auto",
         compositor="gpu",
@@ -347,29 +394,42 @@ def _run_gate_handle_soak(
     )
     try:
         sess.launch(godot=args.godot)
-        moon_side = _require_moon_gpu_transport(sess, "handle_soak")
+        moon_side = _require_step2a_transports(sess, "handle_soak")
         moon_pid = int(sess.supervisor.children[moon_side].pid)
         host_pid = os.getpid()
 
         for i in range(50):
             sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.15 * math.sin(i * 0.1), side=0), i / 60.0)
+        require_peers_active(sess, "handle_soak:warmup")
 
         host_before = _get_process_handle_count(host_pid)
         moon_before = _get_process_handle_count(moon_pid)
 
-        for i in range(args.soak_frames):
-            t = (50 + i) / 60.0
-            yaw = 0.6 * math.sin(t * 2.0)
-            sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=yaw, side=i % 2), t)
+        with timings:
+            for i in range(args.soak_frames):
+                t = (50 + i) / 60.0
+                yaw = 0.6 * math.sin(t * 2.0)
+                t0 = time.perf_counter_ns()
+                sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=yaw, side=i % 2), t)
+                timings.add(sess, (time.perf_counter_ns() - t0) / 1e6)
+            require_peers_active(sess, "handle_soak")
 
-        host_after = _get_process_handle_count(host_pid)
-        moon_after = _get_process_handle_count(moon_pid)
+            host_after = _get_process_handle_count(host_pid)
+            moon_after = _get_process_handle_count(moon_pid)
     finally:
         sess.close()
 
     host_delta = host_after - host_before
     moon_delta = moon_after - moon_before
-    passed = host_delta <= MAX_HANDLE_DELTA and moon_delta <= MAX_HANDLE_DELTA
+    exited = exited_process_note(
+        {
+            "host_before": host_before,
+            "host_after": host_after,
+            "moon_before": moon_before,
+            "moon_after": moon_after,
+        }
+    )
+    passed = not exited and host_delta <= MAX_HANDLE_DELTA and moon_delta <= MAX_HANDLE_DELTA
     return {
         "id": "handle_soak",
         "name": f"{args.soak_frames}-frame NT handle leak soak",
@@ -383,10 +443,12 @@ def _run_gate_handle_soak(
             "moon_handles_after": moon_after,
             "moon_delta": moon_delta,
             "max_allowed_delta": MAX_HANDLE_DELTA,
+            "frame_timing": timings.metrics(),
         },
         "summary": (
             f"host_delta={host_delta} ({host_before}->{host_after}), "
-            f"moon_delta={moon_delta} ({moon_before}->{moon_after})"
+            f"moon_delta={moon_delta} ({moon_before}->{moon_after}), {timings.summary()}"
+            + (f", {exited}" if exited else "")
         ),
     }
 
@@ -401,10 +463,12 @@ def _run_gate_watchdog_kill(
     handles_before = 0
     recovery_ms = 0.0
     peer_state = ""
+    survivor_states: dict[str, str] = {}
     sess = relay_mod.Session(
         width=args.width,
         height=args.height,
         out_dir=kill_dir,
+        adapters=_step2a_adapters(relay_mod),
         protocol="v0.2",
         transport="auto",
         compositor="gpu",
@@ -412,18 +476,28 @@ def _run_gate_watchdog_kill(
     )
     try:
         sess.launch(godot=args.godot)
-        moon_side = _require_moon_gpu_transport(sess, "watchdog_kill")
+        moon_side = _require_step2a_transports(sess, "watchdog_kill")
         moon_pid = int(sess.supervisor.children[moon_side].pid)
 
         for i in range(5):
             sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), i / 60.0)
+        # Killing an already sealed peer would prove nothing about recovery.
+        require_peers_active(sess, "watchdog_kill:before_kill")
         handles_before = _get_process_handle_count(host_pid)
 
         _terminate_process_win32(moon_pid)
         t0 = time.perf_counter_ns()
         sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), 6 / 60.0)
         recovery_ms = (time.perf_counter_ns() - t0) / 1e6
+        # The host must keep running with the dead peer sealed, not just survive one frame.
+        for i in range(POST_KILL_FRAMES):
+            sess.frame(relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0), (7 + i) / 60.0)
         peer_state = sess.peer_states.get(moon_side, "")
+        survivor_states = {
+            str(cfg["id"]): sess.peer_states.get(side, "")
+            for side, cfg in enumerate(sess.adapters)
+            if side != moon_side
+        }
     finally:
         sess.close()
 
@@ -432,6 +506,7 @@ def _run_gate_watchdog_kill(
     passed = (
         recovery_ms < MAX_KILL_RECOVERY_MS
         and peer_state == "SEALED_FALLBACK"
+        and all(state == "ACTIVE" for state in survivor_states.values())
         and handle_delta <= MAX_HANDLE_DELTA
     )
     return {
@@ -441,13 +516,17 @@ def _run_gate_watchdog_kill(
         "metrics": {
             "recovery_ms": recovery_ms,
             "peer_state": peer_state,
+            "survivor_states": survivor_states,
+            "post_kill_frames": POST_KILL_FRAMES,
             "handles_before": handles_before,
             "handles_after": handles_after,
             "handle_delta": handle_delta,
         },
         "summary": (
             f"recovery={recovery_ms:.2f} ms (< {MAX_KILL_RECOVERY_MS:.0f} ms), "
-            f"peer_state={peer_state}, handle_delta={handle_delta}"
+            f"peer_state={peer_state}, survivors="
+            f"{', '.join(f'{aid}={state}' for aid, state in survivor_states.items())} "
+            f"after {POST_KILL_FRAMES} more frames, handle_delta={handle_delta}"
         ),
     }
 
@@ -468,6 +547,7 @@ def _run_gate_benchmark(
         height=args.height,
         out_dir=bench_dir,
         telemetry=True,
+        adapters=_step2a_adapters(relay_mod),
         protocol="v0.2",
         transport="auto",
         compositor="gpu",
@@ -478,72 +558,76 @@ def _run_gate_benchmark(
     moon_readback_samples: list[float] = []
     comp_samples: list[float] = []
     rows: list[dict[str, Any]] = []
+    timings = FrameTimings()
     try:
         sess.launch(godot=args.godot)
-        _require_moon_gpu_transport(sess, "benchmark")
+        _require_step2a_transports(sess, "benchmark")
 
         warmup = 50
         total = warmup + args.bench_frames
-        for idx in range(total):
-            is_warmup = 1 if idx < warmup else 0
-            seg = ("hidden", "partial", "fullscreen")[(idx // max(1, args.bench_frames // 3)) % 3]
-            if is_warmup:
-                pose = relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0)
-            elif seg == "hidden":
-                pose = relay_mod.Player(x=0.0, z=4.3, yaw=math.pi, side=0)
-            elif seg == "partial":
-                pose = relay_mod.Player(x=-0.6, z=3.2, yaw=-0.1, side=0)
-            else:
-                pose = relay_mod.Player(x=0.0, z=0.4, yaw=0.0, side=0)
+        with timings:
+            for idx in range(total):
+                is_warmup = 1 if idx < warmup else 0
+                seg = ("hidden", "partial", "fullscreen")[(idx // max(1, args.bench_frames // 3)) % 3]
+                if is_warmup:
+                    pose = relay_mod.Player(x=0.0, z=4.3, yaw=0.0, side=0)
+                elif seg == "hidden":
+                    pose = relay_mod.Player(x=0.0, z=4.3, yaw=math.pi, side=0)
+                elif seg == "partial":
+                    pose = relay_mod.Player(x=-0.6, z=3.2, yaw=-0.1, side=0)
+                else:
+                    pose = relay_mod.Player(x=0.0, z=0.4, yaw=0.0, side=0)
 
-            sim_t = idx / 60.0
-            sess.frame(pose, sim_t)
-            t_end = time.perf_counter_ns()
-            m = sess.last_metrics
-            e2e_ms = (t_end - m["t_frame_start_ns"]) / 1e6
-            tel = m.get("adapter_telemetry", {})
-            sun_t = tel.get("sun", {})
-            moon_t = tel.get("moon", {})
-            if not is_warmup:
-                e2e_samples.append(e2e_ms)
-                moon_render_samples.append(moon_t.get("render_ms", 0.0))
-                moon_readback_samples.append(moon_t.get("readback_ms", 0.0))
-                comp_samples.append(m["facade_trim_ms"])
-            rows.append(
-                {
-                    "run_id": 1,
-                    "segment": seg,
-                    "resolution": f"{args.width}x{args.height}",
-                    "renderer_kind": renderer_kind,
-                    "frame_id": m["frame_id"],
-                    "is_warmup": is_warmup,
-                    "side": m["side"],
-                    "aperture_px": m["aperture_px"],
-                    "aperture_frac": f"{m['aperture_frac']:.6f}",
-                    "dispatch_ms": f"{m['dispatch_ms']:.4f}",
-                    "sun_render_ms": f"{sun_t.get('render_ms', 0.0):.4f}",
-                    "sun_readback_ms": f"{sun_t.get('readback_ms', 0.0):.4f}",
-                    "sun_convert_ms": f"{sun_t.get('convert_ms', 0.0):.4f}",
-                    "sun_ipc_send_ms": f"{sun_t.get('ipc_send_ms', 0.0):.4f}",
-                    "moon_render_ms": f"{moon_t.get('render_ms', 0.0):.4f}",
-                    "moon_readback_ms": f"{moon_t.get('readback_ms', 0.0):.4f}",
-                    "moon_convert_ms": f"{moon_t.get('convert_ms', 0.0):.4f}",
-                    "moon_ipc_send_ms": f"{moon_t.get('ipc_send_ms', 0.0):.4f}",
-                    "host_wait_first_ms": f"{m['host_wait_first_ms']:.4f}",
-                    "host_wait_second_ms": f"{m['host_wait_second_ms']:.4f}",
-                    "ipc_overhead_ms": f"{m['ipc_overhead_ms']:.4f}",
-                    "straggler_id": m["straggler_id"],
-                    "bytes_rx_total": m["bytes_rx_total"],
-                    "flip_ms": f"{m['flip_ms']:.4f}",
-                    "mask_ms": f"{m['mask_ms']:.4f}",
-                    "copy_blend_ms": f"{m['copy_blend_ms']:.4f}",
-                    "facade_trim_ms": f"{m['facade_trim_ms']:.4f}",
-                    "upload_scale_ms": f"{m['surf_ms']:.4f}",
-                    "present_ms": "0.0000",
-                    "e2e_frame_ms": f"{e2e_ms:.4f}",
-                    "notes": "step2a_uncapped",
-                }
-            )
+                sim_t = idx / 60.0
+                sess.frame(pose, sim_t)
+                t_end = time.perf_counter_ns()
+                m = sess.last_metrics
+                e2e_ms = (t_end - m["t_frame_start_ns"]) / 1e6
+                tel = m.get("adapter_telemetry", {})
+                sun_t = tel.get("sun", {})
+                moon_t = tel.get("moon", {})
+                if not is_warmup:
+                    e2e_samples.append(e2e_ms)
+                    timings.add(sess, e2e_ms)
+                    moon_render_samples.append(moon_t.get("render_ms", 0.0))
+                    moon_readback_samples.append(moon_t.get("readback_ms", 0.0))
+                    comp_samples.append(m["facade_trim_ms"])
+                rows.append(
+                    {
+                        "run_id": 1,
+                        "segment": seg,
+                        "resolution": f"{args.width}x{args.height}",
+                        "renderer_kind": renderer_kind,
+                        "frame_id": m["frame_id"],
+                        "is_warmup": is_warmup,
+                        "side": m["side"],
+                        "aperture_px": m["aperture_px"],
+                        "aperture_frac": f"{m['aperture_frac']:.6f}",
+                        "dispatch_ms": f"{m['dispatch_ms']:.4f}",
+                        "sun_render_ms": f"{sun_t.get('render_ms', 0.0):.4f}",
+                        "sun_readback_ms": f"{sun_t.get('readback_ms', 0.0):.4f}",
+                        "sun_convert_ms": f"{sun_t.get('convert_ms', 0.0):.4f}",
+                        "sun_ipc_send_ms": f"{sun_t.get('ipc_send_ms', 0.0):.4f}",
+                        "moon_render_ms": f"{moon_t.get('render_ms', 0.0):.4f}",
+                        "moon_readback_ms": f"{moon_t.get('readback_ms', 0.0):.4f}",
+                        "moon_convert_ms": f"{moon_t.get('convert_ms', 0.0):.4f}",
+                        "moon_ipc_send_ms": f"{moon_t.get('ipc_send_ms', 0.0):.4f}",
+                        "host_wait_first_ms": f"{m['host_wait_first_ms']:.4f}",
+                        "host_wait_second_ms": f"{m['host_wait_second_ms']:.4f}",
+                        "ipc_overhead_ms": f"{m['ipc_overhead_ms']:.4f}",
+                        "straggler_id": m["straggler_id"],
+                        "bytes_rx_total": m["bytes_rx_total"],
+                        "flip_ms": f"{m['flip_ms']:.4f}",
+                        "mask_ms": f"{m['mask_ms']:.4f}",
+                        "copy_blend_ms": f"{m['copy_blend_ms']:.4f}",
+                        "facade_trim_ms": f"{m['facade_trim_ms']:.4f}",
+                        "upload_scale_ms": f"{m['surf_ms']:.4f}",
+                        "present_ms": "0.0000",
+                        "e2e_frame_ms": f"{e2e_ms:.4f}",
+                        "notes": "step2a_uncapped",
+                    }
+                )
+            require_peers_active(sess, "benchmark")
     finally:
         sess.close()
 
@@ -576,12 +660,13 @@ def _run_gate_benchmark(
             "composite_p50_ms": comp_p50,
             "phase1_baseline_p50_ms": PHASE1_RTX3060TI_BASELINE_P50_MS,
             "speedup_vs_phase1": speedup,
+            "frame_timing": timings.metrics(),
             "csv_path": str(csv_path),
         },
         "summary": (
             f"{provenance} p50={p50:.3f} ms (p95={p95:.3f}, p99={p99:.3f}) vs "
             f"Phase 1 {PHASE1_RTX3060TI_BASELINE_P50_MS:.3f} ms ({speedup:.2f}x), "
-            f"moon_readback={moon_rb_p50:.3f} ms"
+            f"moon_readback={moon_rb_p50:.3f} ms, {timings.summary()}"
         ),
     }
 
@@ -602,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--barcode-frames", type=int, default=500)
     parser.add_argument("--soak-frames", type=int, default=10000)
     parser.add_argument("--bench-frames", type=int, default=500)
-    parser.add_argument("--watchdog-timeout-ms", type=float, default=100.0)
+    parser.add_argument("--watchdog-timeout-ms", type=float, default=DEFAULT_FRAME_TIMEOUT_MS)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -660,22 +745,17 @@ def main(argv: list[str] | None = None) -> int:
     pg.init()
     gates: list[dict[str, Any]] = []
     try:
-        for fn in (
-            lambda: _run_gate_parity(relay_mod, args, args.out_dir),
-            lambda: _run_gate_barcode(relay_mod, args, args.out_dir, renderer_kind),
-            lambda: _run_gate_handle_soak(relay_mod, args, args.out_dir),
-            lambda: _run_gate_watchdog_kill(relay_mod, args, args.out_dir),
-            lambda: _run_gate_benchmark(relay_mod, args, args.out_dir, provenance, renderer_kind),
-        ):
-            try:
-                res = fn()
-            except Exception as exc:
-                res = {
-                    "id": "error",
-                    "name": "Gate execution error",
-                    "passed": False,
-                    "summary": str(exc),
-                }
+        gate_fns = {
+            "parity": lambda: _run_gate_parity(relay_mod, args, args.out_dir),
+            "barcode": lambda: _run_gate_barcode(relay_mod, args, args.out_dir, renderer_kind),
+            "handle_soak": lambda: _run_gate_handle_soak(relay_mod, args, args.out_dir),
+            "watchdog_kill": lambda: _run_gate_watchdog_kill(relay_mod, args, args.out_dir),
+            "benchmark": lambda: _run_gate_benchmark(
+                relay_mod, args, args.out_dir, provenance, renderer_kind
+            ),
+        }
+        for spec in plan["gates"]:
+            res = run_gate(spec, gate_fns[spec["id"]])
             gates.append(res)
             tag = "PASS" if res["passed"] else "FAIL"
             print(f"[{tag}] {res['name']}: {res.get('summary', '')}")
