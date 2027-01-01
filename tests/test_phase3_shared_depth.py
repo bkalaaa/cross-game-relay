@@ -467,9 +467,9 @@ def _command(world: str, folder: Path) -> list[str]:
 @contextlib.contextmanager
 def live(
     *worlds: str, size: tuple[int, int] = (W, H), problem: str = "", ring: type[FileD3D12Ring] = FileD3D12Ring,
-    **kwargs: Any,
+    commands: dict[str, list[str]] | None = None, **kwargs: Any,
 ) -> Iterator[SimpleNamespace]:
-    """A session with the real adapters, on the GPU transport over files."""
+    """A session with the real adapters, on the GPU transport over files. ``commands`` start other worlds."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         out = SimpleNamespace(folder=folder, rings=[], err=io.StringIO(), sent=[])
@@ -482,10 +482,15 @@ def live(
         with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(out.err), PATIENT:
             session = Session(
                 width=size[0], height=size[1], out_dir=folder / "logs", protocol="v0.2", compositor="gpu",
-                adapters=[{"id": world, "title": world, "command": _command(world, folder)} for world in worlds],
-                platform_name="windows", gpu_ring_factory=make_ring,
-                host_gl_ring_factory=lambda: Win32GLSharedRing(FileGL(folder), close_fn=lambda _handle: None),
-                **{"transport": "gpu", "request_depth": True, **kwargs},
+                adapters=[
+                    {"id": world, "title": world, "command": (commands or {}).get(world) or _command(world, folder)}
+                    for world in worlds
+                ],
+                **{
+                    "transport": "gpu", "request_depth": True, "platform_name": "windows", "gpu_ring_factory": make_ring,
+                    "host_gl_ring_factory": lambda: Win32GLSharedRing(FileGL(folder), close_fn=lambda _handle: None),
+                    **kwargs,
+                },
             )
             out.session = session
             try:
@@ -498,6 +503,13 @@ def live(
 
 def _vulkan() -> bool:
     return any(Path(folder).glob("lvp_icd*.json") for folder in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"))
+
+
+def assert_every_handle_closed_once(test: unittest.TestCase, run: SimpleNamespace) -> None:
+    # Per world and side: three colour slots, the fence and three depth slots.
+    test.assertEqual(len(run.closed), len(set(run.closed)), "a handle was closed twice")
+    test.assertEqual(len(run.closed), 2 * 7 * len(run.rings))
+    test.assertEqual([ring.open_handles for ring in run.rings], [set()] * len(run.rings))
 
 
 @unittest.skipIf(sys.platform == "win32", "the doubles replace Windows, and need a software GL renderer")
@@ -524,16 +536,10 @@ class LiveTests(unittest.TestCase):
             session.frame(Player(z=3.0, side=0), 1.0)
             self.assertEqual(session.last_metrics["depth_transport"], "")
         self.assertEqual(run.err.getvalue().count("no shared depth plane"), 0)
-        self._assert_every_handle_closed_once(run)
+        assert_every_handle_closed_once(self, run)
         for sender, msg in log:
             self.assertEqual(message_problems(msg, documented_only=True), [], f"{sender} sent {msg}")
         self.assertEqual({m["plane"] for _, m in log if m["type"] == "surface_init"}, {"color", "depth"})
-
-    def _assert_every_handle_closed_once(self, run: SimpleNamespace) -> None:
-        # Per world and side: three colour slots, the fence and three depth slots.
-        self.assertEqual(len(run.closed), len(set(run.closed)), "a handle was closed twice")
-        self.assertEqual(len(run.closed), 2 * 7 * len(run.rings))
-        self.assertEqual([ring.open_handles for ring in run.rings], [set()] * len(run.rings))
 
     def test_the_check_finds_depth_of_an_earlier_frame(self) -> None:
         from tools.analytic_depth import PILLAR_VARIANT
@@ -603,7 +609,7 @@ class LiveTests(unittest.TestCase):
                     run.session.frame(Player(z=3.0, side=side), 1.0)
                     self.assertEqual(run.session.last_metrics["depth_transport"], "shared")
                     self.assertEqual(run.session.captured_depth.shape, size[::-1])
-            self._assert_every_handle_closed_once(run)
+            assert_every_handle_closed_once(self, run)
 
     def test_only_the_reply_says_that_the_slot_has_depth(self) -> None:
         pop = FrameChannel.pop_frame
@@ -716,7 +722,7 @@ class HardwareRunnerTests(unittest.TestCase):
             self._run(("shared_depth",), "old_build")
 
 
-def _conformance(world: str, problem: str) -> dict[str, Any]:
+def _conformance(world: str, problem: str, command: list[str] | None = None) -> dict[str, Any]:
     """The report entry of the conformance check ``shared_depth``, over files."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -732,7 +738,7 @@ def _conformance(world: str, problem: str) -> dict[str, Any]:
         with mock.patch.dict(os.environ, env), mock.patch.object(tool, "negotiate_hello", _as_windows):
             try:
                 entry = tool.check_shared_depth(
-                    {"id": world}, _command(world, folder), surfaces_factory=surfaces, log_dir=folder / "logs", faults=faults
+                    {"id": world}, command or _command(world, folder), surfaces_factory=surfaces, log_dir=folder / "logs", faults=faults
                 )
             except AssertionError as exc:
                 entry = {"passed": False, "detail": str(exc)}

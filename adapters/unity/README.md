@@ -2,20 +2,23 @@
 
 A Unity world behind Relay's protocol v1.0: dusk over dark monoliths, a machine of turning rings and three shards to collect. The project holds only text; the scene, its meshes and materials are made by code.
 
-> **Status:** the CPU path is **verified on `[HW: RTX 3060 Ti]`** with Unity 6000.7.1f1, Direct3D 11 and batch mode, at commit `fdffaa0`: 16 conformance checks (all but `shared_depth`, which needs a GPU path) and round trips with Sol and Lune, with occlusion and exit clipping ([report](../../docs/phase4a-unity-report.md)). Not built: the GPU path. Not tried: Linux, `-force-d3d12`, other versions of Unity, the small window instead of batch mode, and playing by hand. CI runs the parts that need no engine under plain .NET with a software renderer in Unity's place.
+> **Status:** the CPU path is **verified on `[HW: RTX 3060 Ti]`** with Unity 6000.7.1f1, Direct3D 11 and batch mode, at commit `fdffaa0`: 16 conformance checks (all but `shared_depth`, which needs a GPU path) and round trips with Sol and Lune, with occlusion and exit clipping ([report](../../docs/phase4a-unity-report.md)). The GPU path is **built, but not run on hardware**, and never in Unity. Not tried: Linux, `-force-d3d12`, other versions of Unity, the small window instead of batch mode, and playing by hand. CI runs the parts that need no engine under plain .NET with a software renderer in Unity's place.
 
 ## Build and check (Windows)
+
+For the GPU path you also need a C++ compiler, the same as for Sol's extension: Visual Studio or its Build Tools with "Desktop development with C++". Without one, `-BuildUnity` says so and builds a player for the CPU path only.
 
 You need Unity **6000.7** ("Unity 6.7 LTS", the version this is written for) with a licence; the free Personal licence is enough, and so is the Mono build support that comes with the Editor.
 
 ```powershell
 .\run-local-windows.bat -BuildUnity     # a minute or more the first time, no window
-.\run-local-windows.bat -VerifyUnity    # conformance, round trips with Sol and Lune, frame times
+.\run-local-windows.bat -BuildGdext     # Sol's extension, needed for the GPU path of the pair with Sol
+.\run-local-windows.bat -VerifyUnity    # conformance, round trips with Sol and Lune, frame times, GPU path
 ```
 
 `-BuildUnity` uses, in this order: `-UnityEditor "D:\...\Unity.exe"`, the environment variable `UNITY_EDITOR`, the Editors that the `unity` command-line tool lists, and `C:\Program Files\Unity\Hub\Editor`. It builds in a copy of this project in `%LOCALAPPDATA%\Relay\unity\<version>` and puts the player into `build\win64` here, which git ignores. The copy keeps the repository clean, and keeps Unity's `Library` folder (hundreds of megabytes) out of OneDrive if the repository lies there. OneDrive still uploads `build\`; if it holds a file, the script tries again for a few seconds and then says so. You can delete the copy at any time. The script deletes and replaces files only in folders that it made itself (they contain a file `.relay-unity`), and stops if it finds another folder there.
 
-`-VerifyUnity` runs only if the player was built completely and from the present sources: `-BuildUnity` leaves a hash of them in `build\build.json`. Frame times are measured with Relay's GPU compositor. It writes `report.md` and `report.json` to `%TEMP%\relay-unity`. Nothing in them names you or your computer. Unity's own log can, so look through it before you share it.
+`-VerifyUnity` runs only if the player was built completely and from the present sources: `-BuildUnity` leaves a hash of them in `build\build.json`. If the player has the plugin, all of it is done a second time with `--transport gpu`, where every frame of both worlds must be shared, together with a comparison of the pictures, a search for late and torn frames and a 3,000-frame soak. Without the plugin these gates are `NOT RUN` and the result is `CPU ONLY`. Frame times are measured with Relay's GPU compositor. It writes `report.md` and `report.json` to `%TEMP%\relay-unity`. Nothing in them names you or your computer. Unity's own log can, so look through it before you share it.
 
 To play:
 
@@ -23,7 +26,7 @@ To play:
 .venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json --compositor gpu
 ```
 
-or with `pair_lune_vespera.json`. Without `--compositor gpu` the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
+or with `pair_lune_vespera.json`. Add `--transport gpu` for shared textures (**not tried on hardware yet**; Sol needs `-BuildGdext`). Without `--compositor gpu` the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
 
 You can also open this folder in the Editor and press Play: without a host, a slowly turning camera shows the scene.
 
@@ -35,6 +38,7 @@ If the player does not start, its output says why in a line with `[relay] FAILED
 | :--- | :--- |
 | `Assets/Relay/Core` | Protocol client, JSON, view mathematics and the scene. No Unity in it, so it also runs under plain .NET ([`tests/unity_headless`](../../tests/unity_headless)) |
 | `Assets/Relay/Player` | Unity's part: GameObjects, camera, readback, start and exit |
+| `native` | The plugin for shared textures, its build script and its test on a software adapter |
 | `Assets/Relay/Resources/Relay` | The four shaders. They lie in a `Resources` folder because a build leaves out shaders that no asset uses |
 | `Assets/Relay/Editor/RelayBuild.cs` | The build. It sets every project setting that matters |
 
@@ -56,17 +60,23 @@ The player runs with `-batchmode`: no window, but a graphics device. **`-nograph
 
 Written for 6000.7. Nothing in it is known to be missing in 2022.3 or 6000.0, but nobody has tried. `-BuildUnity` accepts 2022.3 and newer.
 
-## The GPU path (designed, not built)
+## The GPU path (built, not run on hardware)
 
-The pictures go through the CPU today, and `adapter.json` offers nothing else. This is the plan for shared textures.
+With `--transport gpu` Vespera writes its colour and its depth in metres into textures that the host shares, and reads nothing back. The reasons for the choices are in ADR-029 of the [roadmap](../../ROADMAP.md).
 
-**Use Direct3D 11, not 12.** Relay's textures and fence are Direct3D 12 objects that Direct3D 11.4 can open too ([protocol](../../docs/protocol-v1.0.md#9-shared-textures-on-the-gpu)). On Direct3D 11 a plugin needs none of Unity's interfaces: `RenderTexture.GetNativeTexturePtr()` gives an `ID3D11Resource`, that gives its device and context, and `GL.IssuePluginEvent` calls a plain C function on the render thread. So none of Unity's licensed headers are needed, not even at build time. On Direct3D 12 the plugin would have to follow Unity's tracking of resource states and its command queue through `IUnityGraphicsD3D12`, whose versions differ between Editors.
+**Direct3D 11, not 12.** Relay's textures and fence are Direct3D 12 objects that Direct3D 11.4 can open too ([protocol](../../docs/protocol-v1.0.md#9-shared-textures-on-the-gpu)). `RenderTexture.GetNativeTexturePtr()` gives the plugin Unity's device, and `GL.IssuePluginEvent` calls it on the render thread. So it needs none of Unity's licensed headers. On Direct3D 12 it would have to follow Unity's tracking of resource states.
 
-1. **Plugin** (`native/relay_unity_interop.cpp`, one DLL, built like [`sun/gdext`](../../sun/gdext) with `relay_interop.h` and its layout check). Functions: `open(texture, handles…)` with `ID3D11Device1::OpenSharedResource1` and `ID3D11Device5::OpenSharedFence`, closing every handle on every path; `luid()` from the device's DXGI adapter; `render_event(id)`; `status()`; `close()`.
-2. **Frame.** After `Camera.Render()`, C# writes slot, wait value and signal value into a small ring and issues the event. On the render thread: `ID3D11DeviceContext4::Wait(release value)`, `CopyResource(slot, colour)`, `Signal(fence value)`, `Flush()`. `frame_resp` may go out **only after** the event has run, so C# waits for a Win32 event that the plugin sets, for at most the frame timeout.
-3. **Rows.** The copy changes nothing, so `bottom_left` stays true.
-4. **Session.** `Session.cs` answers `surface_init`, `slot_release` and `surface_teardown`, and `IRenderer` gets one more method for a picture that goes into a slot. Without the GPU it behaves as today.
-5. **Offer it only if it works.** `gpu_win32_nt` and `d3d12_fence` go into `hello` only if the plugin is there, the API is Direct3D 11, and the device offers `ID3D11Device5`. A different GPU shows in the LUID. Every other failure ends in `surface_ack` with `ok: false`, and the pictures go inline.
-6. **Depth** stays inline. The metres are a texture already, so a second shared plane would be one more `CopyResource`.
+1. **Start.** The plugin takes the device from the two textures, checks their formats, asks for `ID3D11Device5`, `ID3D11DeviceContext4` and the device's LUID, and Unity must run one empty event. Only then does `hello` offer `gpu_win32_nt`, `d3d12_fence` and `depth_shared`.
+2. **Rings.** `surface_init` opens the host's textures and fence. Every handle is closed once, also if something fails. Another graphics card, size or format is refused with a reason in `surface_ack`, and the picture goes inline. If only the depth is refused, the colour stays shared.
+3. **Frame.** After `Camera.Render()` the event does `Wait(release value)`, `CopyResource` for colour and depth, one `Signal(fence value)` and `Flush()`, all on the GPU. `frame_resp` follows once the event has run.
+4. **Failure.** If the event does not run within a second or a call fails, the host gets an `error` with the call and its HRESULT, and closes this world's doorway. There is no way back to inline pictures in the middle of a session; start again with `--transport cpu`.
 
-The CPU path has passed `-VerifyUnity`, so it can be the reference that the GPU pictures get compared with. Open questions for the first try: whether the driver lets Direct3D 11 open the textures with the flags that Relay uses, and what waiting for the render thread costs.
+Every reason is in the player's output, in a line that begins with `[relay] GPU path:`. What the file `env_vespera.json` says under `gpu_path` is the reason why the path was not offered.
+
+| Tested | How |
+| :--- | :--- |
+| `Session.cs`: rings, releases, fence values, teardown, refusals, failing copies | With the real host and Lune, and files in place of shared textures (`tests/unity_headless/FileGpuPath.cs`) `[SW]` |
+| The plugin | `native/test_interop_warp.cpp` on WARP, in the Windows workflow: `native\build_plugin.ps1 -BuildDir <folder> -WarpTest` `[SW]` |
+| Both in Unity, on a graphics card | `-VerifyUnity`, **not run yet** |
+
+Open questions for the first run: whether the driver lets Direct3D 11 open the textures with the flags that Relay uses, and what waiting for the render thread costs.

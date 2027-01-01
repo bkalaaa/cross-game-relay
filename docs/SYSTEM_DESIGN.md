@@ -46,7 +46,7 @@ flowchart LR
         direction TB
         GODOT["Godot 4 Adapter — Sol (Forward+ SubViewport + GDExtension | gl_compat CPU)"]
         PANDA["Panda3D 1.10 Adapter — Lune (pandagl + GL_EXT_memory_object / WGL_NV_DX_interop2)"]
-        UNITY["Unity Adapter — Vespera (adapters/unity/, RFloat CPU; D3D11 Plugin designed, LH->RH)"]
+        UNITY["Unity Adapter — Vespera (adapters/unity/, RFloat CPU + D3D11.4 Plugin, not run on HW, LH->RH)"]
         WINGAME["Windows-Only Moddable PC Game — Phase 5 (adapters/{name}/, Hook + Native OS Input Suppression)"]
     end
 
@@ -68,7 +68,7 @@ flowchart LR
 
     GODOT ==>|"1x VRAM Blit + Signal"| RING
     PANDA ==>|"1x VRAM Blit + Signal"| RING
-    UNITY ==>|"1x VRAM Copy + Signal (designed)"| RING
+    UNITY ==>|"1x VRAM Copy + Signal (built, not run on HW)"| RING
     WINGAME ==>|"1x VRAM Blit + Signal"| RING
 
     GODOT -.->|"CPU Fallback"| INLINE

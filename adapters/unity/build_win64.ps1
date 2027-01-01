@@ -8,6 +8,9 @@
   keeps the repository clean, and it keeps Unity's large Library folder away from OneDrive, which would upload and
   lock its files. Later builds reuse that folder and are much faster.
 
+  It first compiles the plugin for the GPU path (native\build_plugin.ps1) into that copy. Without a C++ compiler the
+  player is built without it, and sends its pictures through the CPU.
+
   It deletes and replaces files only in folders with the file .relay-unity, which it puts into its own new folders.
   After a complete build it writes build\build.json with a hash of the sources, so that -VerifyUnity can tell whether
   the player belongs to them.
@@ -143,9 +146,11 @@ function Initialize-OwnFolder([string]$Folder) {
 # Git may check out the same file with other line endings, so those do not count.
 function Get-SourceHash {
     $Root = (Get-Item -LiteralPath $ProjectDir).FullName.TrimEnd("\", "/")
-    [string[]]$Files = @("build_win64.ps1", "Packages/manifest.json", "ProjectSettings/ProjectVersion.txt")
+    [string[]]$Files = @("build_win64.ps1", "Packages/manifest.json", "ProjectSettings/ProjectVersion.txt",
+        "../../sdk/adapter_template/relay_interop.h")  # The plugin includes it.
     $Files += @(Get-ChildItem -LiteralPath (Join-Path $Root "Assets") -Recurse -File -Force |
         Where-Object { $_.Name -notlike "Generated.unity*" } | ForEach-Object { $_.FullName.Substring($Root.Length + 1).Replace("\", "/") })
+    $Files += @(Get-ChildItem -LiteralPath (Join-Path $Root "native") -File -Force | ForEach-Object { "native/$($_.Name)" })
     [Array]::Sort($Files, [StringComparer]::Ordinal)
     $Bytes = [Text.Encoding]::GetEncoding(28591)  # One character for each byte.
     $Sha = [Security.Cryptography.SHA256]::Create()
@@ -189,6 +194,13 @@ Copy-Item -LiteralPath (Join-Path $ProjectDir "Packages\manifest.json") -Destina
 # As if this Editor had made the project, so that it has nothing to convert.
 Set-Content -LiteralPath (Join-Path $WorkDir "ProjectSettings\ProjectVersion.txt") -Value "m_EditorVersion: $Version" -Encoding ASCII
 
+# After the copy above, which also removes the plugin of the last build.
+$PluginPath = "Plugins\x86_64\relay_unity_interop.dll"
+& (Join-Path $ProjectDir "native\build_plugin.ps1") -BuildDir (Join-Path $WorkDir "native") -OutDll (Join-Path $WorkDir "Assets\$PluginPath")
+if ($LASTEXITCODE -notin 0, 3) { Stop-Build "the plugin for the GPU path does not compile" }
+$HasPlugin = $LASTEXITCODE -eq 0
+if (-not $HasPlugin) { Write-Host "[unity] Building a player for the CPU path only (no --transport gpu)." -ForegroundColor Yellow }
+
 $LogFile = Join-Path $WorkDir "relay-build.log"
 $Built = Join-Path $WorkDir "build\win64"
 $Player = Join-Path $Built "Vespera.exe"
@@ -219,11 +231,15 @@ if ($Unity.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $Player)) {
 }
 $BuiltWith = [string](Get-Content -LiteralPath $LogFile | Where-Object { $_ -match "^\[relay-build\] OK: " } | Select-Object -First 1) -replace "^\[relay-build\] OK: ", ""
 Write-Host "[unity] $BuiltWith"
+if ($HasPlugin -and -not (Test-Path -LiteralPath (Join-Path $Built "Vespera_Data\$PluginPath"))) {
+    Stop-Build "Unity did not put $(Split-Path -Leaf $PluginPath) into the player"
+}
 
 $Target = Join-Path $Output "win64"
 if (-not (Copy-Folder $Built $Target @("/XD", "*_DoNotShip", "*_ButDontShipItWithYourGame"))) {
     Stop-Build "cannot copy the player to $Target. Close every running Vespera, pause OneDrive if it is syncing, and run this again"
 }
-@{ source = $SourceHash; unity = $Version; built_with = $BuiltWith } | ConvertTo-Json | Set-Content -LiteralPath $Stamp -Encoding ASCII
-Write-Host ("[unity] PASS: {0} after {1:N1} minutes" -f (Join-Path $Target "Vespera.exe"), ((Get-Date) - $Started).TotalMinutes) -ForegroundColor Green
+@{ source = $SourceHash; unity = $Version; built_with = $BuiltWith; gpu_plugin = $HasPlugin } | ConvertTo-Json | Set-Content -LiteralPath $Stamp -Encoding ASCII
+$Path = if ($HasPlugin) { "with the GPU path" } else { "CPU path only" }
+Write-Host ("[unity] PASS: {0} ({1}) after {2:N1} minutes" -f (Join-Path $Target "Vespera.exe"), $Path, ((Get-Date) - $Started).TotalMinutes) -ForegroundColor Green
 exit 0

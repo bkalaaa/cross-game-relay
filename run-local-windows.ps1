@@ -50,9 +50,12 @@
   .\run-local-windows.ps1 -BuildUnity
   Builds the Unity world Vespera with an installed Unity Editor (adapters\unity\build_win64.ps1). The Editor is
   found by itself; -UnityEditor "D:\...\Unity.exe" or the environment variable UNITY_EDITOR names another one.
+  Its plugin for --transport gpu needs a C++ compiler (Visual Studio Build Tools). Without one the player is built
+  for the CPU path only.
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyUnity
-  Checks the built Vespera: conformance, round trips with Sol and Lune, and frame times (tools\verify_unity_win32.py).
+  Checks the built Vespera: conformance, round trips with Sol and Lune, and frame times (tools\verify_unity_win32.py),
+  then the GPU path, if the player has the plugin. That part needs Sol's extension (-BuildGdext) too.
   The reports go to %TEMP%\relay-unity unless -OutDir is given.
 #>
 param(

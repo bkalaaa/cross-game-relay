@@ -17,6 +17,7 @@ namespace Relay
         readonly int width, height;
         readonly RenderTexture color, packedColor, metres;
         readonly Material packColor, depthToMetres;
+        readonly PluginGpuPath gpu;
         bool asyncReadback = SystemInfo.supportsAsyncGPUReadback;
         long framesDrawn;
         double near, far;
@@ -26,6 +27,7 @@ namespace Relay
         public string[] Platforms { get; } = { "windows" };
         /// <summary>Every picture that any camera of this process has finished; Unity itself reports each one.</summary>
         public long FramesDrawn { get { return framesDrawn; } }
+        public IGpuPath Gpu { get { return gpu; } }
 
         /// <summary>Why this computer or project cannot draw the world, or null.</summary>
         public static string Problem()
@@ -56,11 +58,13 @@ namespace Relay
             depthToMetres = new Material(SceneView.FindShader("DepthToMetres"));
             depthToMetres.SetTexture("_Source", color, RenderTextureSubElement.Depth);
             Camera.onPostRender += CountFrame;
+            gpu = new PluginGpuPath(color, metres);
         }
 
         public void Dispose()
         {
             Camera.onPostRender -= CountFrame;
+            gpu.Dispose();  // First: it holds the device and the textures.
             if (camera != null) camera.targetTexture = null;
             foreach (RenderTexture target in new[] { color, packedColor, metres })
                 if (target != null) target.Release();
@@ -106,7 +110,8 @@ namespace Relay
             camera.projectionMatrix = matrix;
             camera.Render();
 
-            Graphics.Blit(null, packedColor, packColor);
+            // The plugin copies colour and metres themselves, whose rows and bytes are those of the planes below.
+            if (!request.ShareColor) Graphics.Blit(null, packedColor, packColor);
             if (request.WantDepth)
             {
                 Matrix4x4 gpu = GL.GetGPUProjectionMatrix(matrix, true);
@@ -117,29 +122,32 @@ namespace Relay
             }
             long drawn = Stopwatch.GetTimestamp();
 
-            picture.ColorBytes = width * height * 3;
-            picture.DepthBytes = width * height * 4;
+            int colorBytes = width * height * 3, depthBytes = width * height * 4;
+            picture.ColorBytes = request.ShareColor ? 0 : colorBytes;
+            picture.DepthBytes = request.WantDepth && !request.ShareDepth ? depthBytes : 0;
             picture.NearM = near;
             picture.FarM = far;
-            if (picture.Planes.Length == 0) picture.Planes = new byte[picture.ColorBytes + picture.DepthBytes];
-            ReadBack(request.WantDepth, picture);
+            if (picture.Planes.Length == 0) picture.Planes = new byte[colorBytes + depthBytes];
+            if (picture.ColorBytes + picture.DepthBytes > 0) ReadBack(picture);
             picture.RenderMicros = Micros(drawn - start);
             picture.ReadbackMicros = Micros(Stopwatch.GetTimestamp() - drawn);
         }
 
-        void ReadBack(bool withDepth, Picture picture)
+        void ReadBack(Picture picture)
         {
+            bool withColor = picture.ColorBytes > 0, withDepth = picture.DepthBytes > 0;
             if (asyncReadback)
             {
                 // Both requests first, so that the GPU is waited for only once. The formats are those of the targets:
                 // TextureFormat.RGBA32 would mean sRGB in a Linear project, and the bytes would be converted again.
-                AsyncGPUReadbackRequest colorRead = AsyncGPUReadback.Request(packedColor, 0, GraphicsFormat.R8G8B8A8_UNorm);
+                AsyncGPUReadbackRequest colorRead = withColor ? AsyncGPUReadback.Request(packedColor, 0, GraphicsFormat.R8G8B8A8_UNorm) : default;
                 AsyncGPUReadbackRequest depthRead = withDepth ? AsyncGPUReadback.Request(metres, 0, GraphicsFormat.R32_SFloat) : default;
-                colorRead.WaitForCompletion();
+                if (withColor) colorRead.WaitForCompletion();
                 if (withDepth) depthRead.WaitForCompletion();
-                if (!colorRead.hasError && !(withDepth && depthRead.hasError))
+                if (!(withColor && colorRead.hasError) && !(withDepth && depthRead.hasError))
                 {
-                    NativeArray<byte>.Copy(colorRead.GetData<byte>(), 0, picture.Planes, 0, picture.ColorBytes);
+                    if (withColor)
+                        NativeArray<byte>.Copy(colorRead.GetData<byte>(), 0, picture.Planes, 0, picture.ColorBytes);
                     if (withDepth)
                         NativeArray<byte>.Copy(depthRead.GetData<byte>(), 0, picture.Planes, picture.ColorBytes, picture.DepthBytes);
                     return;
@@ -147,7 +155,7 @@ namespace Relay
                 Debug.LogWarning("[relay] AsyncGPUReadback failed; using ReadPixels from now on");
                 asyncReadback = false;
             }
-            ReadPixels(packedColor, TextureFormat.RGBA32, picture.Planes, 0, picture.ColorBytes);
+            if (withColor) ReadPixels(packedColor, TextureFormat.RGBA32, picture.Planes, 0, picture.ColorBytes);
             if (withDepth) ReadPixels(metres, TextureFormat.RFloat, picture.Planes, picture.ColorBytes, picture.DepthBytes);
         }
 
@@ -182,6 +190,7 @@ namespace Relay
                 .Key("batch_mode").Value(Application.isBatchMode)
                 .Key("graphics_jobs").Value(SystemInfo.renderingThreadingMode.ToString())
                 .Key("readback").Value(Readback)
+                .Key("gpu_path").Value(gpu.Problem ?? "offered")
                 .Key("width").Value((long)width)
                 .Key("height").Value((long)height)
                 .End('}');

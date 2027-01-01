@@ -98,7 +98,7 @@ A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` 
 
 ### A Unity world (optional, Windows)
 
-`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor. It passes its checks with Unity 6000.7 on an RTX 3060 Ti, with its pictures sent through the CPU ([report](docs/phase4a-unity-report.md)); shared GPU textures are not built for it yet:
+`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor. It passes its checks with Unity 6000.7 on an RTX 3060 Ti, with its pictures sent through the CPU ([report](docs/phase4a-unity-report.md)). Shared GPU textures (`--transport gpu`) are built too, but nobody has run them on a graphics card yet:
 
 ```powershell
 .\run-local-windows.bat -BuildUnity

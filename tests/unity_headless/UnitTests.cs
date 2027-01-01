@@ -3,6 +3,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Relay
@@ -18,6 +19,7 @@ namespace Relay
             Test("JSON that is broken", Broken);
             Test("JSON writer", Writer);
             Test("no allocation per message", Allocation);
+            Test("GPU requests, releases and failures", GpuSession);
             Test("messages in pieces and together", Framing);
             Test("axes and camera rotation", Axes);
             Test("projection and depth", Depth);
@@ -25,6 +27,7 @@ namespace Relay
             Test("scene variants", Variants);
             Test("start options", Options);
             Test("picture test", PictureTest);
+            Test("structures of relay_interop.h", Structures);
             return failures;
         }
 
@@ -95,6 +98,141 @@ namespace Relay
             }
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Check(allocated == 0, allocated + " bytes");
+        }
+
+        /// <summary>Notes what the session asks of the GPU, and does nothing.</summary>
+        sealed class NoteRenderer : IRenderer, IGpuPath
+        {
+            public GpuFrame Last;
+            public string Fault;
+            public int Drawn;
+            public bool SharedColor, SharedDepth;
+            public string EngineName => "test";
+            public string EngineVersion => "1";
+            public string[] Platforms { get; } = { "windows" };
+            public long FramesDrawn => 0;
+            public IGpuPath Gpu => this;
+            public string Problem => null;
+            public string Luid => "0x00000000_0x0000abcd";
+            public readonly System.Collections.Generic.List<string> Calls = new System.Collections.Generic.List<string>();
+            public void SetRange(double near, double far) { }
+            public void Draw(FrameRequest request, Vespera world, Picture picture)
+            {
+                Drawn++;
+                (SharedColor, SharedDepth) = (request.ShareColor, request.ShareDepth);
+                picture.ColorBytes = request.ShareColor ? 0 : 3;
+                picture.DepthBytes = request.WantDepth && !request.ShareDepth ? 4 : 0;
+                if (picture.Planes.Length == 0) picture.Planes = new byte[7];
+            }
+            public string Open(ref SharedSurface surface, bool isDepth)
+            {
+                Calls.Add((isDepth ? "depth " : "colour ") + surface.Width + "x" + surface.Height + " " + surface.SlotCount + " " + surface.FenceHandle);
+                return Fault;
+            }
+            public void Close(bool onlyDepth) { Calls.Add(onlyDepth ? "close depth" : "close"); }
+            public string Copy(ref GpuFrame frame) { Last = frame; return Fault; }
+        }
+
+        static void GpuSession()
+        {
+            using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Listen(1);
+            var gpu = new NoteRenderer();
+            var options = new StartOptions { Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndPoint).Port, Token = "t", AdapterId = "w" };
+            using var session = new Session(options, gpu, new Vespera(), text => { });
+            using Socket host = listener.Accept();
+            host.NoDelay = true;
+            host.ReceiveTimeout = 5000;
+            var buffer = new byte[65536];
+            string Answer()
+            {
+                int length = host.Receive(buffer);
+                return Encoding.UTF8.GetString(buffer, 4, BitConverter.ToInt32(buffer, 0));
+            }
+            string Ask(string json)
+            {
+                host.Send(Message(json));
+                Check(session.Pump(50), "the session ended");
+                return Answer();
+            }
+            void Tell(string json)
+            {
+                host.Send(Message(json));
+                Check(session.Pump(20), "the session ended");
+                Check(host.Available == 0, "an answer to " + json);
+            }
+            void Has(string text, string part) => Check(text.Contains(part), text + " lacks " + part);
+            string Frame(int slot, string rest = "") => "{\"type\":\"frame_req\",\"frame_id\":7,\"surface_id\":\"c\",\"surface_slot\":" + slot + rest + "}";
+            const string depth = ",\"request_depth\":true", sharedDepth = depth + ",\"depth_surface_id\":\"d\"";
+
+            Has(Answer(), "\"adapter_luid\":\"0x00000000_0x0000abcd\"");
+            Tell("{\"type\":\"hello_ack\",\"accepted\":true}");
+            Has(Ask(Frame(0)), "\"type\":\"error\"");  // No ring yet.
+            string init = "{\"type\":\"surface_init\",\"surface_id\":\"c\",\"plane\":\"color\",\"width\":4,\"height\":2,\"origin\":\"bottom_left\","
+                + "\"adapter_luid\":\"0x00000000_0x0000abcd\",\"device_uuid\":null,\"slots\":[{\"slot\":0,\"handle\":\"0x10\",\"drm_modifier\":null},"
+                + "{\"slot\":1,\"handle\":\"0x14\"}],\"sync\":{\"fence_handle\":\"0x18\"}}";
+            Has(Ask(init), "\"ok\":true");
+            Has(Ask(Frame(1)), "\"surface_slot\":1,\"fence_value\":1,");
+            Check(gpu.SharedColor && gpu.Last.WaitValue == 0 && gpu.Last.SignalValue == 1 && gpu.Last.WriteDepth == 0);
+            foreach ((int slot, int value) in new[] { (1, 2), (1, 1), (0, 6) })
+                Tell("{\"type\":\"slot_release\",\"surface_id\":\"c\",\"slot\":" + slot + ",\"release_fence_value\":" + value + "}");
+            Tell("{\"type\":\"slot_release\",\"surface_id\":\"other\",\"slot\":1,\"release_fence_value\":90}");
+            string inline = Ask(Frame(1, sharedDepth));  // There is no depth ring: inline depth, and the host is not told otherwise.
+            Has(inline, "\"inline_planes\":[{\"plane\":\"depth\"");
+            Check(!inline.Contains("depth_surface_id") && !gpu.SharedDepth && gpu.Last.WaitValue == 2 && gpu.Last.SignalValue == 7, inline);
+
+            string depthInit = init.Replace("\"c\"", "\"d\"").Replace("color", "depth").Replace("\"fence_handle\":\"0x18\"", "")
+                .Replace("\"slots\"", "\"color_surface_id\":\"c\",\"slots\"");
+            Has(Ask(depthInit.Replace("id\":\"c\"", "id\":\"x\"")), "another colour ring");
+            Has(Ask(depthInit), "\"ok\":true");
+            string shared = Ask(Frame(0, sharedDepth));
+            Has(shared, "\"depth_surface_id\":\"d\"");
+            Has(shared, "\"projection\"");
+            Has(shared, "\"inline_planes\":[]");
+            Check(gpu.Last.WriteDepth == 1 && gpu.Last.WaitValue == 6 && gpu.Last.SignalValue == 9);
+            Has(Ask(Frame(0, depth)), "\"inline_planes\":[{\"plane\":\"depth\"");  // The host wants it inline.
+            Check(gpu.Last.WriteDepth == 0);
+            int drawn = gpu.Drawn;
+            Has(Ask("{\"type\":\"frame_req\",\"frame_id\":8,\"skip_render\":true}"), "\"inline_planes\":[]");
+            Check(gpu.Drawn == drawn, "a skipped request was drawn");
+
+            // Nothing is allocated per frame, as in the CPU path.
+            byte[] release = Message("{\"type\":\"slot_release\",\"surface_id\":\"c\",\"slot\":1,\"release_fence_value\":2}"), ask = Message(Frame(1, sharedDepth));
+            long allocated = 0;
+            for (int i = 0; i < 200; i++)
+            {
+                host.Send(release);
+                host.Send(ask);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                session.Pump(5000);
+                if (i >= 100) allocated += GC.GetAllocatedBytesForCurrentThread() - before;
+                host.Receive(buffer);
+            }
+            Check(allocated == 0, allocated + " bytes in 100 frames");
+
+            // A copy that fails is answered, and its fence value is never used again.
+            ulong used = gpu.Last.SignalValue;
+            gpu.Fault = "Signal failed: HRESULT 0x887A0005";
+            string error = Ask(Frame(1));
+            foreach (string part in new[] { "\"type\":\"error\"", "\"code\":2003", "\"fatal\":false", "HRESULT 0x887A0005", "\"frame_id\":7" }) Has(error, part);
+            gpu.Fault = null;
+            Ask(Frame(1));
+            Check(gpu.Last.SignalValue == used + 4, "fence value " + gpu.Last.SignalValue);
+
+            Tell("{\"type\":\"surface_teardown\",\"surface_id\":\"d\"}");
+            Has(Ask(Frame(1, sharedDepth)), "\"plane\":\"depth\"");
+            Tell("{\"type\":\"surface_teardown\",\"surface_id\":\"c\",\"reason\":\"test\"}");
+            Has(Ask("{\"type\":\"frame_req\",\"frame_id\":9}"), "\"plane\":\"color\"");
+            Check(!gpu.SharedColor);
+            gpu.Fault = "no memory";
+            Has(Ask(init), "\"ok\":false,\"error\":\"no memory\"");
+            Has(Ask(Frame(0)), "\"type\":\"error\"");
+            string[] calls =
+            {
+                "colour 4x2 2 24", "depth 4x2 2 0", "close depth", "depth 4x2 2 0", "close depth", "close", "colour 4x2 2 24",
+            };
+            Check(gpu.Calls.SequenceEqual(calls), string.Join(", ", gpu.Calls));
         }
 
         static void Framing()
@@ -295,6 +433,37 @@ namespace Relay
             Finds("reason is unknown", planes => planes[3 * 70] += 2);  // One byte of one pixel.
             Finds("has depth NaN", planes => BitConverter.GetBytes(float.NaN).CopyTo(planes, width * height * 3));
             Check(SelfTest.Check(Broken(planes => planes[3 * 70] += 1), width, height) == null, "a rounding step");
+        }
+
+        /// <summary>The bytes of the slots, where the plugin reads them.</summary>
+        public static SurfaceSlot[] Slots(SharedSurface surface)
+        {
+            ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref surface, 1));
+            return MemoryMarshal.Cast<byte, SurfaceSlot>(bytes.Slice(40)).Slice(0, (int)surface.SlotCount).ToArray();
+        }
+
+        static void Structures()
+        {
+            Check(Marshal.SizeOf<SurfaceSlot>() == 24 && Marshal.SizeOf<SharedSurface>() == 40 + 24 * 8 && Marshal.SizeOf<GpuFrame>() == 32);
+            foreach ((string name, int at) in new[]
+            {
+                ("AllocationSizeBytes", 0), ("FenceHandle", 8), ("LuidHigh", 16), ("LuidLow", 20), ("Width", 24), ("Height", 28),
+                ("BottomLeft", 32), ("SlotCount", 36),
+            }) Check((int)Marshal.OffsetOf<SharedSurface>(name) == at, name);
+            SharedSurface surface = default;
+            for (uint i = 0; i < 10; i++)
+            {
+                surface.Add(new SurfaceSlot { Slot = i, Handle = 100 + i });
+                if (i < 8) Check(Slots(surface).Select(slot => slot.Handle).SequenceEqual(Enumerable.Range(100, (int)i + 1).Select(h => (ulong)h)));
+            }
+            Check(surface.SlotCount == 10, "a slot too many must be counted");
+            surface.SetLuid("0xffffffff_0x0000abcd");
+            Check(surface.LuidHigh == -1 && surface.LuidLow == 0xabcd);
+            Check(SharedSurface.Hex("0xffffffffffffffff") == ulong.MaxValue && SharedSurface.Hex("0x00001A2C") == 0x1a2c);
+            foreach (string text in new[] { "", "0x", "1A2C", "0x1g", "-0x1", "0x10000000000000000" }) Throws<FormatException>(() => SharedSurface.Hex(text));
+            ulong signal = 0;
+            foreach ((ulong release, ulong want) in new[] { (0ul, 1ul), (2ul, 3ul), (2ul, 5ul), (9ul, 11ul), (4ul, 13ul) })
+                Check((signal = GpuFrame.NextFenceValue(signal, release)) == want, signal + " instead of " + want);
         }
 
         static JsonReader Reader(string text)

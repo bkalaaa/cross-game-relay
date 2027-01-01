@@ -8,7 +8,10 @@ It does not cover Unity: shaders, render targets, readback, batch mode and the p
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import functools
+import io
 import json
 import os
 import re
@@ -18,22 +21,56 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
+import numpy as np
+
+from relay.portal.geometry import Player
+from tests import test_phase3_shared_depth as doubles
+from tests.diff_frames import compare_arrays
 from tests.test_phase3_occlusion import _find_godot
-from tools import verify_unity_win32 as verify
+from tests.verifier_stubs import fake_process_metrics
+from tools._phase3_checks import check_shared_depth, picture
+from tools.analytic_depth import PILLAR_VARIANT
+from tools import _verify_common as common, verify_phase2_step2b_win32 as verify_phase2, verify_unity_win32 as verify
 from tools.check_adapters import find_adapters
 from tools.relay_conformance import asked_but_not_run, run_conformance
 
 _ROOT = Path(__file__).resolve().parents[1]
 _UNITY = _ROOT / "adapters" / "unity"
 _HEADLESS = _ROOT / "tests" / "unity_headless"
+_HEADER = "../../sdk/adapter_template/relay_interop.h"  # As seen from adapters/unity.
 _DOTNET = shutil.which("dotnet")
 _POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
+def _copy_sources(project: Path) -> None:
+    """Copy all that goes into the player. ``project`` must lie as deep as ``adapters/unity``."""
+    shutil.copytree(_UNITY, project, ignore=shutil.ignore_patterns("build", "Library"))
+    (project / _HEADER).parent.mkdir(parents=True)
+    shutil.copy(_UNITY / _HEADER, project / _HEADER)
+
+
 def _manifest() -> dict[str, Any]:
     return json.loads((_UNITY / "adapter.json").read_text(encoding="utf-8"))
+
+
+def build_headless(folder: Path) -> Path:
+    """Compile the adapter's C# with the test renderer. Returns the program for ``dotnet``."""
+    dll = folder / "bin" / "unity_headless.dll"
+    build = subprocess.run(
+        [
+            _DOTNET, "build", str(_HEADLESS / "unity_headless.csproj"), "-c", "Release", "-o", str(dll.parent),
+            f"-p:BaseIntermediateOutputPath={folder.as_posix()}/obj/", "-nodeReuse:false", "-p:UseSharedCompilation=false",
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
+        env={**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1"},
+    )
+    if build.returncode:
+        raise RuntimeError(f"dotnet build failed:\n{build.stdout}{build.stderr}")
+    return dll
 
 
 def _source(name: str) -> str:
@@ -85,6 +122,17 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(_manifest()["platforms"], ["windows"])
         self.assertIn('Platforms { get; } = { "windows" };', _source("Player/UnityRenderer.cs"))
 
+    def test_plugin_and_player_agree(self) -> None:
+        native = (_UNITY / "native" / "relay_unity_interop.cpp").read_text(encoding="utf-8")
+        player = _source("Player/PluginGpuPath.cs")
+        exported = set(re.findall(r"^RELAY_EXPORT .*?(relay_unity_\w+)\(", native, re.MULTILINE))
+        self.assertEqual(set(re.findall(r"static extern \S+ (relay_unity_\w+)\(", player)), exported)
+        self.assertEqual(
+            re.search(r"kInteropVersion = (\d+);", native).group(1), re.search(r"const int Version = (\d+);", player).group(1)
+        )
+        script = (_UNITY / "native" / "build_plugin.ps1").read_text(encoding="utf-8")
+        self.assertIn('"/MT"', script)  # Else the player needs the Visual C++ runtime.
+
     def test_build_finds_every_shader(self) -> None:
         shaders = {path.stem for path in (_UNITY / "Assets" / "Relay" / "Resources" / "Relay").glob("*.shader")}
         used = set(re.findall(r'FindShader\("(\w+)"\)', _source("Player/SceneView.cs") + _source("Player/UnityRenderer.cs")))
@@ -128,17 +176,7 @@ class HeadlessTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.folder = Path(folder.name)
-        cls.dll = cls.folder / "bin" / "unity_headless.dll"
-        cls.env = {**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1"}
-        build = subprocess.run(
-            [
-                _DOTNET, "build", str(_HEADLESS / "unity_headless.csproj"), "-c", "Release", "-o", str(cls.dll.parent),
-                f"-p:BaseIntermediateOutputPath={cls.folder.as_posix()}/obj/", "-nodeReuse:false", "-p:UseSharedCompilation=false",
-            ],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", env=cls.env, timeout=240,
-        )
-        if build.returncode:
-            raise RuntimeError(f"dotnet build failed:\n{build.stdout}{build.stderr}")
+        cls.dll = build_headless(cls.folder)
 
         # The adapter's own manifest; only the program and the platforms differ.
         manifest = _manifest()
@@ -153,7 +191,7 @@ class HeadlessTests(unittest.TestCase):
 
     def test_parts(self) -> None:
         run = subprocess.run(
-            [_DOTNET, str(self.dll), "--unit"], capture_output=True, text=True, env=self.env, timeout=60
+            [_DOTNET, str(self.dll), "--unit"], capture_output=True, text=True, timeout=60
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("ok   clip plane", run.stdout)
@@ -168,10 +206,140 @@ class HeadlessTests(unittest.TestCase):
     @unittest.skipUnless(_find_godot(), "Godot not found: set GODOT")
     def test_round_trips_with_sol_and_lune(self) -> None:
         args = argparse.Namespace(out_dir=self.folder / "round_trips", godot=_find_godot())
-        runner = verify.Runner(args, self.manifest, self.folder)
+        runner = verify.Runner(args, self.manifest, self.folder, verify.load_relay(), False)
         for pair in verify.PAIRS:
             with self.subTest(pair):  # It raises if occlusion or exit clipping was not used.
                 self.assertIn("persistent scores [3, 3]", runner.round_trip(pair)["summary"])
+
+
+@unittest.skipUnless(_DOTNET, "the .NET SDK is not installed")
+@unittest.skipIf(sys.platform == "win32", "the doubles replace Windows, and need a software GL renderer")
+@unittest.skipUnless(doubles.gpu_is_available(), "needs an OpenGL 3.3 context")
+class GpuPathTests(unittest.TestCase):
+    """The session's side of the GPU path against the real host and Lune, with files in place of shared textures.
+
+    [SW]. The plugin itself is tested on WARP in the Windows workflow (native/test_interop_warp.cpp).
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.command = [_DOTNET, str(build_headless(Path(folder.name)))]
+
+    def _live(self, fault: str = "", **kwargs: Any) -> Any:
+        fault_set = mock.patch.dict(os.environ, {"RELAY_TEST_GPU_FAULT": fault})
+        fault_set.start()
+        self.addCleanup(fault_set.stop)
+        return doubles.live("moon", "vespera", commands={"vespera": self.command}, **kwargs)
+
+    def test_conformance_of_shared_depth(self) -> None:
+        entry = doubles._conformance("vespera", "", self.command)
+        self.assertTrue(entry["passed"] and entry["verified"], entry)
+        self.assertIn("of the pillar right in 4 views", entry["detail"])
+        with mock.patch.dict(os.environ, {"RELAY_TEST_GPU_FAULT": "depth"}):
+            entry = doubles._conformance("vespera", "", self.command)
+        self.assertFalse(entry["passed"])
+        self.assertIn("refused for a test", entry["detail"])
+
+    def test_shared_planes_equal_inline_planes(self) -> None:
+        poses = [(side, yaw) for side in (0, 1) for yaw in (0.0, 0.3)]
+
+        def pictures(session: Any) -> list[np.ndarray]:
+            return [
+                picture(session.frame(Player(z=3.0, side=side, yaw=yaw), 1.0)) for side, yaw in poses for _ in range(2)
+            ]
+
+        with doubles.recorded() as log, self._live(scene_variant=PILLAR_VARIANT, exit_clip=True) as run:
+            session = run.session
+            self.assertEqual(session.shared_depth_worlds, {"moon", "vespera"})
+            problems, metrics = check_shared_depth(session, frames=28)
+            self.assertEqual(problems, [], metrics)
+            self.assertEqual(session.shared_depth_worlds, {"moon", "vespera"})
+            session.frame(Player(z=3.0, side=1), 1.0)
+            self.assertEqual((session.last_metrics["depth_transport"], session.last_metrics["bytes_rx_total"]), ("shared", 0))
+            shared = pictures(session)
+        doubles.assert_every_handle_closed_once(self, run)
+        for sender, msg in log:
+            self.assertEqual(doubles.message_problems(msg, documented_only=True), [], f"{sender} sent {msg}")
+        with self._live(scene_variant=PILLAR_VARIANT, exit_clip=True, transport="cpu") as run:
+            inline = pictures(run.session)
+        for a, b in zip(shared, inline):
+            self.assertTrue(compare_arrays(a, b)["passed"])
+
+    def test_without_the_plugin_or_after_a_refusal_it_uses_the_cpu(self) -> None:
+        for fault in ("plugin", "color"):
+            with self.subTest(fault), self._live(fault, transport="auto") as run:
+                session = run.session
+                session.frame(Player(z=3.0, side=1), 1.0)
+                self.assertEqual(session.last_metrics["depth_transport"], "inline")
+                self.assertEqual(session.negotiated["vespera"]["selected_transport"], "cpu_rgb8_tcp")
+                self.assertEqual(session.peer_states["vespera"], session.peer_states["moon"])
+        with self.assertRaisesRegex(Exception, "refused for a test"), self._live("color"):
+            pass
+
+    def test_a_refused_depth_ring_leaves_the_colour_ring(self) -> None:
+        with self._live("depth") as run:
+            session = run.session
+            session.frame(Player(z=3.0, side=1), 1.0)
+            self.assertEqual(session.last_metrics["depth_transport"], "inline")
+            self.assertEqual(session.last_metrics["bytes_rx_total"], doubles.W * doubles.H * 4, "only the depth")
+            self.assertRegex(run.err.getvalue(), "refused for a test")
+        self.assertEqual(len(run.closed), len(set(run.closed)))
+
+    def test_a_failed_copy_closes_the_doorway_and_says_why(self) -> None:
+        with self._live("copy") as run:
+            session = run.session
+            for _ in range(6):
+                session.frame(Player(z=3.0, side=0), 1.0)
+            self.assertEqual(session.peer_states["vespera"], "SEALED_FALLBACK")
+            self.assertIn("HRESULT 0x887A0005", run.err.getvalue())
+            self.assertEqual(session.last_metrics["depth_transport"], "shared", "the other world goes on")
+
+    def test_the_gpu_gates_of_the_verifier(self) -> None:
+        relay = verify.load_relay()
+        real_session = relay.Session
+
+        @contextlib.contextmanager
+        def runner(fault: str = "") -> Any:
+            with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
+                os.environ, {"RELAY_TEST_SHARED_DIR": folder, "RELAY_TEST_GPU_FAULT": fault}
+            ):
+                def session(**kwargs: Any) -> Any:
+                    for world in kwargs["adapters"]:
+                        world["command"] = self.command if world["id"] == "vespera" else doubles._command(world["id"], Path(folder))
+                    if kwargs["transport"] == "gpu":
+                        kwargs.update(
+                            platform_name="windows", gpu_ring_factory=lambda *size: doubles.FileD3D12Ring(Path(folder), *size),
+                            host_gl_ring_factory=lambda: doubles.Win32GLSharedRing(
+                                doubles.FileGL(Path(folder)), close_fn=lambda _handle: None
+                            ),
+                        )
+                    return real_session(**kwargs)
+
+                args = SimpleNamespace(out_dir=Path(folder) / "out", godot=_find_godot() or "", resolutions=["320x180"], soak_frames=20)
+                with mock.patch.object(relay, "Session", session):
+                    yield verify.Runner(args, verify.MANIFEST, Path(folder), relay, True)
+
+        with runner() as gates:
+            self.assertRegex(gates.gpu_round_trip("lune")["summary"], r"PASS 78 paired frames.*'vespera': \{'shared': \d+\}")
+            result = gates.parity()
+            self.assertTrue(result["passed"], result)
+        if _find_godot() and doubles._vulkan():
+            fewer = functools.partial(check_shared_depth, frames=14)
+            with runner() as gates, mock.patch.object(verify, "check_shared_depth", fewer), doubles.PATIENT:
+                result = gates.late_or_torn()
+                self.assertTrue(result["passed"], result)
+                self.assertIn("judged_frames=4", result["summary"])
+                # The worlds are real processes here, which the double of the video memory counter does not know.
+                every_process = lambda: {int(pid): 50 << 20 for pid in os.listdir("/proc") if pid.isdigit()}
+                with fake_process_metrics(verify_phase2), mock.patch.object(common, "dedicated_vram_by_pid", every_process):
+                    result = gates.soak()
+                self.assertTrue(result["passed"], result)
+                self.assertIn("readbacks=0", result["summary"])
+        for fault, reason in (("color", "refused for a test"), ("depth", "No shared depth plane in vespera"), ("copy", "0x887A0005")):
+            with self.subTest(fault), runner(fault) as gates, self.assertRaisesRegex(Exception, reason):
+                gates.gpu_round_trip("lune")
 
 
 class VerifierTests(unittest.TestCase):
@@ -186,7 +354,7 @@ class VerifierTests(unittest.TestCase):
     def test_reports_do_not_name_the_user(self) -> None:
         home = str(Path.home())
         report = {
-            "provenance": "[HW: X]", "passed": False, "git": {"commit": "abc", "dirty": False},
+            "provenance": "[HW: X]", "complete": True, "git": {"commit": "abc", "dirty": False},
             "unity": {"engine": "unity", "engine_version": "6000.7.1f1"}, "build": {"source": "12345"},
             "gates": [{"name": "A", "passed": False, "summary": f"no file {home}{os.sep}x"}],
         }
@@ -202,8 +370,8 @@ class VerifierTests(unittest.TestCase):
 
     def test_accepts_only_the_player_of_these_sources(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            project = Path(folder) / "unity"
-            shutil.copytree(_UNITY, project, ignore=shutil.ignore_patterns("build", "Library"))
+            project = Path(folder) / "adapters" / "unity"
+            _copy_sources(project)
             build = project / "build"
 
             def refused(reason: str) -> None:
@@ -221,7 +389,8 @@ class VerifierTests(unittest.TestCase):
             text = source.read_bytes().replace(b"\r\n", b"\n")
             source.write_bytes(text.replace(b"\n", b"\r\n"))  # Another checkout of the same commit.
             self.assertEqual(verify.read_build(project), stamp)
-            for changed in ("Assets/Relay/Core/Session.cs", "Packages/manifest.json", "build_win64.ps1"):
+            plugin = "native/relay_unity_interop.cpp"
+            for changed in ("Assets/Relay/Core/Session.cs", "Packages/manifest.json", "build_win64.ps1", plugin, _HEADER):
                 path = project / changed
                 before = path.read_bytes()
                 path.write_bytes(before + b" ")
@@ -248,6 +417,62 @@ class VerifierTests(unittest.TestCase):
             stats = verify.frame_stats(path)
         self.assertEqual((stats["frames"], stats["frame"]["p99"], stats["vespera_readback"]["p50"]), (10, 5.0, 1.0))
 
+    def test_bench_frames_over_tcp_are_no_gpu_result(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bench_frames.csv"
+            for received in (0, 4):
+                with path.open("w", newline="", encoding="utf-8") as file:
+                    writer = csv.writer(file)
+                    writer.writerow(["is_warmup", "e2e_frame_ms", "vespera_render_ms", "bytes_rx_total", "notes"])
+                    writer.writerows([[1, 9, 9, 99, "present=gpu"], [0, 5, 2, 0, "present=gpu"], [0, 5, 2, received, "present=gpu"]])
+                if received:
+                    with self.assertRaisesRegex(ValueError, "not shared on the GPU"):
+                        verify.frame_stats(path, "gpu")
+                else:
+                    self.assertEqual(verify.frame_stats(path, "gpu")["frames"], 2)
+
+    def test_a_player_without_the_plugin_is_never_a_full_pass(self) -> None:
+        def run(build: dict[str, Any], failing: str = "") -> tuple[int, str, str]:
+            done: list[str] = []
+
+            def gate(name: str) -> Any:
+                def call(*_args: Any) -> dict[str, Any]:
+                    if name == failing:
+                        raise RuntimeError("broken")
+                    done.append(name)
+                    return {"summary": "fine"}
+
+                return call
+
+            names = ("conformance", "round_trip", "frame_times", "gpu_round_trip", "parity", "late_or_torn", "soak")
+            shown = io.StringIO()
+            with (
+                tempfile.TemporaryDirectory() as folder,
+                mock.patch.multiple(verify.Runner, **{name: gate(name) for name in names}),
+                mock.patch.object(verify, "read_build", return_value=build),
+                mock.patch.object(verify.sys, "platform", "win32"),
+                mock.patch.object(verify, "quick_edit_off", contextlib.nullcontext),
+                mock.patch.object(verify, "load_relay"),
+                contextlib.redirect_stdout(shown),
+            ):
+                code = verify.main(["--out-dir", folder])
+                report = (Path(folder) / "report.md").read_text(encoding="utf-8")
+            self.assertEqual("soak" in done, bool(build.get("gpu_plugin")) and failing != "soak")
+            return code, shown.getvalue().splitlines()[-1], report
+
+        code, last, report = run({"gpu_plugin": False})
+        self.assertEqual(code, 0)
+        self.assertRegex(last, "^OVERALL: CPU ONLY, the GPU path was not checked")
+        self.assertIn("**Overall: CPU ONLY", report)
+        self.assertEqual(report.count("| NOT RUN |"), 6)
+        code, last, report = run({"gpu_plugin": True})
+        self.assertEqual((code, "NOT RUN" in report), (0, False))
+        self.assertRegex(last, "^OVERALL: PASS")
+        for build, failing in (({"gpu_plugin": True}, "soak"), ({}, "round_trip")):
+            code, last, report = run(build, failing)
+            self.assertEqual(code, 1)
+            self.assertRegex(last, "^OVERALL: FAIL")
+
     @unittest.skipIf(sys.platform == "win32", "says something else on Windows")
     def test_refuses_to_run_without_windows(self) -> None:
         self.assertEqual(verify.main([]), 2)
@@ -263,7 +488,7 @@ class PowerShellTests(unittest.TestCase):
         return run.stdout
 
     def test_scripts_parse(self) -> None:
-        for name in ("run-local-windows.ps1", "adapters/unity/build_win64.ps1"):
+        for name in ("run-local-windows.ps1", "adapters/unity/build_win64.ps1", "adapters/unity/native/build_plugin.ps1"):
             (_ROOT / name).read_bytes().decode("ascii")  # Windows PowerShell 5.1 misreads UTF-8 without a BOM.
             out = self._run(
                 "$e = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile("
@@ -278,8 +503,8 @@ class PowerShellTests(unittest.TestCase):
 
     def test_source_hash_is_the_one_of_the_verifier(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            project = Path(folder) / "a b" / "unity"
-            shutil.copytree(_UNITY, project, ignore=shutil.ignore_patterns("build", "Library"))
+            project = Path(folder) / "a b" / "adapters" / "unity"
+            _copy_sources(project)
             (project / "Assets" / "Generated.unity").touch()
             (project / "Assets" / "crlf.txt").write_bytes(b"\xff\r\n\r\x80\n")
             out = self._run(f"{self._function('Get-SourceHash')}\n$ProjectDir = '{project}'\nGet-SourceHash")

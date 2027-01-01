@@ -2,8 +2,14 @@
 
 Run it through ``.\\run-local-windows.bat -VerifyUnity`` after ``-BuildUnity``. It runs every conformance check
 on the built player, then round trips with Sol and with Lune with occlusion and exit clipping, and then measures
-frame times with the GPU compositor, because the CPU one takes most of a frame and hides everything else. Nothing in
-the reports identifies the computer's user.
+frame times with the GPU compositor, because the CPU one takes most of a frame and hides everything else.
+
+If the player was built with the GPU plugin, the same follows with ``--transport gpu``, where both worlds must share
+colour and depth in every frame. So do a comparison with the pictures of the CPU path, a search for late and torn
+frames under a moving camera, and a soak of handles, memory and video memory. Sol needs its own extension for this
+(``-BuildGdext``). Without the plugin these gates do not run, and the result says so.
+
+Nothing in the reports identifies the computer's user.
 
 ``--rehearse MANIFEST`` runs the same steps on any system with another adapter in Vespera's place. That tests this
 program, and is no evidence about Unity.
@@ -15,6 +21,7 @@ import argparse
 import contextlib
 import csv
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -24,15 +31,25 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from relay.console import allow_any_text
-from tools._verify_common import git_label, git_state, percentile, quick_edit_off
+from relay.session.handshake import join_variants
+from tools._phase3_checks import SIM_TIME_S, check_shared_depth, picture
+from tools._verify_common import (
+    git_label, git_state, open_window, parity_poses, percentile, present_step, quick_edit_off, require_peers_active,
+    run_soak, soak_markdown,
+)
+from tools.analytic_depth import PILLAR_VARIANT
 from tools.relay_conformance import _print_table, asked_but_not_run, run_conformance
+from tools.verify_phase2_step2b_win32 import _default_gdext_dll
+from tools.verify_phase3_win32 import _require_shared_depth, player_at_doorway
 
 PROJECT = REPO_ROOT / "adapters" / "unity"
 MANIFEST = PROJECT / "adapter.json"
@@ -40,6 +57,11 @@ PAIRS = {"sol": ("sun", "Sol"), "lune": ("moon", "Lune")}
 ROUND_TRIP = ["--protocol", "v1.0", "--occlusion", "--exit-clip"]
 SOFTWARE_RENDERERS = ("llvmpipe", "swiftshader", "basic render", "softpipe", "warp", "gdi generic")
 RUN_TIMEOUT_S = 600
+SIZE = (640, 360)
+BUILD_GDEXT = "Build Sol's extension with .\\run-local-windows.bat -BuildGdext"
+
+
+Gate = tuple[str, Callable[[], dict[str, Any]]]
 
 
 def without_names(text: str) -> str:
@@ -51,11 +73,13 @@ def without_names(text: str) -> str:
 def source_hash(project: Path) -> str:
     """A hash of everything that goes into the player, the same as Get-SourceHash of build_win64.ps1."""
     files = {"build_win64.ps1", "Packages/manifest.json", "ProjectSettings/ProjectVersion.txt"}
+    files.add("../../sdk/adapter_template/relay_interop.h")  # The plugin includes it.
     files |= {
         path.relative_to(project).as_posix()
         for path in (project / "Assets").rglob("*")
         if path.is_file() and not path.name.startswith("Generated.unity")
     }
+    files |= {f"native/{path.name}" for path in (project / "native").iterdir() if path.is_file()}
     lines = ""
     for name in sorted(files):
         content = (project / name).read_bytes().replace(b"\r\n", b"\n")
@@ -98,8 +122,11 @@ def read_meta(out_dir: Path) -> dict[str, dict[str, Any]]:
     return found
 
 
-def frame_stats(path: Path) -> dict[str, Any]:
-    """Percentiles in milliseconds over the measured rows of a bench_frames.csv made with the GPU compositor."""
+def frame_stats(path: Path, transport: str = "cpu") -> dict[str, Any]:
+    """Percentiles in milliseconds over the measured rows of a bench_frames.csv made with the GPU compositor.
+
+    On the GPU transport no picture and no depth may have come over the socket.
+    """
     with path.open(encoding="utf-8-sig", newline="") as file:
         rows = [row for row in csv.DictReader(file) if row["is_warmup"] == "0"]
     if not rows:
@@ -107,6 +134,8 @@ def frame_stats(path: Path) -> dict[str, Any]:
     # Only the GPU compositor can present from the GPU.
     if any("present=gpu" not in row["notes"].split(";") for row in rows):
         raise ValueError(f"{path.name} was not measured with the GPU compositor")
+    if transport == "gpu" and any(int(row["bytes_rx_total"]) for row in rows):
+        raise ValueError(f"{path.name} has frames whose picture or depth was not shared on the GPU")
     wanted = {
         "frame": "e2e_frame_ms", "vespera_render": "vespera_render_ms", "vespera_readback": "vespera_readback_ms",
     }
@@ -118,9 +147,11 @@ def frame_stats(path: Path) -> dict[str, Any]:
 
 
 class Runner:
-    def __init__(self, args: argparse.Namespace, manifest: Path, graphs: Path) -> None:
+    """The gates. ``relay`` is relay.py as a module, and ``gpu`` whether the player has the plugin."""
+
+    def __init__(self, args: argparse.Namespace, manifest: Path, graphs: Path, relay: Any, gpu: bool) -> None:
         self.args, self.manifest, self.out = args, manifest, args.out_dir
-        self.graphs = graphs
+        self.graphs, self.relay, self.gpu = graphs, relay, gpu
 
     def graph(self, pair: str) -> Path:
         """The pair's graph; a rehearsal needs a copy that names the other adapter."""
@@ -133,7 +164,7 @@ class Runner:
         target.write_text(json.dumps(graph), encoding="utf-8")
         return target
 
-    def relay(self, pair: str, folder: str, *options: str) -> str:
+    def run_relay(self, pair: str, folder: str, *options: str) -> str:
         command = [
             sys.executable, str(REPO_ROOT / "relay.py"), "--config", str(self.graph(pair)), *ROUND_TRIP, *options,
             "--godot", self.args.godot, "--out-dir", str(self.out / folder),
@@ -157,16 +188,17 @@ class Runner:
         print(without_names(table.getvalue()), end="", flush=True)
         checks = report["checks"]
         bad = [name for name, entry in checks.items() if not entry["passed"]]
-        open_ones = report["unverified"] + asked_but_not_run(report, all_checks=True)
+        # With the plugin shared depth must have been checked too.
+        open_ones = report["unverified"] + asked_but_not_run(report, all_checks=not self.gpu)
         if bad or open_ones:
-            detail = "; ".join(f"{name}: {checks[name]['detail']}" for name in bad)
+            detail = "; ".join(f"{name}: {checks[name]['detail']}" for name in [*bad, *open_ones])
             raise RuntimeError(f"failed: {detail or 'none'}; not verified: {', '.join(open_ones) or 'none'}")
         idle = report["not_run"]  # Shared depth, which needs a GPU path.
         summary = f"{len(set(checks) - set(idle))} checks passed and verified"
         return {"summary": summary + (f"; not run: {', '.join(idle)}" if idle else "")}
 
     def round_trip(self, pair: str) -> dict[str, Any]:
-        lines = self.relay(pair, f"check_{pair}", "--check").splitlines()
+        lines = self.run_relay(pair, f"check_{pair}", "--check").splitlines()
         passed = next((line for line in lines if line.startswith("PASS")), "")
         # Both must name Vespera, or the run passed without the feature.
         used = [line for line in lines if line.startswith(("Foreground occlusion", "Exit clipping"))]
@@ -174,35 +206,179 @@ class Runner:
             raise RuntimeError(f"occlusion or exit clipping was not used in vespera: {' / '.join(lines[-4:])}")
         return {"summary": "; ".join([passed, *used])}
 
-    def frame_times(self) -> dict[str, Any]:
+    def frame_times(self, transport: str) -> dict[str, Any]:
         per_part = max(1, self.args.bench_frames // 3)
         results = {}
         window = ""
         for size in self.args.resolutions:
             width, height = size.split("x")
-            folder = f"bench_{size}"
+            folder = f"bench_{transport}_{size}"
             (self.out / folder / "bench_frames.csv").unlink(missing_ok=True)  # Never read an earlier run.
-            output = self.relay(
-                "sol", folder, "--compositor", "gpu", "--present", "gpu", "--bench", "--uncapped", "--runs", "1",
-                "--warmup", "50", "--frames-per-segment", str(per_part), "--width", width, "--height", height,
+            output = self.run_relay(
+                "sol", folder, "--transport", transport, "--compositor", "gpu", "--present", "gpu", "--bench",
+                "--uncapped", "--runs", "1", "--warmup", "50", "--frames-per-segment", str(per_part),
+                "--width", width, "--height", height,
             )
-            results[size] = frame_stats(self.out / folder / "bench_frames.csv")
+            results[size] = frame_stats(self.out / folder / "bench_frames.csv", transport)
             shown = "[relay] Presenting from the GPU: "
             window = next(line.removeprefix(shown) for line in output.splitlines() if line.startswith(shown))
         parts = [
             f"{size}: frame p50 {s['frame']['p50']} ms, p99 {s['frame']['p99']} ms" for size, s in results.items()
         ]
         return {
-            "summary": "; ".join(["GPU compositor", *parts]), "compositor": "gpu", "window": window,
-            "resolutions": results,
+            "summary": "; ".join(["GPU compositor", *parts]), "compositor": "gpu", "transport": transport,
+            "window": window, "resolutions": results,
         }
+
+    @contextlib.contextmanager
+    def session(
+        self, pair: str, folder: str, size: tuple[int, int] = SIZE, *, transport: str = "gpu", window: bool = False,
+        variant: str = "",
+    ) -> Iterator[Any]:
+        """A session with occlusion and exit clipping. On the GPU transport both worlds must share every frame."""
+        if pair == "sol" and sys.platform == "win32" and not _default_gdext_dll().is_file():
+            raise RuntimeError(f"Sol cannot share textures. {BUILD_GDEXT}")
+        graph = self.relay.load_pair(self.graph(pair))
+        graph["scene_variant"] = join_variants(graph["scene_variant"], variant)
+        said = io.StringIO()
+        try:
+            with (
+                contextlib.redirect_stderr(said),
+                open_window(self.relay) if window else contextlib.nullcontext() as presenter,
+            ):
+                session = self.relay.Session(
+                    width=size[0], height=size[1], out_dir=self.out / folder, telemetry=True, protocol="v1.0",
+                    transport=transport, compositor="gpu", request_depth=True, exit_clip=True, presenter=presenter,
+                    **graph,
+                )
+                try:
+                    session.launch(godot=self.args.godot)
+                    if presenter is not None:
+                        presenter.show()
+                    if transport == "gpu":
+                        _require_shared_depth(session, folder, {"request_depth": True})
+                    yield session
+                    require_peers_active(session, folder)
+                    if transport == "gpu":
+                        _require_shared_depth(session, folder, {"request_depth": True}, used=True)
+                finally:
+                    session.close()
+        except Exception as exc:
+            # The reasons that the worlds gave are in the host's messages and in what Vespera wrote about its engine.
+            notes = [line for line in said.getvalue().splitlines() if line.strip()][-4:]
+            vespera = read_meta(self.out / folder).get("vespera", {}).get("gpu_path", "unknown")
+            exc.args = (" / ".join([str(exc), *notes, f"GPU path of vespera: {vespera}"]),)
+            if pair == "sol":
+                exc.args = (f"{exc}. If Sol did not share its textures: {BUILD_GDEXT}",)
+            raise
+        finally:
+            (self.out / folder).mkdir(parents=True, exist_ok=True)
+            (self.out / folder / "errors.txt").write_text(without_names(said.getvalue()), encoding="utf-8")
+
+    def gpu_round_trip(self, pair: str) -> dict[str, Any]:
+        import pygame as pg
+
+        folder = f"gpu_check_{pair}"
+        pg.display.init()
+        pg.font.init()
+        said = io.StringIO()
+        try:
+            with self.session(pair, folder) as session, contextlib.redirect_stdout(said):
+                self.relay.check(session, out_dir=self.out / folder)
+                answers = {
+                    world: {how: n for (w, how), n in session.depth_answers.items() if w == world}
+                    for world in session.world_ids
+                }
+                received = session.last_metrics["bytes_rx_total"]
+        finally:
+            pg.display.quit()  # Nobody handles this window's events any more, so it would hang.
+        if received or any(set(how) != {"shared"} for how in answers.values()):
+            raise RuntimeError(f"not every frame was shared on the GPU: depth {answers}, {received} bytes over TCP")
+        passed = next(line for line in said.getvalue().splitlines() if line.startswith("PASS"))
+        return {"summary": f"{passed}; frames with shared colour and depth {answers}"}
+
+    def parity(self) -> dict[str, Any]:
+        """The same views on both transports. Lune draws them with the same renderer on both, and so does Vespera."""
+        import pygame as pg
+
+        from tests.diff_frames import compare_arrays
+
+        shots: dict[str, dict[str, Any]] = {}
+        for transport in ("cpu", "gpu"):
+            folder = f"parity_{transport}"
+            with self.session("lune", folder, transport=transport) as session:
+                player = player_at_doorway(session)
+                poses = [*parity_poses(player), ("vespera_room", player(z=3.0, yaw=2.6, side=1))]
+                for _ in range(2):
+                    session.frame(poses[0][1], 0.5)
+                shots[transport] = {}
+                for name, pose in poses:
+                    shown = session.frame(pose, 1.0)
+                    pg.image.save(shown, str(self.out / folder / f"{name}.png"))
+                    shots[transport][name] = picture(shown)
+        diffs = {name: compare_arrays(want, shots["gpu"][name]) for name, want in shots["cpu"].items()}
+        bad = [name for name, diff in diffs.items() if not diff["passed"]]
+        return {
+            "passed": not bad,
+            "summary": (
+                (f"different in {', '.join(bad)}; " if bad else "")
+                + f"{len(diffs)} views, worst mean difference {max(d['mae'] for d in diffs.values()):.3f} of 255, "
+                f"worst p99 {max(d['p99'] for d in diffs.values()):.3f}"
+            ),
+        }
+
+    def late_or_torn(self) -> dict[str, Any]:
+        problems, parts = [], []
+        for size in self.args.resolutions:
+            width, height = map(int, size.split("x"))
+            with self.session("sol", f"gpu_frames_{size}", (width, height), window=True, variant=PILLAR_VARIANT) as session:
+                found, metrics = check_shared_depth(
+                    session, step=lambda p, i, session=session: present_step(session, p, SIM_TIME_S, i)
+                )
+            problems += [f"{size}: {problem}" for problem in found]
+            parts.append(f"{size}: " + ", ".join(f"{k}={v:.4g}" for k, v in metrics.items()))
+        return {"passed": not problems, "summary": "; ".join([*problems[:3], *parts])}
+
+    def soak(self) -> dict[str, Any]:
+        with self.session("sol", "gpu_soak", window=True) as session:
+            return run_soak(
+                session, player_at_doorway(session), spec_id="gpu_soak", name="GPU soak", frames=self.args.soak_frames
+            )
+
+    def gates(self) -> tuple[list[Gate], list[Gate]]:
+        """The gates of the CPU path, and those that need the plugin."""
+        cpu = [("Conformance, all checks", self.conformance)]
+        gpu = []
+        for pair, (_world, name) in PAIRS.items():
+            title = f"Round trip with {name}, occlusion and exit clipping"
+            cpu.append((title, lambda pair=pair: self.round_trip(pair)))
+            gpu.append((f"GPU path: {title}", lambda pair=pair: self.gpu_round_trip(pair)))
+        cpu.append(("Frame times with Sol", lambda: self.frame_times("cpu")))
+        gpu += [
+            ("GPU path: same pictures as the CPU path", self.parity),
+            ("GPU path: no late or torn frames, shared depth right", self.late_or_torn),
+            (f"GPU path: {self.args.soak_frames} frames without leaks", self.soak),
+            ("GPU path: Frame times with Sol", lambda: self.frame_times("gpu")),
+        ]
+        return cpu, gpu
+
+
+def overall(report: dict[str, Any]) -> str:
+    """CPU ONLY means that the CPU path passed, and that nothing is known about the GPU path."""
+    if not report["complete"] or not all(gate["passed"] for gate in report["gates"] if not gate.get("not_run")):
+        return "FAIL"
+    return "CPU ONLY, the GPU path was not checked" if any(gate.get("not_run") for gate in report["gates"]) else "PASS"
+
+
+def status(gate: dict[str, Any]) -> str:
+    return "NOT RUN" if gate.get("not_run") else "PASS" if gate["passed"] else "FAIL"
 
 
 def markdown(report: dict[str, Any]) -> str:
     unity, build = report["unity"], report["build"]
     lines = [
         f"# Relay Unity verification {report['provenance']}", "",
-        f"**Overall: {'PASS' if report['passed'] else 'FAIL'}**", "",
+        f"**Overall: {overall(report)}**", "",
         f"- Commit: {git_label(report['git'])}",
         f"- Build: {build.get('built_with', 'unknown')}; sources {build.get('source', 'unknown')[:12]}",
         f"- Engine: {unity.get('engine', 'unknown')} {unity.get('engine_version', '')}".rstrip(),
@@ -210,17 +386,18 @@ def markdown(report: dict[str, Any]) -> str:
         f"- Renderer: {unity.get('video_adapter_name', 'unknown')}",
         f"- Colour space {unity.get('color_space', 'unknown')}, batch mode {unity.get('batch_mode', 'unknown')}, "
         f"threading {unity.get('graphics_jobs', 'unknown')}, readback {unity.get('readback', 'unknown')}",
-        "- Transport: CPU (RGB8 over TCP), depth over TCP", "",
+        f"- GPU plugin: {'built in' if build.get('gpu_plugin') else 'not built in'}; GPU path {unity.get('gpu_path', 'unknown')}",
+        "- Transport: CPU (RGB8 and depth over TCP), except in the gates of the GPU path", "",
         "| Gate | Result | Detail |", "| :--- | :--- | :--- |",
     ]
     for gate in report["gates"]:
         detail = gate["summary"].replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| {gate['name']} | {'PASS' if gate['passed'] else 'FAIL'} | {detail} |")
+        lines.append(f"| {gate['name']} | {status(gate)} | {detail} |")
     for gate in report["gates"]:
         if not gate.get("resolutions"):
             continue
         lines += [
-            "", "## Frame times with Sol (ms, information only)", "",
+            "", f"## Frame times with Sol, {gate['transport'].upper()} transport (ms, information only)", "",
             f"Host: GPU compositor, {gate['window']}. `frame` ends when the picture is in the window and the GPU is done.",
             "",
             "| Size | Frames | What | p50 | p95 | p99 |", "| :--- | ---: | :--- | ---: | ---: | ---: |",
@@ -231,12 +408,22 @@ def markdown(report: dict[str, Any]) -> str:
                     p = stats[name]
                     label = name.replace("_", " ")
                     lines.append(f"| {size} | {stats['frames']} | {label} | {p['p50']} | {p['p95']} | {p['p99']} |")
-    return "\n".join(lines) + "\n"
+    lines += ["", *soak_markdown(report["gates"])]
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def write_reports(out_dir: Path, report: dict[str, Any]) -> None:
     (out_dir / "report.json").write_text(without_names(json.dumps(report, indent=2)) + "\n", encoding="utf-8")
     (out_dir / "report.md").write_text(without_names(markdown(report)), encoding="utf-8")
+
+
+def load_relay() -> Any:
+    """relay.py as a module. The package ``relay`` has the same name."""
+    spec = importlib.util.spec_from_file_location("relay_root_cli", REPO_ROOT / "relay.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -246,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=Path(tempfile.gettempdir()) / "relay-unity")
     parser.add_argument("--resolutions", default="640x360,1920x1080", help="Comma-separated WxH for the frame times")
     parser.add_argument("--bench-frames", type=int, default=300, help="Measured frames per resolution")
+    parser.add_argument("--soak-frames", type=int, default=3000, help="Frames of the GPU path's soak")
     parser.add_argument("--rehearse", type=Path, metavar="MANIFEST", help="Test this program with another adapter")
     args = parser.parse_args(argv)
     build: dict[str, Any] = {}
@@ -269,17 +457,16 @@ def main(argv: list[str] | None = None) -> int:
         old.unlink()
 
     report: dict[str, Any] = {
-        "provenance": "", "git": git_state(REPO_ROOT), "passed": False, "build": build, "unity": {}, "gates": [],
+        "provenance": "", "git": git_state(REPO_ROOT), "complete": False, "build": build, "unity": {}, "gates": [],
     }
     print(f"Commit: {git_label(report['git'])}", flush=True)
+    has_plugin = bool(build.get("gpu_plugin"))
     with quick_edit_off(), tempfile.TemporaryDirectory() as graphs:
-        runner = Runner(args, (args.rehearse or MANIFEST).resolve(), Path(graphs))
-        gates = [("Conformance, all checks", runner.conformance)]
-        for pair, (_world, name) in PAIRS.items():
-            gates.append(
-                (f"Round trip with {name}, occlusion and exit clipping", lambda pair=pair: runner.round_trip(pair))
-            )
-        gates.append(("Frame times with Sol", runner.frame_times))
+        runner = Runner(args, (args.rehearse or MANIFEST).resolve(), Path(graphs), load_relay(), has_plugin)
+        gates, gpu_gates = runner.gates()
+        skipped = [] if has_plugin else [name for name, _gate in gpu_gates]
+        if has_plugin:
+            gates += gpu_gates
         try:
             for name, gate in gates:
                 start = time.perf_counter()
@@ -288,9 +475,14 @@ def main(argv: list[str] | None = None) -> int:
                     result = {"passed": True, **gate()}
                 except Exception as exc:  # One failed gate must not hide the results of the others.
                     result = {"passed": False, "summary": f"{type(exc).__name__}: {exc}"}
-                result = {"name": name, **result, "seconds": round(time.perf_counter() - start, 1)}
+                result = {**result, "name": name, "seconds": round(time.perf_counter() - start, 1)}
                 report["gates"].append(result)
-                print(without_names(f"[{'PASS' if result['passed'] else 'FAIL'}] {name}: {result['summary']}"), flush=True)
+                print(without_names(f"[{status(result)}] {name}: {result['summary']}"), flush=True)
+            for name in skipped:
+                why = "the player was built without the GPU plugin; -BuildUnity says why"
+                report["gates"].append({"name": name, "passed": False, "not_run": True, "summary": why})
+                print(f"[NOT RUN] {name}: {why}", flush=True)
+            report["complete"] = True
         finally:
             # Ctrl+C leaves a report too; it cannot pass without all gates.
             meta = read_meta(args.out_dir)
@@ -301,11 +493,11 @@ def main(argv: list[str] | None = None) -> int:
             }
             report["renderers"] = names
             report["provenance"] = "[REHEARSAL without Unity]" if args.rehearse else renderer_label(names)
-            report["passed"] = len(report["gates"]) == len(gates) and all(g["passed"] for g in report["gates"])
+            report["overall"] = overall(report)
             write_reports(args.out_dir, report)
     print(without_names(f"Reports: {args.out_dir / 'report.md'} and report.json in the same folder"))
-    print(f"OVERALL: {'PASS' if report['passed'] else 'FAIL'} {report['provenance']}")
-    return 0 if report["passed"] else 1
+    print(f"OVERALL: {report['overall']} {report['provenance']}")
+    return 1 if report["overall"] == "FAIL" else 0
 
 
 if __name__ == "__main__":

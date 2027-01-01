@@ -227,9 +227,10 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
     "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode", "-logFile", "-"]
   },
   "capabilities": {
-    "transports": ["cpu_rgb8_tcp"],
-    "sync_kinds": [],
+    "transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],
+    "sync_kinds": ["d3d12_fence"],
     "depth_plane": true,
+    "depth_shared": true,
     "depth_formats": ["R32_SFLOAT"],
     "oblique_clip": ["matrix"],
     "origin": "bottom_left",
@@ -242,6 +243,7 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 
 - **Required top-level fields:** `id` (unique string matching `hello.adapter_id`), `title` (HUD display string), `platforms` (at least one of `["windows", "linux"]`; unknown names are ignored), `command` (map containing command arrays for every OS listed in `platforms`; MUST NOT pass auth tokens in `argv` for `v0.2+`), and `capabilities` (composable trait object whose `platforms` MUST match top-level `platforms`).
 - **The Unity adapter *(ADR-028)*:** `adapters/unity/Assets/Relay/Core` MUST NOT use `UnityEngine`: `tests/test_phase4a_unity.py` runs it without Unity on both CI systems. A change to a colour, matrix or depth formula in a shader MUST also be made in `tests/unity_headless/SoftwareRenderer.cs`. Results of that renderer MUST NOT be reported as results of Unity. The player MUST check colours and depth with `SelfTest` before it connects, and `AsyncGPUReadback` MUST be given the `GraphicsFormat` of the target, never a `TextureFormat`. `-VerifyUnity` MUST refuse a player whose `build/build.json` does not match the sources, and MUST measure frame times with the GPU compositor: the CPU one takes most of a frame and hides the engine.
+- **The Unity adapter's GPU path *(ADR-029; built, not run on hardware)*:** `native/relay_unity_interop.cpp` MUST NOT need Unity's headers, MUST link the static CRT, and MUST NOT go into git as a binary. Everything that uses the immediate context MUST run inside the plugin event. For each frame that is `Wait(release value)`, `CopyResource` of the colour and, if asked, of the metres, one `Signal`, `Flush`. `frame_resp` MUST NOT go out before the event has run, and an event that runs after the wait has ended MUST do nothing. A fence value MUST be taken before the copy and never again, also if the copy fails. The player MUST offer `gpu_win32_nt`, `d3d12_fence` and `depth_shared` only after a probe event has run, and MUST name the reason otherwise. A failed copy MUST be answered with `error` `2003` and its `frame_id`. C# and plugin share the structures of `relay_interop.h`; a change to a function MUST raise the version in both. `-VerifyUnity` MUST NOT report `PASS` if the GPU gates did not run.
 - **Optional `conformance` field *(ADR-025)*:** `checks`, `platforms` (where CI can run it), `requires_file` (per platform; while it is missing the adapter counts as not built) and `requires_program` (must be on the `PATH`). Read by `tools/check_adapters.py` only, never at run time.
 - **Discovery *(ADR-025)*:** A graph names a world by `adapter_id` (default `world_id`). The manifest is looked up in `adapters/*/adapter.json` next to the graph file, then in the host's folder, then in an `adapters.json` of either. `manifest_path` overrides that. Two drop-in adapters with one `id` in the same place MUST be refused. `{name}` placeholders other than `{python}`, `{adapter_dir}` and `{root}` come from `--var`.
 - **Optional GPU launch fields:** `gpu_args` (per-platform map of extra CLI args inserted before `"--"` when present, else appended, for `v0.2+` sessions with `--transport gpu|auto`) and `gpu_requires_file` (per-platform map of prerequisite file paths, relative to repo root or using `{root}`/`{adapter_dir}`; when missing on disk, `gpu_args` are skipped cleanly). Both can use the placeholders of `command`. Allows adapters to select GPU rendering backends without host-side engine branches (`INV-02`).

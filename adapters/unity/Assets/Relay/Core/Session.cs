@@ -57,6 +57,12 @@ namespace Relay
         public bool Active, SkipRender, WantDepth, HasClip;
         public readonly double[] Clip = new double[4];
 
+        /// <summary>The textures that the host wants written. Slot is -1 if it names none.</summary>
+        public string Surface, DepthSurface;
+        public int Slot;
+        /// <summary>Set by the session: this plane is copied on the GPU, so it is not read back.</summary>
+        public bool ShareColor, ShareDepth;
+
         /// <summary>Optional fields hold for one request only.</summary>
         public void Clear()
         {
@@ -64,15 +70,17 @@ namespace Relay
             Time = X = Z = Yaw = Pitch = 0;
             Y = 1.6;
             FovVerticalDeg = 60;
-            Active = SkipRender = WantDepth = HasClip = false;
+            Active = SkipRender = WantDepth = HasClip = ShareColor = ShareDepth = false;
+            Surface = DepthSurface = null;
+            Slot = -1;
         }
     }
 
     /// <summary>A picture that the renderer made, reused for every frame.</summary>
     public sealed class Picture
     {
-        public byte[] Planes = new byte[0];  // RGB8, then R32_SFLOAT if asked for.
-        public int ColorBytes, DepthBytes;
+        public byte[] Planes = new byte[0];  // RGB8, then R32_SFLOAT.
+        public int ColorBytes, DepthBytes;   // 0 for a plane that nobody asked for, or that is copied on the GPU.
         public double NearM, FarM;           // What the camera really used.
         public long RenderMicros, ReadbackMicros;
     }
@@ -85,6 +93,7 @@ namespace Relay
         string[] Platforms { get; }
         /// <summary>The number of pictures that the engine itself has drawn, wanted or not.</summary>
         long FramesDrawn { get; }
+        IGpuPath Gpu { get; }
         void SetRange(double near, double far);
         void Draw(FrameRequest request, Vespera world, Picture picture);
     }
@@ -103,14 +112,21 @@ namespace Relay
         readonly FrameRequest request = new FrameRequest();
         readonly Picture picture = new Picture();
         readonly Stopwatch clock = Stopwatch.StartNew();
-        string type = "", surfaceId = "";
+        string type = "";
         double nearM = 0.025, farM = 200;
         bool accepted;
 
+        // The rings that are open, or null, and their fence.
+        string colorRing, depthRing;
+        readonly ulong[] released = new ulong[SharedSurface.MaxSlots];
+        ulong lastRelease, lastSignal;
+
         // Fields of messages other than frame_req.
-        ulong sequence;
-        bool isAccepted;
-        string detail;
+        ulong sequence, releaseValue;
+        bool isAccepted, isDepthPlane;
+        string detail, ringOfDepth;
+        int releasedSlot;
+        SharedSurface surface;
 
         public int ExitCode { get; private set; }
 
@@ -152,9 +168,15 @@ namespace Relay
                                 .Key("seq").Value(sequence).Key("monotonic_ms").Value(clock.ElapsedMilliseconds).End('}'));
                             break;
                         case "surface_init":
-                            connection.Send(json.Clear().Begin('{').Key("type").Value("surface_ack")
-                                .Key("surface_id").Value(surfaceId).Key("ok").Value(false)
-                                .Key("error").Value("This adapter sends its pictures inline").End('}'));
+                            OpenRing();
+                            break;
+                        case "slot_release":
+                            if (request.Surface != colorRing || releasedSlot < 0 || releasedSlot >= released.Length) break;
+                            released[releasedSlot] = Math.Max(released[releasedSlot], releaseValue);
+                            lastRelease = Math.Max(lastRelease, releaseValue);
+                            break;
+                        case "surface_teardown":
+                            if (request.Surface != null) CloseRing(request.Surface);
                             break;
                         case "shutdown":
                             return End(ExitOk, "Shutdown: " + detail);
@@ -186,9 +208,76 @@ namespace Relay
             return false;
         }
 
+        void OpenRing()
+        {
+            string ring = request.Surface ?? "", problem = renderer.Gpu.Problem;
+            if (problem == null)
+            {
+                problem = renderer.Gpu.Open(ref surface, isDepthPlane);
+                if (problem == null && !isDepthPlane)
+                {
+                    colorRing = ring;
+                    depthRing = null;
+                    Array.Clear(released, 0, released.Length);
+                    lastRelease = lastSignal = 0;
+                }
+                else if (problem == null && ringOfDepth == colorRing) depthRing = ring;
+                else if (problem == null)
+                {
+                    problem = "The depth ring belongs to another colour ring";
+                    renderer.Gpu.Close(true);
+                }
+            }
+            string what = (isDepthPlane ? "depth " : "colour ") + surface.Width + "x" + surface.Height + " in " + surface.SlotCount + " slots";
+            log(problem == null ? "GPU path: opened " + what : "GPU path: refused " + what + ": " + problem);
+            json.Clear().Begin('{').Key("type").Value("surface_ack").Key("surface_id").Value(ring).Key("ok").Value(problem == null);
+            if (problem != null) json.Key("error").Value(problem);
+            connection.Send(json.End('}'));
+        }
+
+        void CloseRing(string ring)
+        {
+            if (ring != colorRing && ring != depthRing) return;
+            renderer.Gpu.Close(ring == depthRing);
+            log("GPU path: closed " + ring + (detail.Length > 0 ? ": " + detail : ""));
+            depthRing = null;
+            if (ring == colorRing) colorRing = null;
+        }
+
+        /// <summary>Copy the picture into the slot that the request names. Returns what went wrong, or null.</summary>
+        string Share()
+        {
+            if (colorRing == null || request.Surface != colorRing || request.Slot >= released.Length)
+                return "The request names slot " + request.Slot + " of a ring that is not open";
+            // Taken before the copy, so that no value is ever used twice.
+            lastSignal = GpuFrame.NextFenceValue(lastSignal, lastRelease);
+            var frame = new GpuFrame
+            {
+                FrameId = request.FrameId, WaitValue = released[request.Slot], SignalValue = lastSignal,
+                Slot = (uint)request.Slot, WriteDepth = request.ShareDepth ? 1u : 0,
+            };
+            return renderer.Gpu.Copy(ref frame);
+        }
+
         void Answer()
         {
             world.Advance(request.Time, request.X, request.Z, request.Active);
+            if (!request.SkipRender)
+            {
+                request.ShareColor = request.Slot >= 0;
+                request.ShareDepth = request.ShareColor && request.WantDepth && depthRing != null && request.DepthSurface == depthRing;
+                renderer.Draw(request, world, picture);
+                string problem = request.ShareColor ? Share() : null;
+                if (problem != null)
+                {
+                    // The host waits for a fence value that will not come. This makes it give up the GPU path, and with
+                    // it this world, whose doorway it then closes.
+                    log("GPU path: frame " + request.FrameId + " failed: " + problem);
+                    connection.Send(json.Clear().Begin('{').Key("type").Value("error").Key("code").Value(2003L).Key("fatal").Value(false)
+                        .Key("detail").Value(problem).Key("frame_id").Value(request.FrameId).End('}'));
+                    return;
+                }
+            }
             json.Clear().Begin('{').Key("type").Value("frame_resp").Key("frame_id").Value(request.FrameId)
                 .Key("status").Value("ok").Key("hud_kv").Begin('{').Key("score").Value((long)world.Score).End('}')
                 .Key("events").Begin('[').End(']');
@@ -197,16 +286,19 @@ namespace Relay
                 connection.Send(json.Key("inline_planes").Begin('[').End(']').End('}'));
                 return;
             }
-            renderer.Draw(request, world, picture);
+            if (request.ShareColor)
+                json.Key("transport").Value("gpu_win32_nt").Key("surface_id").Value(colorRing)
+                    .Key("surface_slot").Value((long)request.Slot).Key("fence_value").Value(lastSignal);
+            if (request.ShareDepth) json.Key("depth_surface_id").Value(depthRing);
             json.Key("telemetry").Begin('{').Key("render_us").Value(picture.RenderMicros)
                 .Key("readback_us").Value(picture.ReadbackMicros).Key("frames_drawn").Value(renderer.FramesDrawn).End('}')
                 .Key("inline_planes").Begin('[');
-            Plane("color", "RGB8", picture.ColorBytes);
-            if (request.WantDepth) Plane("depth", "R32_SFLOAT", picture.DepthBytes);
+            if (picture.ColorBytes > 0) Plane("color", "RGB8", picture.ColorBytes);
+            if (picture.DepthBytes > 0) Plane("depth", "R32_SFLOAT", picture.DepthBytes);
             json.End(']');
             if (request.WantDepth)
                 json.Key("projection").Begin('{').Key("near_m").Value(picture.NearM).Key("far_m").Value(picture.FarM).End('}');
-            connection.Send(json.End('}'), picture.Planes, picture.ColorBytes + (request.WantDepth ? picture.DepthBytes : 0));
+            connection.Send(json.End('}'), picture.Planes, picture.ColorBytes + picture.DepthBytes);
         }
 
         void Plane(string name, string format, int bytes)
@@ -235,10 +327,18 @@ namespace Relay
             using (Process self = Process.GetCurrentProcess()) json.Key("pid").Value((long)self.Id);
             json.Key("engine").Begin('{').Key("name").Value(renderer.EngineName)
                 .Key("version").Value(renderer.EngineVersion).End('}');
-            // The same as capabilities in adapter.json; a test compares them.
-            json.Key("capabilities").Begin('{')
-                .Key("transports").Strings("cpu_rgb8_tcp").Key("sync_kinds").Strings()
-                .Key("depth_plane").Value(true).Key("depth_formats").Strings("R32_SFLOAT")
+            string noGpu = renderer.Gpu.Problem;
+            log("GPU path: " + (noGpu == null ? "offered" : "not offered: " + noGpu));
+            if (noGpu == null) json.Key("adapter_luid").Value(renderer.Gpu.Luid);
+            // The same as capabilities in adapter.json, except for a GPU path that does not work here. A test compares them.
+            json.Key("capabilities").Begin('{');
+            if (noGpu == null)
+                json.Key("transports").Strings("gpu_win32_nt", "cpu_rgb8_tcp").Key("sync_kinds").Strings("d3d12_fence")
+                    .Key("depth_shared").Value(true);
+            else
+                json.Key("transports").Strings("cpu_rgb8_tcp").Key("sync_kinds").Strings()
+                    .Key("depth_shared").Value(false).Key("depth_shared_reason").Value(noGpu);
+            json.Key("depth_plane").Value(true).Key("depth_formats").Strings("R32_SFLOAT")
                 .Key("oblique_clip").Strings("matrix").Key("origin").Value("bottom_left")
                 .Key("colorspace").Value("srgb_encoded_unorm").Key("control_mode").Value("host_locomotion")
                 .Key("platforms").Strings(renderer.Platforms).End('}');
@@ -254,11 +354,16 @@ namespace Relay
             sequence = 0;
             isAccepted = false;
             detail = "";
+            releaseValue = 0;
+            releasedSlot = -1;
+            isDepthPlane = false;
+            ringOfDepth = null;
+            surface = default;
             message.BeginObject();
             while (message.NextKey())
             {
                 if (message.IsNull()) message.Skip();
-                else if (message.KeyIs("type")) type = message.ReadString("frame_req");
+                else if (message.KeyIs("type")) type = message.ReadString("frame_req", "slot_release");
                 else if (message.KeyIs("frame_id")) request.FrameId = message.ReadUlong();
                 else if (message.KeyIs("sim_time_s")) request.Time = message.ReadDouble();
                 else if (message.KeyIs("active")) request.Active = message.ReadBool();
@@ -269,8 +374,52 @@ namespace Relay
                 else if (message.KeyIs("seq")) sequence = message.ReadUlong();
                 else if (message.KeyIs("accepted")) isAccepted = message.ReadBool();
                 else if (message.KeyIs("projection")) ParseProjection(ref message);
-                else if (message.KeyIs("surface_id")) surfaceId = message.ReadString(surfaceId);
+                else if (message.KeyIs("surface_id")) request.Surface = message.ReadString(colorRing);
+                else if (message.KeyIs("surface_slot")) request.Slot = ReadSlot(ref message);
+                else if (message.KeyIs("depth_surface_id")) request.DepthSurface = message.ReadString(depthRing);
+                else if (message.KeyIs("slot")) releasedSlot = ReadSlot(ref message);
+                else if (message.KeyIs("release_fence_value")) releaseValue = message.ReadUlong();
+                else if (message.KeyIs("plane")) isDepthPlane = message.ReadString() == "depth";
+                else if (message.KeyIs("color_surface_id")) ringOfDepth = message.ReadString(colorRing);
+                else if (message.KeyIs("adapter_luid")) surface.SetLuid(message.ReadString());
+                else if (message.KeyIs("width")) surface.Width = (uint)message.ReadUlong();
+                else if (message.KeyIs("height")) surface.Height = (uint)message.ReadUlong();
+                else if (message.KeyIs("origin")) surface.BottomLeft = message.ReadString() == "bottom_left" ? 1u : 0;
+                else if (message.KeyIs("allocation_size_bytes")) surface.AllocationSizeBytes = message.ReadUlong();
+                else if (message.KeyIs("slots")) ParseSlots(ref message);
+                else if (message.KeyIs("sync")) ParseSync(ref message);
                 else if (message.KeyIs("detail") || message.KeyIs("reason")) detail = message.ReadString(detail);
+                else message.Skip();
+            }
+        }
+
+        static int ReadSlot(ref JsonReader message) { return (int)Math.Min(message.ReadUlong(), int.MaxValue); }
+
+        void ParseSlots(ref JsonReader message)
+        {
+            message.BeginArray();
+            while (message.NextItem())
+            {
+                SurfaceSlot slot = default;
+                message.BeginObject();
+                while (message.NextKey())
+                {
+                    if (message.KeyIs("slot")) slot.Slot = (uint)ReadSlot(ref message);
+                    else if (message.KeyIs("handle")) slot.Handle = SharedSurface.Hex(message.ReadString());
+                    else if (message.KeyIs("stride_bytes")) slot.StrideBytes = (uint)message.ReadUlong();
+                    else if (message.KeyIs("offset_bytes")) slot.OffsetBytes = message.ReadUlong();
+                    else message.Skip();
+                }
+                surface.Add(slot);
+            }
+        }
+
+        void ParseSync(ref JsonReader message)
+        {
+            message.BeginObject();
+            while (message.NextKey())
+            {
+                if (message.KeyIs("fence_handle")) surface.FenceHandle = SharedSurface.Hex(message.ReadString());
                 else message.Skip();
             }
         }

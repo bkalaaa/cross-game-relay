@@ -68,11 +68,12 @@ namespace Relay
             return false;
         }
 
-        /// <summary>Read a string. If it equals <paramref name="known"/>, return that one and allocate nothing.</summary>
-        public string ReadString(string known = null)
+        /// <summary>Read a string. If it is one of the known ones, return that one and allocate nothing.</summary>
+        public string ReadString(string known = null, string alsoKnown = null)
         {
             (int start, int length) = StringBounds();
             if (known != null && Same(start, length, known)) return known;
+            if (alsoKnown != null && Same(start, length, alsoKnown)) return alsoKnown;
             string text = Encoding.UTF8.GetString(data, start, length);
             return text.IndexOf('\\') < 0 ? text : Unescape(text);
         }

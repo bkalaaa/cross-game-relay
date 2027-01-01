@@ -8,9 +8,10 @@
     "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode", "-logFile", "-"]
   },
   "capabilities": {
-    "transports": ["cpu_rgb8_tcp"],
-    "sync_kinds": [],
+    "transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],
+    "sync_kinds": ["d3d12_fence"],
     "depth_plane": true,
+    "depth_shared": true,
     "depth_formats": ["R32_SFLOAT"],
     "oblique_clip": ["matrix"],
     "origin": "bottom_left",

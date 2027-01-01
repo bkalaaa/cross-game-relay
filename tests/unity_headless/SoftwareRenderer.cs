@@ -16,18 +16,23 @@ namespace Relay
 
         readonly int width, height;
         readonly float[] depth;
+        readonly byte[] rgba, metres;  // In place of Unity's two render textures.
         double near, far;
 
         public string EngineName => "unity_headless_test";
         public string EngineVersion => "1.0";
         public string[] Platforms { get; } = { "windows", "linux" };
         public long FramesDrawn { get; private set; }
+        public IGpuPath Gpu { get; }
 
         public SoftwareRenderer(int width, int height)
         {
             this.width = width;
             this.height = height;
             depth = new float[width * height];
+            rgba = new byte[width * height * 4];
+            metres = new byte[width * height * 4];
+            Gpu = new FileGpuPath(rgba, metres);
         }
 
         public void SetRange(double near, double far)
@@ -40,9 +45,9 @@ namespace Relay
         public void Draw(FrameRequest request, Vespera world, Picture picture)
         {
             long start = Stopwatch.GetTimestamp();
-            picture.ColorBytes = width * height * 3;
-            picture.DepthBytes = width * height * 4;
-            if (picture.Planes.Length == 0) picture.Planes = new byte[picture.ColorBytes + picture.DepthBytes];
+            picture.ColorBytes = request.ShareColor ? 0 : width * height * 3;
+            picture.DepthBytes = request.WantDepth && !request.ShareDepth ? metres.Length : 0;
+            if (picture.Planes.Length == 0) picture.Planes = new byte[width * height * 7];
 
             Vector3 eye = ViewMath.MirrorZ(new Vector3((float)request.X, (float)request.Y, (float)request.Z));
             Quaternion turn = ViewMath.MirrorZ(ViewMath.CameraRotation(request.Yaw, request.Pitch));
@@ -51,7 +56,7 @@ namespace Relay
             if (request.HasClip) ViewMath.ClipNear(projection, request.Clip);
             float[,] gpu = ToGpu(projection);
 
-            DrawSky(picture.Planes, turn, gpu, world.FlatSky);
+            DrawSky(turn, gpu, world.FlatSky);
             Array.Clear(depth, 0, depth.Length);  // Reversed depth: 0 is far.
             var corners = new Vector3[3];
             foreach (Node node in world.Nodes)
@@ -66,11 +71,13 @@ namespace Relay
                     for (int k = 0; k < 3; k++)
                         corners[k] = at + Vector3.Transform(ViewMath.MirrorZ(mesh.Positions[mesh.Triangles[i + k]]), spin);
                     Vector3 normal = Vector3.Transform(ViewMath.MirrorZ(mesh.Normals[first]), spin);
-                    Triangle(picture.Planes, corners, normal, mesh.Colors[first], eye, back, gpu, world.Fog);
+                    Triangle(corners, normal, mesh.Colors[first], eye, back, gpu, world.Fog);
                 }
             }
             FramesDrawn++;
-            if (request.WantDepth) WriteDepth(picture, gpu);
+            for (int i = 0; i < picture.ColorBytes; i++) picture.Planes[i] = rgba[i / 3 * 4 + i % 3];
+            if (request.WantDepth) WriteDepth(gpu);
+            Array.Copy(metres, 0, picture.Planes, picture.ColorBytes, picture.DepthBytes);
             picture.NearM = near;
             picture.FarM = far;
             picture.RenderMicros = (Stopwatch.GetTimestamp() - start) * 1000000 / Stopwatch.Frequency;
@@ -96,7 +103,7 @@ namespace Relay
             return new Vector4(Row(0), Row(1), Row(2), Row(3));
         }
 
-        void Triangle(byte[] rgb, Vector3[] world, Vector3 normal, uint color, Vector3 eye, Quaternion back, float[,] gpu, bool fog)
+        void Triangle(Vector3[] world, Vector3 normal, uint color, Vector3 eye, Quaternion back, float[,] gpu, bool fog)
         {
             Span<Vector4> clip = stackalloc Vector4[10], other = stackalloc Vector4[10];
             Span<Vector3> place = stackalloc Vector3[10], otherPlace = stackalloc Vector3[10];
@@ -129,7 +136,7 @@ namespace Relay
                 otherPlace.Slice(0, count).CopyTo(place);
             }
             for (int i = 2; i < count; i++)
-                Fill(rgb, clip[0], clip[i - 1], clip[i], place[0], place[i - 1], place[i], normal, color, eye, fog);
+                Fill(clip[0], clip[i - 1], clip[i], place[0], place[i - 1], place[i], normal, color, eye, fog);
         }
 
         static float Inside(Vector4 p, int plane) => plane switch
@@ -142,7 +149,7 @@ namespace Relay
             _ => p.W + p.Y,
         };
 
-        void Fill(byte[] rgb, Vector4 a, Vector4 b, Vector4 c, Vector3 pa, Vector3 pb, Vector3 pc, Vector3 normal, uint color, Vector3 eye, bool fog)
+        void Fill(Vector4 a, Vector4 b, Vector4 c, Vector3 pa, Vector3 pb, Vector3 pc, Vector3 normal, uint color, Vector3 eye, bool fog)
         {
             // Row 0 of a Direct3D target is the top of clip space.
             Vector2 Screen(Vector4 p) => new Vector2((p.X / p.W + 1) * width / 2, (1 - p.Y / p.W) * height / 2);
@@ -164,12 +171,12 @@ namespace Relay
                     depth[pixel] = z;
                     double ia = wa / a.W, ib = wb / b.W, ic = wc / c.W, sum = ia + ib + ic;
                     Vector3 at = (pa * (float)ia + pb * (float)ib + pc * (float)ic) / (float)sum;
-                    Put(rgb, pixel, Shade(at, normal, color, eye, fog));
+                    Put(pixel, Shade(at, normal, color, eye, fog));
                 }
             }
         }
 
-        void DrawSky(byte[] rgb, Quaternion turn, float[,] gpu, bool flat)
+        void DrawSky(Quaternion turn, float[,] gpu, bool flat)
         {
             for (int y = 0; y < height; y++)
             {
@@ -177,21 +184,21 @@ namespace Relay
                 {
                     float cx = (x + 0.5f) / width * 2 - 1, cy = 1 - (y + 0.5f) / height * 2;
                     var view = new Vector3(cx / gpu[0, 0], cy / gpu[1, 1], 1);
-                    Put(rgb, y * width + x, flat ? Vector3.UnitZ : Dusk(Vector3.Normalize(Vector3.Transform(view, turn))));
+                    Put(y * width + x, flat ? Vector3.UnitZ : Dusk(Vector3.Normalize(Vector3.Transform(view, turn))));
                 }
             }
         }
 
         /// <summary>The same as DepthToMetres.shader.</summary>
-        void WriteDepth(Picture picture, float[,] gpu)
+        void WriteDepth(float[,] gpu)
         {
             Vector4 m = ViewMath.DepthToMetres(gpu[0, 0], gpu[1, 1], gpu[2, 0], gpu[2, 1], gpu[2, 2], gpu[2, 3]);
             for (int i = 0; i < depth.Length; i++)
             {
                 float x = (i % width + 0.5f) / width * 2 - 1, y = 1 - (i / width + 0.5f) / height * 2;
-                float metres = depth[i] <= 0 ? (float)far
+                float value = depth[i] <= 0 ? (float)far
                     : Math.Clamp(m.X / (depth[i] + m.Y + m.Z * x + m.W * y), 1e-6f, (float)far);
-                BitConverter.TryWriteBytes(new Span<byte>(picture.Planes, picture.ColorBytes + 4 * i, 4), metres);
+                BitConverter.TryWriteBytes(new Span<byte>(metres, 4 * i, 4), value);
             }
         }
 
@@ -235,11 +242,11 @@ namespace Relay
             return t * t * (3 - 2 * t);
         }
 
-        static void Put(byte[] rgb, int pixel, Vector3 color)
+        void Put(int pixel, Vector3 color)
         {
-            rgb[3 * pixel] = (byte)(color.X * 255 + 0.5f);
-            rgb[3 * pixel + 1] = (byte)(color.Y * 255 + 0.5f);
-            rgb[3 * pixel + 2] = (byte)(color.Z * 255 + 0.5f);
+            rgba[4 * pixel] = (byte)(color.X * 255 + 0.5f);
+            rgba[4 * pixel + 1] = (byte)(color.Y * 255 + 0.5f);
+            rgba[4 * pixel + 2] = (byte)(color.Z * 255 + 0.5f);
         }
     }
 }
