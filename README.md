@@ -57,20 +57,25 @@ python relay.py --protocol v0.2 --transport auto --compositor gpu
 ### Controls
 
 - `W A S D` — Move / strafe
-- `Arrow keys` — Look around. Looking up and down needs `--protocol v0.2` or newer
+- `Arrow keys` — Look around. Looking up and down needs protocol `v0.2` or newer, the default when you play
 - `Left click` — Look around with the mouse; the cursor disappears
 - `R` — Recenter without resetting score
 - `Esc` — Free the mouse. If it is already free: exit
 
 Switching to another window also frees the mouse. You can look up and down by at most 80°, and walking speed does not depend on it.
 
-### Foreground occlusion (optional)
+### Foreground occlusion (on by default)
 
 ```bash
-python relay.py --protocol v0.2 --occlusion --scene-variant foreground_pillar
+python relay.py --scene-variant foreground_pillar
+python relay.py --no-occlusion
 ```
 
-`--occlusion` lets objects in front of the doorway hide it. `--scene-variant foreground_pillar` adds a test pillar to try it with.
+Objects in front of the doorway hide it: the worlds' own columns and crystals, and the test pillar that `--scene-variant foreground_pillar` adds. This needs protocol `v0.2` or newer. `--protocol v0.1` still works, without occlusion.
+
+**Occlusion costs frame time.** The world you stand in sends its depth through the CPU, also with `--transport gpu`: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. The cost on a real GPU is not measured yet. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`). A depth plane shared on the GPU is planned to remove this copy.
+
+`--check`, `--bench` and `--barcode-sweep` do not change their defaults: protocol `v0.1`, occlusion off. That keeps results comparable with earlier runs. Add `--protocol v0.2 --occlusion` to include it. Every run says whether occlusion is on, and the benchmark and barcode files record it.
 
 ### Exit clipping (optional)
 
@@ -78,7 +83,7 @@ python relay.py --protocol v0.2 --occlusion --scene-variant foreground_pillar
 python relay.py --protocol v0.2 --exit-clip --scene-variant exit_wall
 ```
 
-`--exit-clip` hides whatever stands behind the exit doorway in the world you look into. `--scene-variant exit_wall` puts a magenta wall there to try it with: without `--exit-clip` it blocks the view. Both options work together: `--occlusion --exit-clip --scene-variant foreground_pillar+exit_wall`.
+`--exit-clip` hides whatever stands behind the exit doorway in the world you look into. `--scene-variant exit_wall` puts a magenta wall there to try it with: without `--exit-clip` it blocks the view. It works together with occlusion: `--exit-clip --scene-variant foreground_pillar+exit_wall`.
 
 ### Another pair of worlds (optional)
 
@@ -94,7 +99,7 @@ python relay.py --protocol v0.2 --config tests/pair_template_mock.json
 python relay.py --protocol v0.2 --config configs/doorway_90.json
 ```
 
-Sol's doorway stands in the right-hand wall and leads to one in Lune that faces another way: walk towards `+X` and you come out towards `+Z`. Add `--occlusion --exit-clip` to use both with it.
+Sol's doorway stands in the right-hand wall and leads to one in Lune that faces another way: walk towards `+X` and you come out towards `+Z`. Add `--exit-clip` to clip there too.
 
 ## Tests
 

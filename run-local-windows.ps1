@@ -22,6 +22,10 @@
   -Present cpu selects the CPU display path instead; -Present gpu fails rather than falling back to it.
 
 .EXAMPLE
+  .\run-local-windows.ps1 -Play -NoOcclusion
+  Plays without foreground occlusion, which is on by default and costs frame time.
+
+.EXAMPLE
   .\run-local-windows.ps1 -GodotPath "C:\Tools\Godot.exe"
   Uses an existing local Godot 4 executable instead of downloading Godot 4.8-stable.
 
@@ -61,6 +65,7 @@ param(
     [int]$Width = 640,
     [int]$Height = 360,
     [switch]$Capped,
+    [switch]$NoOcclusion,
     [switch]$SkipSetup,
     [switch]$SkipGpuIntegration
 )
@@ -127,6 +132,8 @@ if ($Transport -ne "cpu") {
     $PathArgs += @("--protocol", "v0.2")
 }
 $PathArgs += @("--transport", $Transport, "--compositor", $Compositor, "--present", $Present)
+
+if ($NoOcclusion) { $PathArgs += "--no-occlusion" }
 
 # 5. Launch interactive playable mode, Phase 1/2 benchmark, OR full Windows test suite
 if ($Play) {

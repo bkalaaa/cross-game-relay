@@ -249,7 +249,9 @@ def detect_renderer_kind(
     return "mixed", meta_by_id
 
 
-def write_host_metadata(out_dir: Path, width: int, height: int, godot: str) -> None:
+def write_host_metadata(
+    out_dir: Path, width: int, height: int, godot: str, occlusion: bool = False
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     gpu_info: list[str] = []
     if sys.platform == "win32":
@@ -291,6 +293,7 @@ def write_host_metadata(out_dir: Path, width: int, height: int, godot: str) -> N
         "godot_arg": godot,
         "width": width,
         "height": height,
+        "occlusion_requested": occlusion,
         "display_adapters": gpu_info,
         "nvidia_smi": nvidia_smi,
     }
@@ -317,6 +320,31 @@ def _goal_label(session: Session) -> str | None:
 def play_caption(worlds: dict[str, WorldInfo]) -> str:
     """The title of the app's window."""
     return "RELAY    /    " + " + ".join(info.name for info in worlds.values())
+
+
+def _apply_mode_defaults(args: argparse.Namespace) -> None:
+    """Fill in ``--protocol`` and ``--occlusion`` where the user gave no value (ADR-026).
+
+    Playing uses v0.2 with foreground occlusion. The scripted modes keep v0.1 without it, so their
+    results stay comparable with earlier runs.
+    """
+    playing = not (args.check or args.bench or args.barcode_sweep)
+    if args.protocol is None:
+        args.protocol = "v0.2" if playing else "v0.1"
+    if args.occlusion is None:
+        args.occlusion = playing and args.protocol != "v0.1"
+
+
+def _report_occlusion_off(session: Session) -> None:
+    """Say that occlusion is off; the session itself reports the worlds in which it is on."""
+    if not session.request_depth:
+        why = " (protocol v0.1 cannot carry depth)" if session.protocol == "v0.1" else ""
+        print(f"[relay] Foreground occlusion: off{why}", file=sys.stderr)
+
+
+def _occlusion_note(session: Session) -> str:
+    """The worlds with depth switched on, as "a+b", or "off"."""
+    return "+".join(w for w in session.world_ids if w in session.depth_worlds) or "off"
 
 
 def _parse_dump_frame(raw: list[str] | tuple[str, str] | None) -> tuple[int, Path] | None:
@@ -687,6 +715,7 @@ def run_barcode_sweep(
         "resolution": f"{session.width}x{session.height}",
         "protocol": session.protocol,
         "compositor": session.requested_compositor,
+        "occlusion": _occlusion_note(session),
         "passed": (
             stats["checked_frames"] > 0
             and stats["tearing_frames"] == 0
@@ -716,7 +745,8 @@ def run_barcode_sweep(
 def run_benchmark(args: argparse.Namespace, pair: dict[str, Any] | None = None) -> None:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    write_host_metadata(out_dir, args.width, args.height, args.godot)
+    occlusion = bool(getattr(args, "occlusion", False))
+    write_host_metadata(out_dir, args.width, args.height, args.godot, occlusion)
 
     runs = 1 if args.smoke else args.runs
     warmup_frames = 2 if args.smoke else args.warmup
@@ -770,7 +800,7 @@ def run_benchmark(args: argparse.Namespace, pair: dict[str, Any] | None = None) 
                 compositor=compositor,
                 skip_hidden_render=skip_hidden_render,
                 debug_barcode=debug_barcode,
-                request_depth=bool(getattr(args, "occlusion", False)),
+                request_depth=occlusion,
                 near_m=getattr(args, "near_m", None),
                 far_m=getattr(args, "far_m", None),
                 scene_variant=str(getattr(args, "scene_variant", "")),
@@ -791,6 +821,8 @@ def run_benchmark(args: argparse.Namespace, pair: dict[str, Any] | None = None) 
                 notes = ("uncapped;" if args.uncapped else "") + (
                     f"present={'cpu' if presenter is None else 'gpu'}"
                 )
+                if run_id == 1:
+                    _report_occlusion_off(session)
                 session.launch(args.godot)
                 if presenter is not None:
                     presenter.show()
@@ -860,7 +892,7 @@ def run_benchmark(args: argparse.Namespace, pair: dict[str, Any] | None = None) 
                             "upload_scale_ms": f"{upload_scale_ms:.4f}",
                             "present_ms": f"{present_ms:.4f}",
                             "e2e_frame_ms": f"{e2e_frame_ms:.4f}",
-                            "notes": notes,
+                            "notes": f"{notes};occlusion={_occlusion_note(session)}",
                         }
                     )
             finally:
@@ -895,7 +927,12 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true", help="Short 10-frame-per-segment CI benchmark smoke run")
     parser.add_argument("--uncapped", action="store_true", help="Skip 60 FPS cap during --bench")
     parser.add_argument("--telemetry", action="store_true", help="Enable v0.1+telemetry reply tokens")
-    parser.add_argument("--protocol", choices=["v0.1", "v0.2", "v1.0"], default="v0.1", help="Control wire protocol version")
+    parser.add_argument(
+        "--protocol",
+        choices=["v0.1", "v0.2", "v1.0"],
+        default=None,
+        help="Control wire protocol version (default: v0.2 to play, v0.1 for --check, --bench and --barcode-sweep)",
+    )
     parser.add_argument("--transport", choices=["auto", "gpu", "cpu"], default="cpu", help="Frame transport selection")
     parser.add_argument(
         "--compositor",
@@ -918,8 +955,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--occlusion",
-        action="store_true",
-        help="Let foreground objects hide the doorway, using the active world's depth (v0.2/v1.0; default: off)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Let foreground objects hide the doorway, using the active world's depth (v0.2/v1.0; default: "
+        "on to play, off for --check, --bench and --barcode-sweep). The depth travels through the CPU, "
+        "also with --transport gpu; --no-occlusion saves that time",
     )
     parser.add_argument(
         "--exit-clip",
@@ -938,14 +978,14 @@ def main() -> None:
         type=float,
         default=None,
         help="Camera near plane of every world in metres (v0.2/v1.0; default: "
-        f"{DEFAULT_NEAR_M} with --occlusion or --exit-clip, else each world keeps its own)",
+        f"{DEFAULT_NEAR_M} with occlusion or --exit-clip, else each world keeps its own)",
     )
     parser.add_argument(
         "--far-m",
         type=float,
         default=None,
         help="Camera far plane of every world in metres (v0.2/v1.0; default: "
-        f"{DEFAULT_FAR_M:g} with --occlusion or --exit-clip, else each world keeps its own)",
+        f"{DEFAULT_FAR_M:g} with occlusion or --exit-clip, else each world keeps its own)",
     )
     parser.add_argument(
         "--debug-frame-barcode",
@@ -978,6 +1018,7 @@ def main() -> None:
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--renderer-kind", choices=["auto", "hardware", "software", "mixed"], default="auto")
     args = parser.parse_args()
+    _apply_mode_defaults(args)
     args.compositor = (
         args.compositor
         if args.compositor is not None
@@ -1072,6 +1113,7 @@ def main() -> None:
     presenter = session.presenter
     if presenter is not None:
         print(f"[relay] Presenting from the GPU: {presenter.describe()}")
+    _report_occlusion_off(session)
     try:
         session.launch(args.godot)
         if args.barcode_sweep:

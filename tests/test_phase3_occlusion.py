@@ -7,6 +7,7 @@ mock. The live tests need Godot (the GODOT variable or .tools/) and Panda3D.
 from __future__ import annotations
 
 import contextlib
+import csv
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -30,6 +32,7 @@ from relay.session import session as session_module
 from relay.session.handshake import negotiate_hello, resolve_adapter_command
 from relay.session.session import Session
 from tests.analytic_scene import edge_distance_ok, godot_world, panda_world
+from tests.verifier_stubs import load_root_cli
 from tools.analytic_depth import PILLAR, PILLAR_VARIANT, Box, interior, render_depth
 from tools.relay_conformance import DEPTH_MAX_ERROR_M, check_depth_plane
 
@@ -318,6 +321,132 @@ class MockPairOcclusionTests(_SilhouetteMixin):
         self.assertEqual(err.getvalue().count("does not have the scene variant 'nope'"), 2)
 
 
+class CommandLineDefaultTests(unittest.TestCase):
+    """What relay.py does without --protocol or --occlusion, in every mode (ADR-026)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cli = load_root_cli()
+
+    def _main(self, *args: str, **patches: Any) -> tuple[int, str]:
+        """Run relay.py in this process; return its exit code and its stderr."""
+        with (
+            mock.patch.object(sys, "argv", ["relay.py", *args]),
+            mock.patch.multiple(self.cli, **{"play": self.cli.play, **patches}),
+            mock.patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                self.cli.main()
+            except SystemExit as exc:
+                return int(exc.code), err.getvalue()
+        return 0, err.getvalue()
+
+    def test_the_record_names_only_worlds_with_depth(self) -> None:
+        for depth_worlds, note in (({"b"}, "b"), ({"b", "a"}, "a+b"), (set(), "off")):
+            session = SimpleNamespace(world_ids=("a", "b"), depth_worlds=depth_worlds)
+            self.assertEqual(self.cli._occlusion_note(session), note)
+
+    def test_the_old_protocol_says_why_occlusion_is_off(self) -> None:
+        for protocol, asked, said in (
+            ("v0.1", False, "off (protocol v0.1 cannot carry depth)\n"), ("v0.2", False, "off\n"), ("v0.2", True, "")
+        ):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.cli._report_occlusion_off(SimpleNamespace(protocol=protocol, request_depth=asked))
+            self.assertEqual(err.getvalue(), said and f"[relay] Foreground occlusion: {said}")
+
+    def test_protocol_and_occlusion_in_every_mode(self) -> None:
+        class Created(Exception):
+            pass
+
+        def session(**kwargs: Any) -> Any:
+            raise Created(kwargs["protocol"], kwargs["request_depth"])
+
+        pair = ("--config", str(_ROOT / "tests" / "pair_template_mock.json"))
+        v1, v2 = ("--protocol", "v0.1"), ("--protocol", "v0.2")
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = ("--bench", "--smoke", "--out-dir", tmp)
+            for args, want in (
+                # Playing.
+                ((), ("v0.2", True)),
+                (pair, ("v0.2", True)),
+                (v2, ("v0.2", True)),
+                (("--protocol", "v1.0"), ("v1.0", True)),
+                (("--no-occlusion",), ("v0.2", False)),
+                (v1, ("v0.1", False)),
+                ((*v1, "--no-occlusion"), ("v0.1", False)),
+                # Scripted runs stay comparable with earlier ones.
+                (("--check",), ("v0.1", False)),
+                (("--check", *v2), ("v0.2", False)),
+                (("--check", *v2, *pair), ("v0.2", False)),
+                (("--check", *v2, "--occlusion"), ("v0.2", True)),
+                (bench, ("v0.1", False)),
+                ((*bench, *v2), ("v0.2", False)),
+                ((*bench, *v2, "--occlusion"), ("v0.2", True)),
+                (("--barcode-sweep", *v2), ("v0.2", False)),
+                (("--barcode-sweep", *v2, "--occlusion"), ("v0.2", True)),
+            ):
+                with self.subTest(args=args), self.assertRaises(Created) as made:
+                    self._main(*args, Session=session)
+                with self.subTest(args=args):
+                    self.assertEqual(made.exception.args, want)
+            # Only an explicit --occlusion is an error on v0.1.
+            for args in (v1, ("--check",), bench):
+                with self.subTest(args=args):
+                    code, err = self._main(*args, "--occlusion", Session=session)
+                    self.assertEqual(code, 2)
+                    self.assertIn("--occlusion requires --protocol v0.2", err)
+            for args in (("--barcode-sweep",), ("--check", *pair)):
+                with self.subTest(args=args):
+                    self.assertEqual(self._main(*args, Session=session)[0], 2)
+
+    def test_playing_says_where_occlusion_is_on(self) -> None:
+        no_depth = {'"depth_plane": True': '"depth_plane": False'}
+        frames: list[bool] = []
+
+        def play(session: Any, dump_frame: Any) -> None:
+            real_play(session, 2)
+            frames.append(session.last_metrics["has_depth"])
+
+        real_play = self.cli.play
+        for args, edits, line, has_depth in (
+            ((), {}, "on in world_rh, world_lh\n", True),
+            ((), {1: no_depth}, "on in world_rh; off in world_lh (adapter has no depth plane", True),
+            ((), {0: no_depth, 1: no_depth}, "on in no world; off in world_rh, world_lh", False),
+            (("--no-occlusion",), {}, "off\n", False),
+        ):
+            with self.subTest(args=args, edits=sorted(edits)), tempfile.TemporaryDirectory() as tmp:
+                adapters = mock_pair(Path(tmp), edits)
+                code, err = self._main(
+                    "--width", "160", "--height", "90", *args, play=play,
+                    Session=lambda _real=self.cli.Session, **kw: _real(**{**kw, "adapters": adapters}),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err.count("Foreground occlusion"), 1, err)
+                self.assertIn(f"Foreground occlusion: {line}", err)
+                self.assertEqual(frames.pop(), has_depth)
+
+    def test_scripted_results_record_whether_it_was_on(self) -> None:
+        pair = ("--config", str(_ROOT / "tests" / "pair_template_mock.json"), "--protocol", "v0.2")
+        size = ("--smoke", "--uncapped", "--width", "160", "--height", "90", "--barcode-frames", "4")
+        for extra, note in (((), "off"), (("--occlusion",), "studio+annex")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                code, err = self._main("--bench", *pair, *size, "--out-dir", tmp, *extra)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err.count("Foreground occlusion: off\n"), int(note == "off"))
+                # These worlds draw no barcode, so the sweep fails, but it writes its report first.
+                with self.assertRaisesRegex(AssertionError, "BARCODE SWEEP FAIL"):
+                    self._main("--barcode-sweep", *pair, *size, "--out-dir", tmp, *extra)
+                with open(Path(tmp) / "bench_frames.csv", newline="", encoding="utf-8") as fh:
+                    notes = {row["notes"] for row in csv.DictReader(fh)}
+                self.assertEqual(notes, {f"uncapped;present=cpu;occlusion={note}"})
+                host = json.loads((Path(tmp) / "env_host.json").read_text(encoding="utf-8"))
+                self.assertEqual(host["occlusion_requested"], note != "off")
+                report = json.loads((Path(tmp) / "barcode_report.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["occlusion"], note)
+
+
 class DepthConformanceTests(unittest.TestCase):
     """The depth check must reject each kind of wrong depth and accept every correct adapter."""
 
@@ -480,6 +609,29 @@ class LiveWorldOcclusionTests(_SilhouetteMixin):
                         manifest, cmd, width=width, height=height, connect_timeout_s=60.0
                     )
                     self.assertTrue(result["verified"], result)
+
+    def test_playing_without_options_uses_occlusion(self) -> None:
+        cli = load_root_cli()
+        real_play = cli.play
+        seen: list[tuple[Any, ...]] = []
+
+        def play(session: Any, dump_frame: Any) -> None:
+            real_play(session, 3)
+            seen.append((session.protocol, set(session.depth_worlds), session.last_metrics["has_depth"]))
+
+        for args, want, line in (
+            ((), ("v0.2", {"sun", "moon"}, True), "on in sun, moon"),
+            (("--protocol", "v0.1"), ("v0.1", set(), False), "off (protocol v0.1 cannot carry depth)"),
+        ):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(sys, "argv", ["relay.py", "--godot", _find_godot(), *args]),
+                mock.patch.object(cli, "play", play),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                cli.main()
+                self.assertEqual(seen.pop(), want)
+                self.assertIn(f"Foreground occlusion: {line}\n", err.getvalue())
 
     def test_cpu_compositor_640x360(self) -> None:
         self._run("cpu", 640, 360)

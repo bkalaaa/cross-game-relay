@@ -187,6 +187,7 @@ class StubVerifySession:
         self.requested_compositor = "gpu"
         self.adapters = adapters or STUB_ADAPTERS
         self.world_ids = [cfg["id"] for cfg in self.adapters]
+        self.depth_worlds: set[str] = set()
         self.negotiated = {
             side: {
                 "selected_transport": (

@@ -1035,7 +1035,7 @@ class PresentedSessionTests(unittest.TestCase):
             self.assertEqual(err.getvalue().count("times may be capped"), int(path == "gpu"))
             with open(out / "bench_frames.csv", newline="", encoding="utf-8") as f:
                 rows[path] = list(csv.DictReader(f))
-            self.assertTrue(all(r["notes"] == f"uncapped;present={path}" for r in rows[path]))
+            self.assertTrue(all(r["notes"] == f"uncapped;present={path};occlusion=off" for r in rows[path]))
             self.assertTrue(all(float(r["present_ms"]) > 0 for r in rows[path]))
         self.assertEqual(len(rows["gpu"]), len(rows["cpu"]))
         dumps = [_pixels(pg.image.load(str(self.tmp / p / "dump.png"))) for p in ("gpu", "cpu")]
