@@ -7,7 +7,7 @@
 > **Reading this run**
 > - **All 9 gates pass** on the merged Phase 2 and Phase 3 code. Sun drew exactly 10,000 frames for 10,000 requests.
 > - **Presented `p50` is `3.363` / `3.542` / `3.815 ms`** at 360p / 720p / 1080p, against `6.473` / `25.533` / `63.845 ms` over the CPU transport. On `04e5a01` it was `4.615` / `5.585` / `6.188 ms`; Sun then still drew nonstop (ADR-022).
-> - **These times are without occlusion.** With it, depth goes through the CPU and costs far more: see [`phase3-report.md`](phase3-report.md).
+> - **These times are without occlusion.** At this commit depth still went through the CPU and cost far more; since `fdffaa0` it is shared on the GPU: see [`phase3-report.md`](phase3-report.md).
 
 - **Provenance:** `[HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71]`
 - **Commit:** `2caa418e657ed3cfc7a73c3ab25c040968d981085dbd3e0bb1f4702ac60d16ce (clean tree)`
