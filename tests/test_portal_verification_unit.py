@@ -16,6 +16,7 @@ import pygame as pg
 
 from relay.compositor.cpu_rgb import CpuRgbCompositor
 from relay.portal.geometry import H, W, Player, make_grid, mask
+from relay.portal.theme import PortalTheme
 from relay.session.session import Session
 from tests.verify_portals_live import (
     LUNE_PROFILE,
@@ -200,6 +201,7 @@ class PureHelperTests(unittest.TestCase):
 
         for side, prof in ((0, SOL_PROFILE), (1, LUNE_PROFILE)):
             p_vis = Player(x=0.0, z=4.3, yaw=0.0, side=side)
+            comp.themes[p_vis.world_id] = PortalTheme(prof.base_rgb, prof.line_rgb, prof.light_rgb, prof.trim_rgb)
             out_vis, _ = comp.composite({0: sol_world, 1: lune_world}, p_vis)
             res_fac = analyze_facade_and_trim(out_vis, p_vis, self.u, self.v, prof)
             self.assertTrue(res_fac["passed"], res_fac)

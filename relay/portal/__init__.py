@@ -32,11 +32,14 @@ from relay.portal.oblique import (
     should_disable_oblique_clip,
     view_space_portal_plane,
 )
+from relay.portal.theme import PortalTheme
 from relay.portal.transforms import (
     CameraPose,
     PortalFrame,
     PortalLink,
     PortalProjector,
+    RoomBounds,
+    move_through_doorways,
     swept_portal_crossing,
 )
 
@@ -55,6 +58,9 @@ __all__ = [
     "PortalFrame",
     "PortalLink",
     "PortalProjector",
+    "PortalTheme",
+    "RoomBounds",
+    "move_through_doorways",
     "swept_portal_crossing",
     "perspective_gl",
     "perspective_vk_d3d_std",

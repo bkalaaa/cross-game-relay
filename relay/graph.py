@@ -22,11 +22,14 @@ from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import H, W
 from relay.portal.oblique import exit_clip_plane
 from relay.portal.transforms import (
+    EYE_HEIGHT_M,
+    PLAYER_RADIUS_M,
     CameraPose,
     PortalFrame,
     PortalLink,
     PortalProjector,
-    swept_portal_crossing,
+    RoomBounds,
+    move_through_doorways,
 )
 from relay.session.handshake import (
     load_adapter_manifest,
@@ -75,16 +78,36 @@ def _parse_portal_frame(raw: Any, label: str) -> PortalFrame:
         yaw=_as_finite_float(raw["yaw"], f"{label}.yaw"),
         width_m=_as_finite_float(raw.get("width_m", 3.3), f"{label}.width_m"),
         height_m=_as_finite_float(raw.get("height_m", 3.5), f"{label}.height_m"),
+        trim_m=_as_finite_float(raw.get("trim_m", 0.12), f"{label}.trim_m"),
     )
+
+
+def _parse_bounds(raw: Any, label: str) -> RoomBounds | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    unknown = sorted(set(raw) - {"min_x", "max_x", "min_z", "max_z"})
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown}")
+    return RoomBounds(**{key: _as_finite_float(val, f"{label}.{key}") for key, val in raw.items()})
 
 
 @dataclass(frozen=True)
 class WorldNode:
-    """Declarative graph node representing one independently simulated world process."""
+    """Declarative graph node representing one independently simulated world process.
+
+    ``config`` is the adapter manifest itself if it has a ``command``. Otherwise its ``title``, ``name``,
+    ``theme`` and ``goal`` replace those of the manifest at ``manifest_path``. ``adapter_id`` picks the
+    entry of a manifest that lists several adapters; without it that is the entry named ``world_id``.
+    ``bounds`` is the room that players walk in; None is unlimited.
+    """
 
     world_id: str
     manifest_path: str | None = None
     config: dict[str, Any] | None = None
+    adapter_id: str | None = None
+    bounds: RoomBounds | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.world_id, str) or not self.world_id.strip():
@@ -174,6 +197,34 @@ class PortalGraph:
         self._projector_cache: dict[tuple[int, int, float], PortalProjector] = {}
         self.projection = projection
         self._base_dir: Path | None = _base_dir
+        self.bounds: dict[str, RoomBounds] = {
+            wid: node.bounds for wid, node in validated_worlds.items() if node.bounds is not None
+        }
+        for link in validated_links:
+            for portal in (link.portal_a, link.portal_b):
+                if portal.world_id in self.bounds:
+                    self.bounds[portal.world_id].require_doorway(portal)
+
+    def world_config(self, world_id: str) -> dict[str, Any]:
+        """Return the adapter manifest that ``world_id`` runs, with the graph's own settings applied."""
+        self._require_world(world_id)
+        node = self.worlds[world_id]
+        if node.config is not None and "command" in node.config:
+            cfg = dict(node.config)
+        elif node.manifest_path is not None:
+            raw_path = Path(node.manifest_path)
+            if not raw_path.is_absolute() and self._base_dir is not None:
+                raw_path = self._base_dir / raw_path
+            cfg = load_adapter_manifest(raw_path, node.adapter_id or world_id)
+            for key in ("title", "name", "theme", "goal"):
+                if node.config is not None and key in node.config:
+                    cfg[key] = node.config[key]
+        else:
+            raise ValueError(
+                f"No adapter command or manifest_path configured for world {world_id!r}"
+            )
+        cfg.setdefault("id", world_id)
+        return cfg
 
     def _require_world(self, world_id: str) -> None:
         if world_id not in self.worlds:
@@ -316,83 +367,30 @@ class PortalGraph:
         player_radius_m: float = 0.14,
         hysteresis_m: float = 0.05,
     ) -> dict[str, Any]:
-        """Test swept crossing across all portals of active_world_id (forward or backward, INV-06)."""
+        """Move a player one step through the doorways of active_world_id (forward or backward, INV-06).
+
+        The same movement as in a two-world session: see ``move_through_doorways``.
+        """
         self._require_world(active_world_id)
-        p_prev = np.asarray(prev_pos, dtype=np.float64)
-        p_next = np.asarray(next_pos, dtype=np.float64)
-        vel_arr = np.asarray(vel, dtype=np.float64)
-        if p_prev.shape != (3,) or p_next.shape != (3,) or vel_arr.shape != (3,):
-            raise ValueError("prev_pos, next_pos, and vel must each have shape (3,)")
-
-        best_crossing: tuple[float, str, dict[str, Any], PortalFrame, PortalFrame, bool] | None = None
-        for link, reverse in self._adj[active_world_id]:
-            src, dst = link.endpoints(reverse=reverse)
-            res = swept_portal_crossing(
-                p_prev,
-                p_next,
-                vel_arr,
-                yaw,
-                pitch,
-                link,
-                reverse=reverse,
-                player_radius_m=player_radius_m,
-                hysteresis_m=hysteresis_m,
-            )
-            if res["crossed"]:
-                d_prev = src.signed_distance(p_prev)
-                d_next = src.signed_distance(p_next)
-                denom = d_prev - d_next
-                t_hit = (d_prev / denom) if denom != 0.0 else 0.0
-                if best_crossing is None or (t_hit, link.link_id) < (
-                    best_crossing[0],
-                    best_crossing[1],
-                ):
-                    best_crossing = (t_hit, link.link_id, res, src, dst, reverse)
-
-        if best_crossing is not None:
-            _, link_id, res, src, dst, reverse = best_crossing
-            return {
-                "crossed": True,
-                "pos": res["pos"],
-                "vel": res["vel"],
-                "yaw": res["yaw"],
-                "pitch": res["pitch"],
-                "world_id": res["world_id"],
-                "link_id": link_id,
-                "portal_id": src.portal_id,
-                "target_portal_id": dst.portal_id,
-                "reverse": reverse,
-            }
-
-        cur_pos = p_next.copy()
-        cur_vel = vel_arr.copy()
-        for link, reverse in self._adj[active_world_id]:
-            res = swept_portal_crossing(
-                p_prev,
-                cur_pos,
-                cur_vel,
-                yaw,
-                pitch,
-                link,
-                reverse=reverse,
-                player_radius_m=player_radius_m,
-                hysteresis_m=hysteresis_m,
-            )
-            if not res["crossed"]:
-                cur_pos = res["pos"]
-                cur_vel = res["vel"]
-
+        res = move_through_doorways(
+            active_world_id,
+            prev_pos,
+            next_pos,
+            vel,
+            yaw,
+            pitch,
+            self._adj.__getitem__,
+            bounds=self.bounds,
+            player_radius_m=player_radius_m,
+            hysteresis_m=hysteresis_m,
+        )
+        link: PortalLink | None = res.pop("link")
+        src, dst = link.endpoints(reverse=res["reverse"]) if link is not None else (None, None)
         return {
-            "crossed": False,
-            "pos": cur_pos,
-            "vel": cur_vel,
-            "yaw": float(yaw),
-            "pitch": float(pitch),
-            "world_id": active_world_id,
-            "link_id": None,
-            "portal_id": None,
-            "target_portal_id": None,
-            "reverse": False,
+            **res,
+            "link_id": link.link_id if link is not None else None,
+            "portal_id": src.portal_id if src is not None else None,
+            "target_portal_id": dst.portal_id if dst is not None else None,
         }
 
 
@@ -400,6 +398,7 @@ def load_portal_graph(path: Path) -> PortalGraph:
     """Load and validate a declarative JSON portal graph manifest (worlds[], links[], projection?).
 
     The optional ``projection`` object holds ``near_m`` and ``far_m`` for the cameras of all worlds.
+    A world's optional ``bounds`` object holds ``min_x``, ``max_x``, ``min_z`` and ``max_z`` in metres.
     """
     graph_path = Path(path).resolve()
     raw_text = graph_path.read_text(encoding="utf-8")
@@ -427,6 +426,8 @@ def load_portal_graph(path: Path) -> PortalGraph:
             world_id=world_id,
             manifest_path=entry.get("manifest_path"),
             config=entry.get("config"),
+            adapter_id=entry.get("adapter_id"),
+            bounds=_parse_bounds(entry.get("bounds"), f"worlds[{idx}].bounds"),
         )
 
     links: list[PortalLink] = []
@@ -450,7 +451,16 @@ def load_portal_graph(path: Path) -> PortalGraph:
     projection = ProjectionRange.resolve(
         raw_projection.get("near_m"), raw_projection.get("far_m"), needed=False
     )
-    return PortalGraph(worlds, links, projection=projection, _base_dir=graph_path.parent)
+    graph = PortalGraph(worlds, links, projection=projection, _base_dir=graph_path.parent)
+    for link in graph.links:
+        if not link.portal_a.fits_player:
+            print(
+                f"[relay] Link {link.link_id!r}: nobody can walk through a doorway of "
+                f"{link.portal_a.width_m:g} x {link.portal_a.height_m:g} m. It must be wider than "
+                f"{2 * PLAYER_RADIUS_M:g} m and at least {EYE_HEIGHT_M + PLAYER_RADIUS_M:g} m high",
+                file=sys.stderr,
+            )
+    return graph
 
 
 class MultiWorldSession:
@@ -523,21 +533,9 @@ class MultiWorldSession:
     def _resolve_world_config(self, world_id: str) -> dict[str, Any]:
         if self._adapters is not None and world_id in self._adapters:
             cfg = dict(self._adapters[world_id])
-        else:
-            node = self.graph.worlds[world_id]
-            if node.config is not None and "command" in node.config:
-                cfg = dict(node.config)
-            elif node.manifest_path is not None:
-                raw_path = Path(node.manifest_path)
-                if not raw_path.is_absolute() and self.graph._base_dir is not None:
-                    raw_path = self.graph._base_dir / raw_path
-                cfg = load_adapter_manifest(raw_path)
-            else:
-                raise ValueError(
-                    f"No adapter command or manifest_path configured for world {world_id!r}"
-                )
-        cfg.setdefault("id", world_id)
-        return cfg
+            cfg.setdefault("id", world_id)
+            return cfg
+        return self.graph.world_config(world_id)
 
     def _is_bottom_up(self, world_id: str) -> bool:
         ack = self.negotiated.get(world_id)

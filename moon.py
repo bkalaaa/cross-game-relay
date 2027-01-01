@@ -541,9 +541,16 @@ framebuffer-srgb false""",
     scene_variant = "+".join(known_variants)
 
     def _tick_scene(
-        x: float, z: float, yaw: float, t: float, active: bool, score: int, pitch: float = 0.0
+        x: float,
+        z: float,
+        yaw: float,
+        t: float,
+        active: bool,
+        score: int,
+        pitch: float = 0.0,
+        y: float = 1.6,
     ) -> int:
-        app.camera.setPos(x, -z, 1.6)
+        app.camera.setPos(x, -z, y)
         app.camera.setHpr(-math.degrees(yaw), math.degrees(pitch), 0)
         for j, ring in enumerate(rings):
             ring.setHpr(28 * math.sin(t + j), 18 * math.cos(t + j), t * 23)
@@ -840,11 +847,12 @@ framebuffer-srgb false""",
                 skip_render = bool(msg.get("skip_render", False))
                 cam = msg.get("camera", {})
                 x = float(cam.get("x", 0.0))
+                y = float(cam.get("y", 1.6))
                 z = float(cam.get("z", 0.0))
                 yaw = float(cam.get("yaw", 0.0))
                 pitch = float(cam.get("pitch", 0.0))
 
-                score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch)
+                score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch, y=y)
 
                 if skip_render:
                     if depth_buf is not None:

@@ -66,6 +66,14 @@ python relay.py --protocol v0.2 --exit-clip --scene-variant exit_wall
 
 `--exit-clip` hides whatever stands behind the exit doorway in the world you look into. `--scene-variant exit_wall` puts a magenta wall there to try it with: without `--exit-clip` it blocks the view. Both options work together: `--occlusion --exit-clip --scene-variant foreground_pillar+exit_wall`.
 
+### Another pair of worlds (optional)
+
+```bash
+python relay.py --protocol v0.2 --config tests/pair_template_mock.json
+```
+
+`--config` runs the two worlds and the doorway of a portal graph file instead of `adapters.json`, so any two adapters can be paired without changing Relay. The doorway can have any place, height and turn inside the room that the player walks in. That room reaches from `-3` to `3 m` in `x` and from `0` to `11 m` in `z` unless the file sets `bounds` for the world. [`sdk/adapter_template/README.md`](sdk/adapter_template/README.md) explains the file and how to write an adapter. This example joins two small test scenes.
+
 ## Tests
 
 ```bash

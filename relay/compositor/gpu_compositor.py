@@ -4,25 +4,16 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import math
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
 from relay.portal.depth import compute_visible_aperture
-from relay.portal.geometry import (
-    HALF,
-    H,
-    W,
-    Player,
-    camera_pitch,
-    count_aperture_pixels,
-    make_grid,
-    mask,
-    plane_hits,
-)
+from relay.portal.geometry import H, W, Player, door_view, image_keys, make_grid
+from relay.portal.theme import BASEBOARD, EMBLEM, RIB_LINE, RIB_STRIPE, PortalTheme
+from relay.portal.transforms import PortalProjector
 
 _VERT_SHADER = """#version 330
 
@@ -37,6 +28,7 @@ void main() {
 }
 """
 
+# Mirrors PlaneHits in relay/portal/transforms.py; DoorView.uniforms() fills the geometry uniforms.
 _FRAG_SHADER = """#version 330
 
 uniform sampler2D u_tex_active;
@@ -52,13 +44,21 @@ uniform float u_depth_epsilon;
 uniform vec2 u_res;
 uniform float u_focal;
 uniform float u_half;
+uniform float u_height;
+uniform float u_trim_half;
+uniform float u_trim_height;
+uniform float u_emblem_x;
 uniform float u_px;
+uniform float u_py;
 uniform float u_pz;
 uniform float u_cos_yaw;
 uniform float u_sin_yaw;
 uniform float u_cos_pitch;
 uniform float u_sin_pitch;
-uniform int u_side;
+uniform vec3 u_wall_base;
+uniform vec3 u_wall_line;
+uniform vec3 u_wall_light;
+uniform vec3 u_trim_color;
 
 out vec4 fragColor;
 
@@ -74,13 +74,13 @@ void main() {
     float dist = u_pz / max(fwd, 1e-9);
     float hit_x = u_px + dist * (u_sin_yaw * level + u * u_cos_yaw);
     float abs_x = abs(hit_x);
-    float hit_y = 1.6 + (u_sin_pitch + v * u_cos_pitch) * dist;
+    float hit_y = u_py + (u_sin_pitch + v * u_cos_pitch) * dist;
 
-    bool fwd_pos = fwd > 0.0;
+    bool fwd_pos = fwd > 0.0 && u_pz > 0.0;
     bool inside_x = fwd_pos && (abs_x < u_half);
-    bool aperture = inside_x && (hit_y >= 0.0) && (hit_y < 3.5);
-    bool trim = fwd_pos && (abs_x < (u_half + 0.12)) && (hit_y >= 0.0) && (hit_y < 3.62) && !aperture;
-    bool wall = fwd_pos && (hit_y >= 0.0) && ((abs_x > u_half) || (hit_y >= 3.5));
+    bool aperture = inside_x && (hit_y >= 0.0) && (hit_y < u_height);
+    bool trim = fwd_pos && (abs_x < u_trim_half) && (hit_y >= 0.0) && (hit_y < u_trim_height) && !aperture;
+    bool wall = fwd_pos && (hit_y >= 0.0) && ((abs_x > u_half) || (hit_y >= u_height));
 
     vec2 base_uv = vec2((col + 0.5) / u_res.x, (row + 0.5) / u_res.y);
     vec2 active_uv = vec2(base_uv.x, u_active_bottom_up != 0 ? (1.0 - base_uv.y) : base_uv.y);
@@ -100,39 +100,47 @@ void main() {
         : texture(u_tex_active, active_uv).rgb;
 
     if (wall && !trim && !occl_wall) {
-        float ribs = max(abs_x - u_half, hit_y - 3.5);
-        vec3 base_c = (u_side == 0)
-            ? vec3(79.0, 32.0, 49.0) / 255.0
-            : vec3(19.0, 24.0, 67.0) / 255.0;
-        vec3 line_c = (u_side == 0)
-            ? vec3(126.0, 50.0, 49.0) / 255.0
-            : vec3(37.0, 45.0, 106.0) / 255.0;
-        vec3 light_c = (u_side == 0)
-            ? vec3(251.0, 156.0, 78.0) / 255.0
-            : vec3(80.0, 151.0, 215.0) / 255.0;
-
-        color = base_c;
-        if (mod(ribs, 0.46) < 0.22) {
-            color = line_c;
+        float ribs = max(abs_x - u_half, hit_y - u_height);
+        color = u_wall_base;
+        if (mod(ribs, RIB_STRIPE_EVERY) < RIB_STRIPE_WIDTH) {
+            color = u_wall_line;
         }
-        if ((mod(ribs, 0.92) < 0.023) || (abs(hit_y - 0.14) < 0.018)) {
-            color = light_c;
+        if ((mod(ribs, RIB_LINE_EVERY) < RIB_LINE_WIDTH) || (abs(hit_y - BASEBOARD_Y) < BASEBOARD_HALF)) {
+            color = u_wall_light;
         }
-        float emblem = abs(abs_x - 2.52) + abs(hit_y - 1.72);
-        if ((emblem < 0.14) || (abs(emblem - 0.34) < 0.027)) {
-            color = light_c;
+        float emblem = abs(abs_x - u_emblem_x) + abs(hit_y - EMBLEM_Y);
+        if ((emblem < EMBLEM_CORE) || (abs(emblem - EMBLEM_RING) < EMBLEM_RING_HALF)) {
+            color = u_wall_light;
         }
     }
 
     if (trim && !occl_trim) {
-        color = (u_side != 0)
-            ? vec3(255.0, 247.0, 178.0) / 255.0
-            : vec3(101.0, 255.0, 240.0) / 255.0;
+        color = u_trim_color;
     }
 
     fragColor = vec4(color, 1.0);
 }
 """
+_FRAG_SHADER = _FRAG_SHADER.replace(
+    "#version 330\n",
+    "#version 330\n"
+    + "".join(
+        f"#define {name} {float(value)!r}\n"
+        for name, value in (
+            ("RIB_STRIPE_EVERY", RIB_STRIPE.every_m),
+            ("RIB_STRIPE_WIDTH", RIB_STRIPE.width_m),
+            ("RIB_LINE_EVERY", RIB_LINE.every_m),
+            ("RIB_LINE_WIDTH", RIB_LINE.width_m),
+            ("BASEBOARD_Y", BASEBOARD.height_m),
+            ("BASEBOARD_HALF", BASEBOARD.half_width_m),
+            ("EMBLEM_Y", EMBLEM.height_m),
+            ("EMBLEM_CORE", EMBLEM.core_m),
+            ("EMBLEM_RING", EMBLEM.ring_m),
+            ("EMBLEM_RING_HALF", EMBLEM.ring_half_width_m),
+        )
+    ),
+    1,
+)
 
 
 def is_available() -> bool:
@@ -238,6 +246,9 @@ class GpuShaderCompositor:
         self.width = int(width)
         self.height = int(height)
         self.f, self.u, self.v = make_grid(self.width, self.height)
+        self.projector = PortalProjector(self.width, self.height)
+        # The doorway colours of each world; a world without an entry gets the neutral ones.
+        self.themes: dict[str, PortalTheme] = {}
         self.last_stats: dict[str, Any] = {}
         self._closed = False
         self._external_gl_procs: tuple[Any, Any, Any] | None = None
@@ -279,7 +290,6 @@ class GpuShaderCompositor:
             self._prog["u_tex_portal_z"].value = 3
             self._prog["u_res"].value = (float(self.width), float(self.height))
             self._prog["u_focal"].value = float(self.f)
-            self._prog["u_half"].value = float(HALF)
         except BaseException:
             self.close()
             raise
@@ -307,11 +317,40 @@ class GpuShaderCompositor:
             arr = np.ascontiguousarray(arr)
         return arr
 
+    def _set_doorway_uniforms(self, p: Player) -> None:
+        """Hand the shader the doorway as the player sees it, and the colours of their world."""
+        for name, value in door_view(p).uniforms().items():
+            self._prog[name].value = float(value)
+        theme = self.themes.get(p.world_id, PortalTheme())
+        for name, rgb in (
+            ("u_wall_base", theme.base),
+            ("u_wall_line", theme.line),
+            ("u_wall_light", theme.light),
+            ("u_trim_color", theme.trim),
+        ):
+            self._prog[name].value = tuple(c / 255.0 for c in rgb)
+
+    def _count_visible(
+        self,
+        p: Player,
+        depth_arr: np.ndarray | None,
+        portal_z_arr: np.ndarray | None,
+        depth_epsilon_m: float,
+    ) -> int:
+        """Count the pixels that show the other world, with the same math as the CPU reference."""
+        view = door_view(p)
+        if depth_arr is None:
+            return self.projector.count_aperture(view)
+        hits = self.projector.hits(view)
+        z_hit = portal_z_arr if portal_z_arr is not None else self.projector.plane_depth(hits)
+        visible = compute_visible_aperture(hits.aperture(view), depth_arr, z_hit, depth_epsilon_m)
+        return int(np.count_nonzero(visible))
+
     def composite(
         self,
-        images: dict[int, np.ndarray],
+        images: Mapping[int | str, np.ndarray],
         p: Player,
-        bottom_up_by_side: dict[int, bool] | None = None,
+        bottom_up_by_side: Mapping[int | str, bool] | None = None,
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
@@ -321,8 +360,7 @@ class GpuShaderCompositor:
             raise RuntimeError("GpuShaderCompositor is closed")
 
         t0 = time.perf_counter_ns()
-        active_side = int(p.side)
-        remote_side = 1 - active_side
+        active_side, remote_side = image_keys(p, images)
 
         active_arr = self._prepare_upload(images[active_side])
         remote_arr = self._prepare_upload(images[remote_side])
@@ -358,13 +396,7 @@ class GpuShaderCompositor:
             self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
             self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
             self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
-            self._prog["u_px"].value = float(p.x)
-            self._prog["u_pz"].value = float(p.z)
-            self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
-            self._prog["u_sin_yaw"].value = float(math.sin(p.yaw))
-            self._prog["u_cos_pitch"].value = float(math.cos(camera_pitch(p)))
-            self._prog["u_sin_pitch"].value = float(math.sin(camera_pitch(p)))
-            self._prog["u_side"].value = active_side
+            self._set_doorway_uniforms(p)
 
             self._fbo.use()
             self._ctx.viewport = (0, 0, self.width, self.height)
@@ -374,23 +406,7 @@ class GpuShaderCompositor:
             self._fbo.read_into(out, components=3, alignment=1)
         t_after_gpu = time.perf_counter_ns()
 
-        if depth_arr is not None:
-            aperture, _ = mask(p, self.u, self.v)
-            if portal_z_arr is not None:
-                z_hit = portal_z_arr
-            else:
-                fwd, dist, _, _ = plane_hits(p, self.u, self.v)
-                z_hit = np.broadcast_to(
-                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32),
-                    (self.height, self.width),
-                )
-            aperture_px = int(
-                np.count_nonzero(
-                    compute_visible_aperture(aperture, depth_arr, z_hit, depth_epsilon_m)
-                )
-            )
-        else:
-            aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
+        aperture_px = self._count_visible(p, depth_arr, portal_z_arr, depth_epsilon_m)
         self.last_stats = {
             "aperture_px": aperture_px,
             "aperture_frac": aperture_px / float(self.width * self.height),
@@ -402,10 +418,10 @@ class GpuShaderCompositor:
 
     def composite_external_gl_textures(
         self,
-        tex_ids: dict[int, int],
+        tex_ids: Mapping[int | str, int],
         p: Player,
-        bottom_up_by_side: dict[int, bool] | None = None,
-        cpu_images: dict[int, np.ndarray] | None = None,
+        bottom_up_by_side: Mapping[int | str, bool] | None = None,
+        cpu_images: Mapping[int | str, np.ndarray] | None = None,
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
@@ -415,11 +431,10 @@ class GpuShaderCompositor:
             raise RuntimeError("GpuShaderCompositor is closed")
 
         t0 = time.perf_counter_ns()
-        active_side = int(p.side)
-        remote_side = 1 - active_side
+        active_side, remote_side = image_keys(p, tex_ids, cpu_images)
 
-        ext_ids: dict[int, int] = {}
-        cpu_arrs: dict[int, np.ndarray] = {}
+        ext_ids: dict[int | str, int] = {}
+        cpu_arrs: dict[int | str, np.ndarray] = {}
         for side, label in ((active_side, "active"), (remote_side, "remote")):
             if side in tex_ids:
                 tid = int(tex_ids[side])
@@ -493,13 +508,7 @@ class GpuShaderCompositor:
                 self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
                 self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
                 self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
-                self._prog["u_px"].value = float(p.x)
-                self._prog["u_pz"].value = float(p.z)
-                self._prog["u_cos_yaw"].value = float(math.cos(p.yaw))
-                self._prog["u_sin_yaw"].value = float(math.sin(p.yaw))
-                self._prog["u_cos_pitch"].value = float(math.cos(camera_pitch(p)))
-                self._prog["u_sin_pitch"].value = float(math.sin(camera_pitch(p)))
-                self._prog["u_side"].value = active_side
+                self._set_doorway_uniforms(p)
 
                 self._fbo.use()
                 self._ctx.viewport = (0, 0, self.width, self.height)
@@ -516,23 +525,7 @@ class GpuShaderCompositor:
                         gl_bind_texture(_GL_TEXTURE_2D, 0)
         t_after_gpu = time.perf_counter_ns()
 
-        if depth_arr is not None:
-            aperture, _ = mask(p, self.u, self.v)
-            if portal_z_arr is not None:
-                z_hit = portal_z_arr
-            else:
-                fwd, dist, _, _ = plane_hits(p, self.u, self.v)
-                z_hit = np.broadcast_to(
-                    np.where(fwd > 0.0, dist, np.inf).astype(np.float32),
-                    (self.height, self.width),
-                )
-            aperture_px = int(
-                np.count_nonzero(
-                    compute_visible_aperture(aperture, depth_arr, z_hit, depth_epsilon_m)
-                )
-            )
-        else:
-            aperture_px = count_aperture_pixels(p, self.width, self.height, f=self.f, v=self.v)
+        aperture_px = self._count_visible(p, depth_arr, portal_z_arr, depth_epsilon_m)
         self.last_stats = {
             "aperture_px": aperture_px,
             "aperture_frac": aperture_px / float(self.width * self.height),
@@ -576,9 +569,9 @@ class GpuShaderCompositor:
 
     def composite_with_stats(
         self,
-        images: dict[int, np.ndarray],
+        images: Mapping[int | str, np.ndarray],
         p: Player,
-        bottom_up_by_side: dict[int, bool] | None = None,
+        bottom_up_by_side: Mapping[int | str, bool] | None = None,
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,

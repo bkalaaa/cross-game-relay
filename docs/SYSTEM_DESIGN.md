@@ -227,9 +227,11 @@ flowchart TD
   - **Vulkan / D3D `[0, 1]` standard:** `Q_clip = (sgn(C'_x), sgn(C'_y), +1, 1)` → `M_2' = C · (1 / (C' · Q_clip))`
   - **Vulkan / D3D `[1, 0]` reversed-Z:** `Q_clip = (sgn(C'_x), sgn(C'_y), 0, 1)` → `M_2' = M_3 - C · (1 / (C' · Q_clip))`
 - **No OpenGL `[0, 1]` double-remap:** Sampled OpenGL depth textures are already in `[0, 1]`; never apply `d * 0.5 + 0.5`.
-- **Exit clipping today (`--exit-clip`, off by default, ADR-020):** the host computes the plane and sends it with each request to the world seen through the doorway, never to the active one. Each adapter applies it in its own way: the Godot world in its projection matrix, the Panda3D world as a hardware clip plane, the SDK template and the left-handed mock as a per-pixel discard. The sky is exempt. Verified `[SW]` only; not yet run on the `gpu_win32_nt` path.
+- **Exit clipping today (`--exit-clip`, off by default, ADR-020):** the host computes the plane and sends it with each request to the world seen through the doorway, never to the active one. Each adapter applies it in its own way: the Godot world in its projection matrix, the Panda3D world as a hardware clip plane, the SDK template and the left-handed mock as a per-pixel discard. The sky is exempt. The user checked it by eye at commit `5bfe96a` on `[HW: RTX 3060 Ti]` with `--transport gpu` (the `gpu_win32_nt` path); the pixel tests have run on `[SW]` only.
 - **Occlusion independence:** Foreground occlusion always compares the **local** camera's unmodified depth buffer against `z_portal_hit_m` — never the remote camera's oblique-clipped depth buffer. The host therefore asks only the active world for depth.
 - **Depth path today:** depth is an inline `R32_SFLOAT` plane on every transport (a readback, not zero-copy); the shared GPU depth plane shown in the sequence diagram is not built yet. All worlds of a session with depth use one `near_m`/`far_m`, sent in `hello_ack` and reported back with each depth plane (ADR-019).
+- **One doorway, one description:** a `PortalLink` (`link_id`, two `PortalFrame`s with `world_id` and `portal_id`) describes the doorway in every kind of session. The camera in the doorway's frame (`DoorView`) feeds the CPU masks, the pixel count, the hit depth and the shader's uniforms, so they cannot disagree *(ADR-023)*.
+- **Swept crossing:** the whole step of a player is tested against the walls around the doorways. A step into the opening continues in the other world and ends at least `0.05 m` in front of the exit doorway, whatever else stands there; a step into the wall slides along it. In a corner too sharp to slide out of, it ends at the last place where the player can stand. Neither step length nor the direction of the face matters.
 - **Backward crossing invariance:** Because `T_AtoB` transforms both camera orientation and linear velocity by `R_y(π)` (paired with the portal frames), running backward through any upright doorway emerges still facing the original world at identical speed `‖v_B‖ = ‖v_A‖`.
 
 ---
@@ -362,11 +364,11 @@ relay.py                          # Thin CLI & import facade (100% backward-comp
 relay/
   transport/                      # framing.py, cpu_tcp.py, gpu_win32.py, gpu_linux.py, registry.py
   compositor/                     # cpu_rgb.py, gpu_compositor.py, registry.py
-  portal/                         # geometry.py, depth.py (P3), oblique.py (P3)
-  session/                        # supervision.py, handshake.py, session.py, handoff.py (P5)
+  portal/                         # transforms.py (P3), geometry.py, theme.py (P3), depth.py (P3), oblique.py (P3)
+  session/                        # supervision.py, handshake.py, session.py, worlds.py (P3), handoff.py (P5)
   graph.py                        # Multi-world depth-1 router (P4B)
 adapters/<engine>/                # Self-contained drop-in plugins (new engines)
-  adapter.json                    # id, title, platforms, command.{windows,linux}, capabilities
+  adapter.json                    # id, title, platforms, command.{windows,linux}, capabilities, name?, theme?, goal?
 sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 ```
 
@@ -377,11 +379,11 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 
 | Component / Path | Phase(s) | Responsibility | Key Contracts & Verification |
 | :--- | :---: | :--- | :--- |
-| `relay.py` facade + `relay/session/` (`supervision.py`, `handshake.py`, `session.py`) | P0 → P5 | Thin CLI/import facade, process supervision, `hello`/`hello_ack` negotiation, session loop, `--transport cpu` oracle | `test_geometry.py`, `relay.py --check`, zero game-name / `engine_type` grep lint (P4A) |
+| `relay.py` facade + `relay/session/` (`supervision.py`, `handshake.py`, `session.py`, `worlds.py`) | P0 → P5 | Thin CLI/import facade, process supervision, `hello`/`hello_ack` negotiation, session loop, `--transport cpu` oracle | `test_geometry.py`, `relay.py --check`, zero game-name / `engine_type` grep lint (P4A) |
 | `relay/transport/` (`framing.py`, `cpu_tcp.py`, `gpu_win32.py`, `gpu_linux.py`, `registry.py`) | P2 | `uint32_le` framing, CPU TCP inline plane reader, Win32 NT & Linux `SCM_RIGHTS` backends, trait-based transport selection | Framing fuzz suite, `ERR_ADAPTER_MISMATCH` fallback, zero engine-name branches |
 | `analyze_bench.py`, `validate_bench.py` | P1, P2 | Deterministic `--bench` (`hidden`/`partial`/`fullscreen`, `--uncapped`), CSV schema validation, p50/p95/p99 analysis | `bench_frames.csv`, `env_*.json`, mandatory `renderer_kind` tag |
 | `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, native GPU fullscreen compositor (Vulkan 1.3 / D3D12, DXGI `FLIP_DISCARD`), bounded fence watchdog, trait-based compositor selection | Same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
-| `relay/portal/` (`geometry.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
+| `relay/portal/` (`transforms.py`, `geometry.py`, `theme.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
 | `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`) | Framing fuzz suite, JSON Schema validation, `--protocol v0.1` shim |
 | `sdk/adapter_template/`, `tools/relay_conformance.py` | P4A | ~150-line developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator | Clean-dir conformance pass, `adapter.json` trait match, LH-basis mock in Linux CI |
 | `sun/`, `moon.py` (`adapters.json`) & `adapters/<engine>/adapter.json` | P0 → P4B | Independent engine adapters (`Sol`, `Lune`, `Vespera`, future engines) supporting `--transport gpu` and `--transport cpu` | Pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) + Engine Capability Gap matrix |

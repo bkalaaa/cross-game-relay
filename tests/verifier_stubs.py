@@ -117,6 +117,7 @@ class StubVerifySession:
         self.protocol = "v0.2"
         self.requested_compositor = "gpu"
         self.adapters = adapters or STUB_ADAPTERS
+        self.world_ids = [cfg["id"] for cfg in self.adapters]
         self.negotiated = {
             side: {
                 "selected_transport": (
@@ -138,6 +139,11 @@ class StubVerifySession:
 
     def launch(self, godot: str = "") -> None:
         del godot
+
+    def new_player(self, **pose: float) -> Any:
+        from relay.portal.geometry import Player
+
+        return Player(**pose)
 
     def _seal(self, side: int, reason: str) -> None:
         self.peer_states[side] = "SEALED_FALLBACK"

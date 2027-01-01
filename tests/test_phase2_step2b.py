@@ -490,7 +490,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
 
     def test_exited_quarantined_peer_does_not_end_session_while_other_peer_is_slow(self) -> None:
         sess = self._session(0, None)
-        sess._quarantined_sides.add(0)
+        sess._quarantined_sides.add("w0")
         sess.peer_states[0] = "SEALED_FALLBACK"
         adapter = self._connect(sess, 1)
         rgb = bytes(range(self.W * self.H * 3))
@@ -511,7 +511,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
         self.assertGreaterEqual(liveness.call_count, 1)
         self.assertEqual(raw[1], rgb)
         self.assertEqual(raw[0], bytes(len(rgb)))
-        self.assertEqual(sess.peer_states, {0: "SEALED_FALLBACK", 1: "ACTIVE"})
+        self.assertEqual(sess.peer_states, {"w0": "SEALED_FALLBACK", "w1": "ACTIVE"})
 
     def test_dead_quarantined_peer_does_not_mask_a_real_crash(self) -> None:
         sess = self._session(0, 7)
@@ -519,7 +519,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
         self.assertEqual(sess.supervisor.check_alive(ignore={0}), (1, 7))
         self.assertIsNone(sess.supervisor.check_alive(ignore={0, 1}))
 
-        sess._quarantined_sides.add(0)
+        sess._quarantined_sides.add("w0")
         self._connect(sess, 1)
         with self.assertRaisesRegex(RuntimeError, r"'w1' crashed mid-session \(rc=7\)"):
             sess._receive_all_frames_v02(timeout_s=5.0)
@@ -653,8 +653,8 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self.addCleanup(timer.join)
                 elapsed = self._receive(sess)
                 self.assertGreaterEqual(elapsed, 1.0)
-                self.assertEqual(sess.peer_states, {0: "ACTIVE", 1: "ACTIVE"}, sess.last_watchdog_error)
-                self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+                self.assertEqual(sess.peer_states, {"w0": "ACTIVE", "w1": "ACTIVE"}, sess.last_watchdog_error)
+                self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1), "w1": (0, 1)})
                 self.assertEqual(sess.watchdog_timeouts, 0)
 
     def test_reply_that_arrived_during_a_host_stall_is_accepted(self) -> None:
@@ -662,7 +662,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
         with self._stall_host_once(sess, 1.1, before=lambda: self._reply(0)):
             self.assertGreaterEqual(self._receive(sess), 1.1)
         self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1)})
 
     def test_reply_larger_than_the_socket_buffer_survives_a_host_stall(self) -> None:
         # An inline depth plane does not fit in the socket buffer, so the sender is still blocked
@@ -707,7 +707,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
             self._receive(sess)
         self.assertEqual(len(stalls), 1)
         self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1)})
 
     def test_peer_that_trickles_bytes_is_sealed_in_bounded_time(self) -> None:
         # Every visit reads something, but the reply never completes.
@@ -741,13 +741,13 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 sess._receive_all_frames_v02(
                     expected_skip_sides={0}, pending_gpu_slots={1: self.pending[1]}
                 )
-                self.assertEqual(sess.peer_states, {0: "SEALED_FALLBACK", 1: "ACTIVE"})
-                self.assertEqual(sess._last_gpu_ready_slots, {1: (0, 1)})
+                self.assertEqual(sess.peer_states, {"w0": "SEALED_FALLBACK", "w1": "ACTIVE"})
+                self.assertEqual(sess._last_gpu_ready_slots, {"w1": (0, 1)})
 
     def test_dead_cpu_peer_still_ends_the_session_on_a_frame_that_skips_it(self) -> None:
         sess = self._session(None)
         self._connect(sess, 0).close()
-        with self.assertRaisesRegex(RuntimeError, r"Adapter 0 \(w0\) disconnected"):
+        with self.assertRaisesRegex(RuntimeError, r"Adapter 'w0' disconnected"):
             sess._receive_all_frames_v02(timeout_s=5.0, expected_skip_sides={0})
 
     def test_missing_or_partial_reply_is_sealed_in_bounded_time(self) -> None:
@@ -771,7 +771,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self.assertEqual(sess.watchdog_timeouts, 1)
                 self.assertRegex(
                     sess.last_watchdog_error,
-                    rf"side 0 \(w0\) frame 1: {phase.strip()} \d+\.\d ms after dispatch \(budget 200 ms\)",
+                    rf"world 'w0' frame 1: {phase.strip()} \d+\.\d ms after dispatch \(budget 200 ms\)",
                 )
 
     def test_incomplete_fence_is_sealed_in_bounded_time_even_when_the_host_is_late(self) -> None:
@@ -789,7 +789,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self._assert_sealed(sess, 0)
                 self.assertRegex(
                     sess.last_watchdog_error,
-                    r"\(timeout\) on side 0 \(w0\) frame 1: .*fence not complete \(value 1\) "
+                    r"\(timeout\) on world 'w0' frame 1: .*fence not complete \(value 1\) "
                     r"\d+\.\d ms after dispatch",
                 )
 
@@ -846,7 +846,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
         timer.start()
         self.addCleanup(timer.join)
         self._receive(sess)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1), "w1": (0, 1)})
 
     def test_every_default_matches_the_spec(self) -> None:
         import inspect

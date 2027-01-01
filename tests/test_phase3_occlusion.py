@@ -14,7 +14,6 @@ import os
 import sys
 import tempfile
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -45,11 +44,6 @@ _MARKERS = [
     Box((0.0, 2.5, 2.0), (0.5, 0.5, 0.5)),
     Box((0.0, 1.6, 1.5), (0.5, 0.7, 0.5)),
 ]
-
-
-@dataclass
-class PitchedPlayer(Player):
-    pitch: float = 0.0
 
 
 # Strafes past the pillar, so it covers the doorway, its trim and the wall, then turns and tilts.
@@ -184,7 +178,7 @@ class PitchGeometryTests(unittest.TestCase):
             projector = PortalProjector(w, h)
             for x, z, yaw, pitch in VIEWS + [(1.0, 0.4, 0.5, 0.6), (0.0, 4.3, 3.0, 0.2)]:
                 with self.subTest(w=w, x=x, z=z, yaw=yaw, pitch=pitch):
-                    p = PitchedPlayer(x, z, yaw, pitch=pitch)
+                    p = Player(x, z, yaw, pitch=pitch)
                     want, _, _ = projector.project(
                         CameraPose(x, 1.6, z, yaw, pitch), PortalFrame("a", "p", 0, 0, 0, 0)
                     )
@@ -205,15 +199,15 @@ class _SilhouetteMixin(unittest.TestCase):
         without depth shows the doorway, trim or wall. Pixels where both have the same colour are skipped.
         """
         w, h = session.width, session.height
-        sides = set(session.depth_sides)
+        worlds = set(session.depth_worlds)
         in_doorway = 0
         for x, z, yaw, pitch in views:
             with self.subTest(side=side, size=(w, h), x=x, z=z, yaw=yaw, pitch=pitch):
-                p = PitchedPlayer(x, z, yaw, side, pitch=pitch)
-                session.depth_sides = set()
+                p = Player(x, z, yaw, side, pitch=pitch)
+                session.depth_worlds = set()
                 without = surface_rgb(session.frame(p, 0.5))
                 plain = local_rgb(session, side)
-                session.depth_sides = set(sides)
+                session.depth_worlds = set(worlds)
                 with_depth = surface_rgb(session.frame(p, 0.5))
                 local = local_rgb(session, side)
                 np.testing.assert_array_equal(plain, local, "asking for depth changed the image")
@@ -292,7 +286,7 @@ class MockPairOcclusionTests(_SilhouetteMixin):
                 for _ in range(3):
                     s.frame(Player(0.4), 0.0)
                     self.assertFalse(s.last_metrics["has_depth"])
-                self.assertEqual(s.depth_sides, {1})
+                self.assertEqual(s.depth_worlds, {"world_lh"})
                 text = err.getvalue()
                 self.assertEqual(text.count("depth rejected"), 1, text)
                 self.assertIn("'world_rh'", text)

@@ -23,6 +23,61 @@
       "minLength": 1,
       "description": "HUD display label for this world/adapter."
     },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Short name of this world for the window title and saved pictures. Default: id."
+    },
+    "theme": {
+      "type": "object",
+      "description": "sRGB colours of the wall and frame that the host draws around a doorway seen from this world. Neutral greys by default.",
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/rgb"
+        },
+        "line": {
+          "$ref": "#/$defs/rgb"
+        },
+        "light": {
+          "$ref": "#/$defs/rgb"
+        },
+        "trim": {
+          "$ref": "#/$defs/rgb"
+        }
+      },
+      "additionalProperties": false
+    },
+    "goal": {
+      "type": "object",
+      "description": "What the host's HUD counts: frame_resp.hud_kv.score out of target. Without a goal there is no counter.",
+      "required": [
+        "label",
+        "target"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "points": {
+          "type": "array",
+          "description": "Places [x, z] in canonical metres where standing raises the score. relay.py --check visits them.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "platforms": {
       "type": "array",
       "minItems": 1,
@@ -157,6 +212,18 @@
         }
       },
       "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "rgb": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      }
     }
   },
   "allOf": [

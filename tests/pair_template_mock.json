@@ -1,0 +1,47 @@
+{
+  "worlds": [
+    {
+      "world_id": "studio",
+      "manifest_path": "../sdk/adapter_template/adapter.json",
+      "config": {
+        "title": "STUDIO",
+        "name": "Studio"
+      }
+    },
+    {
+      "world_id": "annex",
+      "manifest_path": "mock_lh_adapter.json",
+      "config": {
+        "title": "ANNEX",
+        "name": "Annex"
+      },
+      "bounds": {
+        "min_x": -3.0,
+        "max_x": 3.0,
+        "min_z": 0.001,
+        "max_z": 11.0
+      }
+    }
+  ],
+  "links": [
+    {
+      "link_id": "studio_annex",
+      "portal_a": {
+        "world_id": "studio",
+        "portal_id": "door",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "yaw": 0.0
+      },
+      "portal_b": {
+        "world_id": "annex",
+        "portal_id": "door",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "yaw": 0.0
+      }
+    }
+  ]
+}

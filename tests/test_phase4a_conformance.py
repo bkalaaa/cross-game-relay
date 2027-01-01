@@ -262,7 +262,7 @@ class ProtocolV10SchemaAndHandshakeTests(unittest.TestCase):
             raw, _, _, _, _, _, bytes_rx = sess._receive_all_frames_v02(expected_skip_sides={0})
             self.assertEqual(bytes_rx, 0)
             self.assertEqual(len(raw[0]), 4 * 4 * 3)
-            self.assertIn(0, sess._last_skipped_sides)
+            self.assertIn("w0", sess._last_skipped_sides)
 
             # Rejected when side NOT in expected_skip_sides
             tx.send_frame(

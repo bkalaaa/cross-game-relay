@@ -1,4 +1,8 @@
-"""Modular host Session supporting legacy v0.1 NDJSON and v0.2/v1.0 framed protocols."""
+"""Modular host Session supporting legacy v0.1 NDJSON and v0.2/v1.0 framed protocols.
+
+Worlds are addressed by ``world_id``, which is the adapter's id. Variables called ``side`` in this module
+hold a world_id: one side of the session's one doorway.
+"""
 
 from __future__ import annotations
 
@@ -10,8 +14,9 @@ import selectors
 import socket
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -22,9 +27,16 @@ from relay.compositor.registry import (
     select_compositor,
 )
 from relay.portal.depth import ProjectionRange, depth_without_background
-from relay.portal.geometry import H, HALF, W, Player, camera_pitch, count_aperture_pixels
+from relay.portal.geometry import (
+    DEFAULT_LINK,
+    H,
+    W,
+    Player,
+    default_link,
+    door_view,
+)
 from relay.portal.oblique import exit_clip_plane
-from relay.portal.transforms import CameraPose, PortalFrame
+from relay.portal.transforms import EYE_HEIGHT_M, CameraPose, PortalLink, RoomBounds
 from relay.session.handshake import (
     apply_gpu_args,
     negotiate_hello,
@@ -33,6 +45,7 @@ from relay.session.handshake import (
     resolve_adapter_command,
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
+from relay.session.worlds import WorldInfo, WorldMap
 from relay.transport.barcode import (
     MIN_BARCODE_HEIGHT,
     MIN_BARCODE_WIDTH,
@@ -58,8 +71,6 @@ _REPLY_TRANSFER_GRACE_S = 0.1
 _TRANSFER_POLL_S = 0.005
 _RECV_CHUNK_BYTES = 262144
 
-# The one doorway of a two-world session: at z=0 in both worlds, open towards +z, as in Player.view().
-DOORWAY = PortalFrame("", "doorway", 0.0, 0.0, 0.0, 0.0, width_m=2 * HALF)
 _FOV_Y_RAD = math.pi / 3
 
 
@@ -96,6 +107,8 @@ class Session:
         far_m: float | None = None,
         scene_variant: str = "",
         exit_clip: bool = False,
+        link: PortalLink | None = None,
+        bounds: Mapping[str, RoomBounds] | None = None,
     ) -> None:
         """Create a session.
 
@@ -105,6 +118,11 @@ class Session:
         every world must use; without them, depth or clipping each world keeps its own.
         ``scene_variant`` names one or more test variants of the scenes, joined with "+"; the host only
         passes the names on. All of these need protocol v0.2 or later.
+
+        ``link`` is the doorway between the two worlds; its world_ids are the adapters' ids. The default
+        is a doorway at the origin of both. ``bounds`` gives the room of each world, by world_id; a world
+        without an entry gets the default room. Create players with ``new_player``, or without a link if
+        the doorway is the default one.
         """
         if protocol not in ("v0.1", "v0.2", "v1.0"):
             raise ValueError(
@@ -144,6 +162,14 @@ class Session:
         self.out_dir = out_dir.resolve() if out_dir is not None else None
         self.telemetry = bool(telemetry)
         self.adapters = adapters if adapters is not None else _load_default_adapters()
+        self.world_ids: list[str] = [str(config["id"]) for config in self.adapters]
+        if len(set(self.world_ids)) != len(self.world_ids):
+            raise ValueError(f"Worlds need different ids, got {self.world_ids}")
+        self.worlds = self._world_map(
+            {str(config["id"]): WorldInfo.from_config(config) for config in self.adapters}
+        )
+        self.link = self._resolve_link(link, protocol)
+        self.bounds = self._resolve_bounds(bounds)
         self.protocol = protocol
         self.requested_transport = transport
         self.requested_compositor = compositor
@@ -163,6 +189,7 @@ class Session:
             height=self.height,
             compositor_mode=compositor,
         )
+        self.compositor.themes = {w: info.theme for w, info in self.worlds.items()}
         self.u = self.compositor.u
         self.v = self.compositor.v
         self._win32_gpu_enabled = (
@@ -179,45 +206,127 @@ class Session:
 
         log_dir = (self.out_dir / "logs") if self.out_dir is not None else None
         self.supervisor = ProcessSupervisor(log_dir=log_dir)
-        self.links: dict[int, SocketBuffer] = {}
-        self.channels: dict[int, FrameChannel] = {}
-        self.negotiated: dict[int, dict[str, Any]] = {}
-        self.hud_kv: dict[int, dict[str, Any]] = {}
-        # Sides that can still deliver depth, and how many depth planes each has delivered.
-        self.depth_sides: set[int] = set()
-        self.depth_frames_rx: dict[int, int] = {}
-        self._depth_warned: set[tuple[int, str]] = set()
-        # Sides that can clip, and how many clipped frames each has been asked for.
-        self.clip_sides: set[int] = set()
-        self.clip_frames_tx: dict[int, int] = {}
+        self.links: WorldMap[SocketBuffer] = self._world_map()
+        self.channels: WorldMap[FrameChannel] = self._world_map()
+        self.negotiated: WorldMap[dict[str, Any]] = self._world_map()
+        self.hud_kv: WorldMap[dict[str, Any]] = self._world_map()
+        # Worlds that can still deliver depth, and how many depth planes each has delivered.
+        self.depth_worlds: set[str] = set()
+        self.depth_frames_rx: WorldMap[int] = self._world_map()
+        self._depth_warned: set[tuple[str, str]] = set()
+        # Worlds that can clip, and how many clipped frames each has been asked for.
+        self.clip_worlds: set[str] = set()
+        self.clip_frames_tx: WorldMap[int] = self._world_map()
         self._fov_x_rad = 2.0 * math.atan(self.width / self.height * math.tan(_FOV_Y_RAD / 2))
-        self._gpu_surfaces: dict[int, dict[str, Any]] = {}
-        self._last_gpu_ready_slots: dict[int, tuple[int, int]] = {}
-        self._quarantined_sides: set[int] = set()
-        self._torndown_surface_ids: dict[int, set[str]] = {}
-        self.peer_states: dict[int, str] = {}
+        self._gpu_surfaces: WorldMap[dict[str, Any]] = self._world_map()
+        self._last_gpu_ready_slots: WorldMap[tuple[int, int]] = self._world_map()
+        self._quarantined_sides: set[str] = set()
+        self._torndown_surface_ids: WorldMap[set[str]] = self._world_map()
+        self.peer_states: WorldMap[str] = self._world_map()
         self.watchdog_timeouts: int = 0
         self.last_watchdog_error: str = ""
-        self._last_fence_wait_ms: dict[int, float] = {}
-        self._last_raw_frames: dict[int, bytes] = {}
-        self._last_skipped_sides: set[int] = set()
+        self._last_fence_wait_ms: dict[str, float] = {}
+        self._last_raw_frames: WorldMap[bytes] = self._world_map()
+        self._last_skipped_sides: set[str] = set()
         self.barcode_stats: dict[str, Any] = {
             "checked_frames": 0,
             "tearing_frames": 0,
             "stale_frames": 0,
-            "last_results": {},
+            "last_results": self._world_map(),
         }
         self.serial = 0
-        self.scores = [0] * len(self.adapters)
+        self.scores: WorldMap[int] = self._world_map(dict.fromkeys(self.world_ids, 0))
         self.last_metrics: dict[str, Any] = {}
         self._last_sim_t: float | None = None
 
-    def _is_bottom_up(self, side: int) -> bool:
+    def _world_map(self, items: Mapping[Any, Any] | None = None) -> WorldMap[Any]:
+        """State per world: an empty map, or one filled from ``items`` (by world_id or position)."""
+        out: WorldMap[Any] = WorldMap(self.world_ids)
+        for key, value in (items or {}).items():
+            out[key] = value
+        return out
+
+    def _world_set(self, keys: Any) -> set[str]:
+        """Return the world_ids of ``keys``, which can also be positions in the session."""
+        return set(self._world_map(dict.fromkeys(keys)))
+
+    def _index(self, world_id: str) -> int:
+        """The world's position in the session, which is also its process's in the supervisor."""
+        return self.world_ids.index(world_id)
+
+    def _resolve_link(self, link: PortalLink | None, protocol: str) -> PortalLink | None:
+        if link is None:
+            return default_link(*self.world_ids) if len(self.world_ids) == 2 else None
+        if len(self.world_ids) != 2 or set(link.world_ids) != set(self.world_ids):
+            raise ValueError(
+                f"Link {link.link_id!r} joins worlds {link.world_ids}, but the session has {self.world_ids}"
+            )
+        if protocol == "v0.1" and (link.portal_a.y != 0.0 or link.portal_b.y != 0.0):
+            raise ValueError("A raised doorway needs protocol v0.2: v0.1 cannot send a camera height")
+        if link.portal_a.world_id != self.world_ids[0]:
+            # The same doorway, described from the first world, so that Player.side counts like the session.
+            link = PortalLink(link.link_id, link.portal_b, link.portal_a)
+        return link
+
+    def _resolve_bounds(self, bounds: Mapping[str, RoomBounds] | None) -> dict[str, RoomBounds]:
+        unknown = sorted(set(bounds or {}) - set(self.world_ids))
+        if unknown:
+            raise ValueError(f"bounds given for unknown world(s) {unknown}; the session has {self.world_ids}")
+        rooms = {w: (bounds or {}).get(w, RoomBounds()) for w in self.world_ids}
+        if self.link is not None:
+            for portal in (self.link.portal_a, self.link.portal_b):
+                try:
+                    rooms[portal.world_id].require_doorway(portal)
+                except ValueError as exc:
+                    if portal.world_id in (bounds or {}):
+                        raise
+                    raise ValueError(
+                        f"{exc}. That is the default room: set `bounds` for world {portal.world_id!r}"
+                    ) from exc
+        return rooms
+
+    def new_player(self, world_id: str | None = None, **pose: float) -> Player:
+        """Place a player in front of the doorway in ``world_id`` (default: the first world), looking at it.
+
+        ``x``, ``z`` and ``yaw`` are measured from the doorway: see ``Player.in_front_of``.
+        """
+        if self.link is None:
+            raise ValueError(f"A player needs a session with two worlds, this one has {self.world_ids}")
+        return Player.in_front_of(self.link, world_id or self.world_ids[0], self.bounds, **pose)
+
+    def _adopt(self, p: Player) -> Player:
+        """Return ``p`` in terms of this session's link and world_ids.
+
+        Players made without a link number the worlds in the session's order. A player with another
+        doorway is refused: it would walk through one doorway and be shown another.
+        """
+        if p.link is self.link:
+            return p
+        if self.link is None:
+            raise ValueError(f"frame() needs a session with two worlds, this one has {self.world_ids}")
+        if p.link is DEFAULT_LINK:
+            world_id = self.world_ids[p.side]
+        else:
+            world_id = p.world_id
+        if world_id in self.world_ids:
+            reverse = self.link.leaves_from(world_id)
+            theirs = p.link.endpoints(p.link.leaves_from(p.world_id))
+            if all(
+                replace(a, world_id="", portal_id="") == replace(b, world_id="", portal_id="")
+                for a, b in zip(theirs, self.link.endpoints(reverse))
+            ):
+                return replace(p, link=self.link, world_id=world_id)
+        raise ValueError(
+            f"The player is in world {p.world_id!r} of link {p.link.link_id!r}, which is not this session's "
+            f"doorway {self.link.link_id!r} {self.link.world_ids}; create players with Session.new_player()"
+        )
+
+    def _is_bottom_up(self, side: str) -> bool:
         if self.protocol in ("v0.2", "v1.0") and side in self.negotiated:
             origin = self.negotiated[side]["selected_features"].get("origin")
             if origin in ("top_left", "bottom_left"):
                 return origin == "bottom_left"
-        return bool(self.adapters[side].get("bottom_up", False))
+        return bool(self.adapters[self._index(side)].get("bottom_up", False))
 
     def _default_gpu_ring_factory(self, width: int, height: int, slot_count: int) -> Any:
         from relay.transport.d3d12_ring import D3D12SharedRing
@@ -252,7 +361,7 @@ class Session:
 
     def _teardown_gpu_surface(
         self,
-        side: int,
+        side: str,
         *,
         quarantine_slot: int | None = None,
         reason: str = "",
@@ -356,7 +465,7 @@ class Session:
                         self.supervisor.spawn(cmd + extra, adapter_id=config["id"], env=env)
 
                 deadline = time.monotonic() + connect_timeout_s
-                names = [a["id"] for a in self.adapters]
+                names = self.world_ids
                 allowed_ids = set(names)
                 connected_ids: set[str] = set()
 
@@ -394,11 +503,11 @@ class Session:
                             len(hello) != 2
                             or hello[0] not in names
                             or hello[1] != token
-                            or names.index(hello[0]) in self.links
+                            or hello[0] in self.links
                         ):
                             sbuf.close()
                             continue
-                        side = names.index(hello[0])
+                        side = hello[0]
                         self.links[side] = sbuf
                     else:
                         channel = FrameChannel(sbuf)
@@ -554,7 +663,7 @@ class Session:
                                 )
                             continue
 
-                        side = names.index(adapter_id)
+                        side = adapter_id
                         if gpu_surface_pending is not None and child_surface_init is not None:
                             surface_id = gpu_surface_pending["surface_id"]
                             try:
@@ -644,13 +753,13 @@ class Session:
                         self.peer_states[side] = "ACTIVE"
                         report_missing_variants(adapter_id, self.scene_variant, msg)
             if self.request_depth:
-                self.depth_sides = self._sides_with(
+                self.depth_worlds = self._worlds_with(
                     "depth_plane",
                     "Foreground occlusion",
                     "adapter has no depth plane, so the doorway is drawn over its foreground objects",
                 )
             if self.exit_clip:
-                self.clip_sides = self._sides_with(
+                self.clip_worlds = self._worlds_with(
                     "oblique_clip",
                     "Exit clipping",
                     "adapter has no clip mode, so objects behind its doorway can block the view into it",
@@ -659,32 +768,31 @@ class Session:
             self.close()
             raise
 
-    def _sides_with(self, feature: str, title: str, without: str) -> set[int]:
-        """Return the sides that negotiated ``feature`` and report them once."""
-        sides = {s for s, ack in self.negotiated.items() if ack["selected_features"].get(feature)}
-        ids = {s: self.adapters[s]["id"] for s in sorted(self.negotiated)}
-        report_feature(title, list(ids.values()), {ids[s] for s in sides}, without)
-        return sides
+    def _worlds_with(self, feature: str, title: str, without: str) -> set[str]:
+        """Return the worlds that negotiated ``feature`` and report them once."""
+        worlds = {w for w, ack in self.negotiated.items() if ack["selected_features"].get(feature)}
+        report_feature(title, [w for w in self.world_ids if w in self.negotiated], worlds, without)
+        return worlds
 
-    def _exit_clip_plane(self, side: int, view: dict[str, Any], pitch: float) -> list[float] | None:
-        """Return the clip plane for one world's view of this frame, None for the active world."""
-        if view["active"] or side not in self.clip_sides:
+    def _exit_clip_plane(self, p: Player, cam: CameraPose) -> list[float] | None:
+        """Return the clip plane for the world that draws ``cam``, None for the player's own world."""
+        if cam.world_id == p.world_id or cam.world_id not in self.clip_worlds:
             return None
-        cam = CameraPose(view["x"], 1.6, view["z"], view["yaw"], pitch)
-        return exit_clip_plane(DOORWAY, cam, self.projection, self._fov_x_rad, _FOV_Y_RAD)
+        exit_portal = self.link.endpoints(self.link.leaves_from(p.world_id))[1]
+        return exit_clip_plane(exit_portal, cam, self.projection, self._fov_x_rad, _FOV_Y_RAD)
 
-    def _warn_depth(self, side: int, reason: str) -> None:
+    def _warn_depth(self, side: str, reason: str) -> None:
         if (side, reason) not in self._depth_warned:
             self._depth_warned.add((side, reason))
-            print(f"[relay] World {self.adapters[side]['id']!r}: {reason}", file=sys.stderr)
+            print(f"[relay] World {side!r}: {reason}", file=sys.stderr)
 
-    def _accept_depth(self, side: int, msg: dict[str, Any]) -> bool:
+    def _accept_depth(self, side: str, msg: dict[str, Any]) -> bool:
         """Check the near and far planes reported with a depth plane; a mismatch rejects the depth.
 
         The world itself stays usable. Only its foreground occlusion is switched off, because its
         depth may be scaled or clipped differently from what the host expects.
         """
-        if not self.request_depth or side not in self.depth_sides:
+        if not self.request_depth or side not in self.depth_worlds:
             return False
         reported = msg.get("projection")
         if reported is None:
@@ -694,7 +802,7 @@ class Session:
             return True
         problem = self.projection.mismatch(reported)
         if problem:
-            self.depth_sides.discard(side)
+            self.depth_worlds.discard(side)
             self._warn_depth(side, f"depth rejected, foreground occlusion is off there: {problem}")
             return False
         return True
@@ -702,18 +810,18 @@ class Session:
     def _receive_all_frames_v01(
         self,
         timeout_s: float = 10.0,
-    ) -> tuple[dict[int, bytes], dict[int, dict[str, int]], float, float, str]:
+    ) -> tuple[dict[str, bytes], dict[str, dict[str, int]], float, float, str]:
         expected_bytes = self.width * self.height * 3
-        pending: dict[int, dict[str, Any]] = {
+        pending: dict[str, dict[str, Any]] = {
             side: {"header_done": False, "size": expected_bytes, "telemetry": {}}
             for side in self.links
         }
-        raw_frames: dict[int, bytes] = {}
-        adapter_tel: dict[int, dict[str, int]] = {}
+        raw_frames: dict[str, bytes] = self._world_map()
+        adapter_tel: dict[str, dict[str, int]] = {}
         t_start = time.perf_counter_ns()
         t_first: int | None = None
         t_second: int | None = None
-        straggler_side = 0
+        straggler_side = self.world_ids[0]
 
         sel = selectors.DefaultSelector()
         try:
@@ -734,11 +842,11 @@ class Session:
                         if line is not None:
                             parts = line.decode("utf-8").split()
                             if len(parts) not in (3, 7):
-                                raise ValueError(f"Invalid header from side {side}: {line!r}")
+                                raise ValueError(f"Invalid header from world {side!r}: {line!r}")
                             seq, score, size = int(parts[0]), int(parts[1]), int(parts[2])
                             if seq != self.serial or size != expected_bytes:
                                 raise ValueError(
-                                    f"Header mismatch from side {side}: {line!r} "
+                                    f"Header mismatch from world {side!r}: {line!r} "
                                     f"(expected seq={self.serial}, size={expected_bytes})"
                                 )
                             self.scores[side] = score
@@ -790,7 +898,7 @@ class Session:
                     except (BlockingIOError, InterruptedError):
                         continue
                     if n == 0:
-                        raise RuntimeError(f"Adapter {side} ({self.adapters[side]['id']}) disconnected")
+                        raise RuntimeError(f"Adapter {side!r} disconnected")
         finally:
             sel.close()
 
@@ -798,12 +906,12 @@ class Session:
         t_second_ns = t_second if t_second is not None else t_first_ns
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
         host_wait_second_ms = (t_second_ns - t_first_ns) / 1e6
-        straggler_id = self.adapters[straggler_side]["id"]
+        straggler_id = straggler_side
         return raw_frames, adapter_tel, host_wait_first_ms, host_wait_second_ms, straggler_id
 
-    def _producer_gone(self, side: int) -> bool:
+    def _producer_gone(self, side: str) -> bool:
         """Non-blocking check that a GPU producer's process ended or its socket closed."""
-        if self.supervisor.has_exited(side):
+        if self.supervisor.has_exited(self._index(side)):
             return True
         channel = self.channels.get(side)
         if channel is None:
@@ -815,7 +923,7 @@ class Session:
         except OSError:
             return True
 
-    def _await_producer_fence(self, side: int, fence_value: int, deadline: float) -> str:
+    def _await_producer_fence(self, side: str, fence_value: int, deadline: float) -> str:
         """Poll a producer fence until ``deadline``; return "" if complete, else why not.
 
         The fence always gets one fresh sample after the deadline or after the producer is seen
@@ -842,12 +950,12 @@ class Session:
     def _receive_all_frames_v02(
         self,
         timeout_s: float = 10.0,
-        expected_skip_sides: set[int] | None = None,
-        pending_gpu_slots: dict[int, int] | None = None,
+        expected_skip_sides: set[str] | None = None,
+        pending_gpu_slots: dict[str, int] | None = None,
     ) -> tuple[
-        dict[int, bytes],
-        dict[int, np.ndarray],
-        dict[int, dict[str, int]],
+        dict[str, bytes],
+        dict[str, np.ndarray],
+        dict[str, dict[str, int]],
         float,
         float,
         str,
@@ -855,18 +963,18 @@ class Session:
     ]:
         expected_bytes = self.width * self.height * 3
         expected_depth_bytes = self.width * self.height * 4
-        skip_sides = expected_skip_sides if expected_skip_sides is not None else set()
-        gpu_pending = pending_gpu_slots if pending_gpu_slots is not None else {}
-        actual_skipped_sides: set[int] = set()
-        gpu_ready_slots: dict[int, tuple[int, int]] = {}
-        raw_frames: dict[int, bytes] = {}
-        depth_frames: dict[int, np.ndarray] = {}
-        bytes_rx_by_side: dict[int, int] = {}
-        adapter_tel: dict[int, dict[str, int]] = {}
+        skip_sides = self._world_set(expected_skip_sides or ())
+        gpu_pending = self._world_map(pending_gpu_slots)
+        actual_skipped_sides: set[str] = set()
+        gpu_ready_slots: dict[str, tuple[int, int]] = self._world_map()
+        raw_frames: dict[str, bytes] = self._world_map()
+        depth_frames: dict[str, np.ndarray] = {}
+        bytes_rx_by_side: dict[str, int] = {}
+        adapter_tel: dict[str, dict[str, int]] = {}
         t_start = time.perf_counter_ns()
         t_first: int | None = None
         t_second: int | None = None
-        straggler_side = 0
+        straggler_side = self.world_ids[0]
 
         expected_sides = set(self.channels.keys()) | set(self._quarantined_sides)
         for qside in self._quarantined_sides:
@@ -883,7 +991,7 @@ class Session:
             for side in gpu_pending
             if side in self.channels
         }
-        transfer_limits: dict[int, float] = {}
+        transfer_limits: dict[str, float] = {}
         # Reads that a reply already in the socket can need after its grace has run out: enough for
         # the largest reply, plus a few short reads. This keeps the overrun bounded.
         late_reads_left = dict.fromkeys(
@@ -891,7 +999,7 @@ class Session:
         )
         self._last_fence_wait_ms = {}
 
-        def _sealable(rside: int) -> bool:
+        def _sealable(rside: str) -> bool:
             """True for a peer on the GPU path, including one skipped this frame, which has no slot."""
             return rside in gpu_pending or (
                 rside in self._gpu_surfaces and rside not in self._quarantined_sides
@@ -899,7 +1007,7 @@ class Session:
 
         def _fallback_gpu_side(
             sel_obj: selectors.BaseSelector,
-            fside: int,
+            fside: str,
             *,
             reason: str,
             is_timeout: bool = False,
@@ -935,9 +1043,8 @@ class Session:
                 t_second = now_ns
                 straggler_side = fside
 
-        def _recv_side(sel_obj: selectors.BaseSelector, rside: int) -> int | None:
+        def _recv_side(sel_obj: selectors.BaseSelector, rside: str) -> int | None:
             """Read once without blocking. Returns bytes read (0: none waiting), None if ``rside`` was sealed."""
-            aid = self.adapters[rside]["id"]
             try:
                 n = self.channels[rside].recv_some(_RECV_CHUNK_BYTES)
             except (BlockingIOError, InterruptedError):
@@ -945,13 +1052,13 @@ class Session:
             except OSError as exc:
                 if not _sealable(rside):
                     raise
-                reason = f"GPU adapter side {rside} ({aid}) socket error mid-frame: {exc}"
+                reason = f"GPU world {rside!r} socket error mid-frame: {exc}"
             else:
                 if n > 0:
                     return n
                 if not _sealable(rside):
-                    raise RuntimeError(f"Adapter {rside} ({aid}) disconnected")
-                reason = f"GPU adapter side {rside} ({aid}) disconnected mid-frame"
+                    raise RuntimeError(f"Adapter {rside!r} disconnected")
+                reason = f"GPU world {rside!r} disconnected mid-frame"
             _fallback_gpu_side(sel_obj, rside, reason=reason)
             return None
 
@@ -961,7 +1068,7 @@ class Session:
                     _recv_side(sel, key.data)
 
         def _extract_inline_depth(
-            side: int,
+            side: str,
             inline_meta: list[dict[str, Any]],
             planes: list[bytes],
         ) -> bytes | None:
@@ -979,7 +1086,7 @@ class Session:
                     ):
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
-                            f"Depth plane byte count mismatch from side {side}: "
+                            f"Depth plane byte count mismatch from world {side!r}: "
                             f"got {len(payload)}, expected {expected_depth_bytes}",
                         )
                     depth_payload = payload
@@ -1018,7 +1125,7 @@ class Session:
                             _fallback_gpu_side(
                                 sel,
                                 side,
-                                reason=f"Adapter side {side} reported error: {msg.get('detail')}",
+                                reason=f"World {side!r} reported error: {msg.get('detail')}",
                             )
                             continue
                         raise ProtocolError(
@@ -1032,27 +1139,27 @@ class Session:
                     if mtype != "frame_resp":
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
-                            f"Unexpected message type {mtype!r} from side {side}",
+                            f"Unexpected message type {mtype!r} from world {side!r}",
                         )
                     frame_id = msg.get("frame_id")
                     if isinstance(frame_id, bool) or not isinstance(frame_id, int):
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
-                            f"Invalid frame_id {frame_id!r} from side {side}",
+                            f"Invalid frame_id {frame_id!r} from world {side!r}",
                         )
                     if frame_id < self.serial:
                         # Drop stale/late replies per Section 4.4.
                         continue
                     if frame_id > self.serial:
                         raise ValueError(
-                            f"Future frame_id {frame_id} from side {side} (expected {self.serial})"
+                            f"Future frame_id {frame_id} from world {side!r} (expected {self.serial})"
                         )
                     status = msg.get("status", "ok")
                     depth_payload: bytes | None = None
                     if status == "skipped":
                         if side not in skip_sides:
                             raise RuntimeError(
-                                f"Adapter side {side} returned status 'skipped' when skip_render was False"
+                                f"World {side!r} returned status 'skipped' when skip_render was False"
                             )
                         actual_skipped_sides.add(side)
                         bytes_rx_by_side[side] = 0
@@ -1064,10 +1171,10 @@ class Session:
                             _fallback_gpu_side(
                                 sel,
                                 side,
-                                reason=f"Adapter side {side} returned status {status!r}",
+                                reason=f"World {side!r} returned status {status!r}",
                             )
                             continue
-                        raise RuntimeError(f"Adapter side {side} returned status {status!r}")
+                        raise RuntimeError(f"World {side!r} returned status {status!r}")
                     elif (
                         side in gpu_pending
                         and "surface_slot" in msg
@@ -1079,12 +1186,12 @@ class Session:
                         if isinstance(slot_val, bool) or not isinstance(slot_val, int):
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"Invalid surface_slot {slot_val!r} from side {side}",
+                                f"Invalid surface_slot {slot_val!r} from world {side!r}",
                             )
                         if slot_val != gpu_pending[side]:
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"surface_slot mismatch from side {side}: "
+                                f"surface_slot mismatch from world {side!r}: "
                                 f"got {slot_val}, expected {gpu_pending[side]}",
                             )
                         if (
@@ -1094,13 +1201,13 @@ class Session:
                         ):
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"Invalid fence_value {fence_val!r} from side {side}",
+                                f"Invalid fence_value {fence_val!r} from world {side!r}",
                             )
                         msg_surface_id = msg.get("surface_id")
                         if msg_surface_id is not None and str(msg_surface_id) != surf_info["surface_id"]:
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"surface_id mismatch from side {side}: "
+                                f"surface_id mismatch from world {side!r}: "
                                 f"got {msg_surface_id!r}, expected {surf_info['surface_id']!r}",
                             )
                         inline_meta = msg.get("inline_planes") or []
@@ -1123,8 +1230,8 @@ class Session:
                                 sel,
                                 side,
                                 reason=(
-                                    f"GPU fence watchdog ({fence_failure}) on side {side} "
-                                    f"({self.adapters[side]['id']}) frame {frame_id}: {exc}"
+                                    f"GPU fence watchdog ({fence_failure}) on world {side!r} "
+                                    f"frame {frame_id}: {exc}"
                                 ),
                                 is_timeout=True,
                             )
@@ -1161,12 +1268,12 @@ class Session:
                             else:
                                 raise ProtocolError(
                                     ERR_FORMAT_UNSUPPORTED,
-                                    f"Color plane byte count mismatch from side {side}: got None, expected {expected_bytes}",
+                                    f"Color plane byte count mismatch from world {side!r}: got None, expected {expected_bytes}",
                                 )
                         elif len(color_payload) != expected_bytes:
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
-                                f"Color plane byte count mismatch from side {side}: got {len(color_payload)}, expected {expected_bytes}",
+                                f"Color plane byte count mismatch from world {side!r}: got {len(color_payload)}, expected {expected_bytes}",
                             )
                         else:
                             bytes_rx_by_side[side] = len(color_payload)
@@ -1237,8 +1344,8 @@ class Session:
                             sel,
                             gside,
                             reason=(
-                                f"GPU frame_resp watchdog timeout on side {gside} "
-                                f"({self.adapters[gside]['id']}) frame {self.serial}: "
+                                f"GPU frame_resp watchdog timeout on world {gside!r} "
+                                f"frame {self.serial}: "
                                 f"{'reply incomplete' if partial else 'no reply'} "
                                 f"{elapsed_ms:.1f} ms after dispatch "
                                 f"(budget {self.gpu_watchdog_timeout_ms:.0f} ms)"
@@ -1265,23 +1372,21 @@ class Session:
                     # A quarantined peer exits normally once its channel is closed. A GPU peer that
                     # already delivered this frame is sealed on the next one if it has died since.
                     delivered = {s for s in self._gpu_surfaces if s in raw_frames}
-                    dead = self.supervisor.check_alive(ignore=self._quarantined_sides | delivered)
+                    dead = self.supervisor.check_alive(
+                        ignore={self._index(s) for s in self._quarantined_sides | delivered}
+                    )
                     if dead is not None:
                         idx, rc = dead
-                        if _sealable(idx):
-                            gpu_deadlines.pop(idx, None)
+                        dead_side = self.world_ids[idx]
+                        if _sealable(dead_side):
+                            gpu_deadlines.pop(dead_side, None)
                             _fallback_gpu_side(
                                 sel,
-                                idx,
-                                reason=(
-                                    f"GPU adapter '{self.adapters[idx]['id']}' crashed mid-frame "
-                                    f"(rc={rc})"
-                                ),
+                                dead_side,
+                                reason=f"GPU adapter '{dead_side}' crashed mid-frame (rc={rc})",
                             )
                             continue
-                        raise RuntimeError(
-                            f"Adapter '{self.adapters[idx]['id']}' crashed mid-session (rc={rc})"
-                        )
+                        raise RuntimeError(f"Adapter '{dead_side}' crashed mid-session (rc={rc})")
                     continue
                 _read_ready(events)
         finally:
@@ -1293,7 +1398,7 @@ class Session:
         t_second_ns = t_second if t_second is not None else t_first_ns
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
         host_wait_second_ms = (t_second_ns - t_first_ns) / 1e6
-        straggler_id = self.adapters[straggler_side]["id"]
+        straggler_id = straggler_side
         bytes_rx_total = sum(bytes_rx_by_side.values())
         return (
             raw_frames,
@@ -1309,43 +1414,45 @@ class Session:
         self,
         p: Player,
         t: float,
-        oblique_clip_planes: dict[int, list[float]] | None = None,
+        oblique_clip_planes: dict[str, list[float]] | None = None,
     ) -> Any:
-        validated_clip_planes: dict[int, list[float]] = {}
+        """Draw one frame for ``p``. ``oblique_clip_planes`` overrides the clip plane of single worlds."""
+        p = self._adopt(p)
+        validated_clip_planes: dict[str, list[float]] = self._world_map()
         if oblique_clip_planes is not None:
             for side_key, raw_plane in oblique_clip_planes.items():
                 if raw_plane is None:
                     continue
                 if isinstance(raw_plane, (str, bytes, bytearray)):
                     raise ValueError(
-                        f"Expected 4-float oblique clip plane for side {side_key}, got {raw_plane!r}"
+                        f"Expected 4-float oblique clip plane for world {side_key!r}, got {raw_plane!r}"
                     )
                 try:
                     items = list(raw_plane)
                 except TypeError as exc:
                     raise ValueError(
-                        f"Expected 4-float oblique clip plane for side {side_key}, got {raw_plane!r}"
+                        f"Expected 4-float oblique clip plane for world {side_key!r}, got {raw_plane!r}"
                     ) from exc
                 if len(items) != 4:
                     raise ValueError(
-                        f"Expected 4-float oblique clip plane for side {side_key}, got {len(items)} values"
+                        f"Expected 4-float oblique clip plane for world {side_key!r}, got {len(items)} values"
                     )
                 coeffs: list[float] = []
                 for val in items:
                     if isinstance(val, bool):
                         raise ValueError(
-                            f"Invalid oblique clip plane coefficient for side {side_key}: {val!r}"
+                            f"Invalid oblique clip plane coefficient for world {side_key!r}: {val!r}"
                         )
                     fval = float(val)
                     if not math.isfinite(fval):
                         raise ValueError(
-                            f"Non-finite oblique clip plane coefficient for side {side_key}: {val!r}"
+                            f"Non-finite oblique clip plane coefficient for world {side_key!r}: {val!r}"
                         )
                     coeffs.append(fval)
                 nx, ny, nz, _ = coeffs
                 if nx * nx + ny * ny + nz * nz <= 1e-12:
                     raise ValueError(
-                        f"Degenerate zero-normal oblique clip plane for side {side_key}: {coeffs!r}"
+                        f"Degenerate zero-normal oblique clip plane for world {side_key!r}: {coeffs!r}"
                     )
                 validated_clip_planes[side_key] = coeffs
 
@@ -1356,21 +1463,15 @@ class Session:
 
         skip_hidden = False
         if self.skip_hidden_render:
-            aperture_est = count_aperture_pixels(
-                p,
-                self.width,
-                self.height,
-                f=self.compositor.f,
-                v=self.compositor.v,
-            )
+            aperture_est = self.compositor.projector.count_aperture(door_view(p))
             skip_hidden = aperture_est == 0
 
-        depth_frames: dict[int, np.ndarray] = {}
-        pending_gpu_slots: dict[int, int] = {}
+        depth_frames: dict[str, np.ndarray] = {}
+        pending_gpu_slots: dict[str, int] = {}
         if self.protocol == "v0.1":
-            if camera_pitch(p) != 0.0:
-                # v0.1 cannot send pitch, so the doorway must be drawn without it too.
-                p = Player(p.x, p.z, p.yaw, p.side)
+            if p.pitch != 0.0 or p.y != EYE_HEIGHT_M:
+                # v0.1 cannot send pitch or height, so the doorway must be drawn without them too.
+                p = Player(p.x, p.z, p.yaw, link=self.link, world_id=p.world_id)
             self._last_skipped_sides = set()
             self._last_gpu_ready_slots = {}
             for side, sbuf in self.links.items():
@@ -1384,14 +1485,14 @@ class Session:
             )
             bytes_rx_total = sum(len(b) for b in raw_frames.values())
         else:
-            expected_skip_sides: set[int] = set()
-            pitch = camera_pitch(p)
+            expected_skip_sides: set[str] = set()
             for side in list(self.channels.keys()):
                 if side in self._quarantined_sides:
                     continue
                 channel = self.channels[side]
-                view = p.view(side)
-                skip_this_side = bool(skip_hidden and not view["active"])
+                cam = p.camera_in(side)
+                active = side == p.world_id
+                skip_this_side = bool(skip_hidden and not active)
                 if skip_this_side:
                     expected_skip_sides.add(side)
                 req = {
@@ -1399,14 +1500,14 @@ class Session:
                     "frame_id": self.serial,
                     "sim_time_s": t,
                     "dt_s": dt_s,
-                    "active": bool(view["active"]),
+                    "active": active,
                     "skip_render": skip_this_side,
                     "camera": {
-                        "x": view["x"],
-                        "y": 1.6,
-                        "z": view["z"],
-                        "yaw": view["yaw"],
-                        "pitch": pitch,
+                        "x": cam.x,
+                        "y": cam.y,
+                        "z": cam.z,
+                        "yaw": cam.yaw,
+                        "pitch": cam.pitch,
                     },
                 }
                 surf_info = self._gpu_surfaces.get(side)
@@ -1418,13 +1519,13 @@ class Session:
                     pending_gpu_slots[side] = slot_idx
                 # Occlusion only compares the active world's own depth with the doorway plane, so
                 # the world behind the doorway does not have to send any.
-                if view["active"] and side in self.depth_sides:
+                if active and side in self.depth_worlds:
                     req["request_depth"] = True
                 # A plane belongs to this one request: without the field the adapter must not clip, so a
                 # crossing cannot leave a plane behind.
                 clip_plane = validated_clip_planes.get(side)
                 if clip_plane is None and not skip_this_side:
-                    clip_plane = self._exit_clip_plane(side, view, pitch)
+                    clip_plane = self._exit_clip_plane(p, cam)
                 if clip_plane is not None:
                     req["oblique_clip_plane"] = clip_plane
                     self.clip_frames_tx[side] = self.clip_frames_tx.get(side, 0) + 1
@@ -1440,7 +1541,7 @@ class Session:
                         self._teardown_gpu_surface(
                             side,
                             quarantine_slot=slot_idx,
-                            reason=f"GPU frame_req send failed on side {side}: {exc}",
+                            reason=f"GPU frame_req send failed on world {side!r}: {exc}",
                         )
                         popped = self.channels.pop(side, None)
                         if popped is not None:
@@ -1463,9 +1564,9 @@ class Session:
         t_after_recv = time.perf_counter_ns()
 
         gpu_ready_slots = dict(self._last_gpu_ready_slots) if self.protocol != "v0.1" else {}
-        images: dict[int, Any] = {}
-        bottom_up_by_side: dict[int, bool] = {}
-        barcode_this_frame: dict[int, dict[str, Any]] = {}
+        images: dict[str, Any] = {}
+        bottom_up_by_side: dict[str, bool] = {}
+        barcode_this_frame: dict[str, dict[str, Any]] = self._world_map()
         for side, raw in raw_frames.items():
             bottom_up = self._is_bottom_up(side)
             bottom_up_by_side[side] = bottom_up
@@ -1491,14 +1592,14 @@ class Session:
                 images[side] = self.compositor.normalize_buffer(raw, bottom_up=bottom_up)
         t_after_flip = time.perf_counter_ns()
 
-        z_local_m = depth_frames.get(p.side)
+        z_local_m = depth_frames.get(p.world_id)
         if z_local_m is not None:
             z_local_m = depth_without_background(z_local_m, self.projection.far_m)
-        elif p.side in self.depth_sides and p.side not in self._quarantined_sides:
-            self._warn_depth(p.side, "advertises depth but sent none when asked")
+        elif p.world_id in self.depth_worlds and p.world_id not in self._quarantined_sides:
+            self._warn_depth(p.world_id, "advertises depth but sent none when asked")
         if gpu_ready_slots and isinstance(self.compositor, GpuShaderCompositor):
-            ext_tex_ids: dict[int, int] = {}
-            release_plan: list[tuple[int, int, int]] = []
+            ext_tex_ids: dict[str, int] = {}
+            release_plan: list[tuple[str, int, int]] = []
             with self.compositor._ctx:
                 for side, (slot_idx, write_fence) in gpu_ready_slots.items():
                     surf_info = self._gpu_surfaces[side]
@@ -1542,7 +1643,7 @@ class Session:
                     except Exception as exc:
                         self._teardown_gpu_surface(
                             side,
-                            reason=f"slot_release send failed on side {side}: {exc}",
+                            reason=f"slot_release send failed on world {side!r}: {exc}",
                         )
                         popped = self.channels.pop(side, None)
                         if popped is not None:
@@ -1572,8 +1673,7 @@ class Session:
         )
         adapter_telemetry: dict[str, dict[str, float]] = {}
         max_adapter_ms = 0.0
-        for side in sorted(active_sides):
-            aid = self.adapters[side]["id"]
+        for side in (w for w in self.world_ids if w in active_sides):
             tel = adapter_tel.get(side, {})
             entry = {
                 "render_ms": tel.get("render_us", 0) / 1000.0,
@@ -1581,7 +1681,7 @@ class Session:
                 "convert_ms": tel.get("convert_us", 0) / 1000.0,
                 "ipc_send_ms": tel.get("ipc_send_us", 0) / 1000.0,
             }
-            adapter_telemetry[aid] = entry
+            adapter_telemetry[side] = entry
             total = sum(entry.values())
             if total > max_adapter_ms:
                 max_adapter_ms = total
@@ -1589,7 +1689,11 @@ class Session:
 
         self.last_metrics = {
             "frame_id": self.serial,
-            "side": p.side,
+            "world_id": p.world_id,
+            "portal_id": p.portal.portal_id,
+            "link_id": self.link.link_id,
+            # The world's position in the session, for tools and reports that number the worlds.
+            "side": self._index(p.world_id),
             "aperture_px": comp_stats["aperture_px"],
             "aperture_frac": comp_stats["aperture_frac"],
             "dispatch_ms": (t_after_dispatch - t_frame_start) / 1e6,
@@ -1608,18 +1712,16 @@ class Session:
             "t_frame_start_ns": t_frame_start,
             "has_depth": bool(depth_frames),
             "watchdog_timeouts": self.watchdog_timeouts,
-            "fence_wait_ms": {
-                self.adapters[side]["id"]: ms for side, ms in self._last_fence_wait_ms.items()
-            },
+            "fence_wait_ms": dict(self._last_fence_wait_ms),
         }
         if self.protocol != "v0.1":
             self.last_metrics["transports"] = {
-                self.adapters[s]["id"]: self.negotiated[s]["selected_transport"]
-                for s in sorted(self.negotiated)
+                w: self.negotiated[w]["selected_transport"]
+                for w in self.world_ids
+                if w in self.negotiated
             }
             self.last_metrics["peer_states"] = {
-                self.adapters[s]["id"]: self.peer_states.get(s, "ACTIVE")
-                for s in range(len(self.adapters))
+                w: self.peer_states.get(w, "ACTIVE") for w in self.world_ids
             }
         if self.debug_barcode:
             self.last_metrics["barcode"] = barcode_this_frame
@@ -1657,8 +1759,8 @@ class Session:
         self.channels.clear()
         self.negotiated.clear()
         self.hud_kv.clear()
-        self.depth_sides.clear()
-        self.clip_sides.clear()
+        self.depth_worlds.clear()
+        self.clip_worlds.clear()
         self._last_raw_frames.clear()
         self._last_skipped_sides.clear()
         close_comp = getattr(self.compositor, "close", None)

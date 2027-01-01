@@ -24,14 +24,13 @@ import relay.graph as graph_module
 from relay.compositor.gpu_compositor import is_available as gpu_is_available
 from relay.graph import MultiWorldSession, PortalGraph, WorldNode
 from relay.portal.depth import ProjectionRange
-from relay.portal.geometry import HALF, Player, mask
+from relay.portal.geometry import DEFAULT_LINK, HALF, Player, mask
 from relay.portal.oblique import exit_clip_plane, frustum_straddle_distance
 from relay.portal.transforms import CameraPose, PortalFrame, PortalLink
 from relay.session import session as session_module
 from relay.session.handshake import resolve_adapter_command
-from relay.session.session import DOORWAY, Session
+from relay.session.session import Session
 from tests.test_phase3_occlusion import (
-    PitchedPlayer,
     _find_godot,
     local_rgb,
     mock_pair,
@@ -55,6 +54,7 @@ _LAVAPIPE = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
 MAGENTA, YELLOW, CYAN, BLUE = (255, 0, 255), (255, 255, 0), (0, 255, 255), (0, 0, 255)
 _FOV_Y = math.pi / 3
 _FOV_X = 2 * math.atan(16 / 9 * math.tan(_FOV_Y / 2))
+DOORWAY = DEFAULT_LINK.portal_b
 _STRADDLE_M = frustum_straddle_distance(0.025, _FOV_X, _FOV_Y)
 
 # Straight on, strafed, oblique from both sides, looking up (sky) and down.
@@ -90,7 +90,7 @@ class ExitClipPlaneTests(unittest.TestCase):
         checked = 0
         for _ in range(300):
             side = int(rng.integers(2))
-            p = PitchedPlayer(
+            p = Player(
                 rng.uniform(-3, 3), rng.uniform(0.001, 8), rng.uniform(-1.5, 1.5), side,
                 pitch=rng.uniform(-0.6, 0.6),
             )
@@ -146,16 +146,16 @@ class SessionRequestTests(unittest.TestCase):
         return planes
 
     def test_only_the_world_behind_the_doorway_is_clipped(self) -> None:
-        walk = [PitchedPlayer(0.3, z, 0.1, side, pitch=0.1) for side in (0, 1) for z in (3.0, 0.5, 0.03)]
+        walk = [Player(0.3, z, 0.1, side, pitch=0.1) for side in (0, 1) for z in (3.0, 0.5, 0.03)]
         # Facing away: nothing to see through the doorway, so the other world skips its render.
-        walk += [PitchedPlayer(0.3, 3.0, math.pi, 0), PitchedPlayer(0.3, 3.0, 0.0, 0)]
+        walk += [Player(0.3, 3.0, math.pi, 0), Player(0.3, 3.0, 0.0, 0)]
         with tempfile.TemporaryDirectory() as tmp, running(
             mock_pair(Path(tmp)), width=320, height=180, exit_clip=True, request_depth=True,
             skip_hidden_render=True,
         ) as (s, err, sent):
             for p in walk:
                 s.frame(p, 0.0)
-            self.assertEqual(s.clip_frames_tx, {0: 2, 1: 3})
+            self.assertEqual(s.clip_frames_tx, {"world_rh": 2, "world_lh": 3})
             self.assertIn("Exit clipping: on in world_rh, world_lh\n", err.getvalue())
         self.assertEqual(self.check_requests(sent, walk), 5)
         self.assertEqual(sum(bool(m.get("skip_render")) for m in sent), 1)
@@ -461,25 +461,25 @@ class LiveExitClipTests(unittest.TestCase):
     def _walk(self) -> list[Any]:
         """Cross into world 1, turn round, and cross back into world 0 walking backwards."""
         steps = []
-        p = PitchedPlayer(0.25, 0.30, 0.2, 0, pitch=0.05)
+        p = Player(0.25, 0.30, 0.2, 0, pitch=0.05)
         for target, vz in ((1, -0.6), (0, -0.6)):
             for _ in range(200):
                 p.vx, p.vz = 0.0, vz
                 near = p.z < _STRADDLE_M + 0.02
                 p.move(0.01 if near else 0.05)
-                steps.append(PitchedPlayer(p.x, p.z, p.yaw, p.side, pitch=p.pitch))
+                steps.append(Player(p.x, p.z, p.yaw, p.side, pitch=p.pitch))
                 if p.side == target:
                     break
             self.assertEqual(p.side, target)
             # Look back through the doorway from inside the straddle zone, then step away and return.
             for z in (0.01, 0.03, 0.05, 0.3):
-                steps.append(PitchedPlayer(p.x, z, 0.2, p.side, pitch=0.05))
-            p = PitchedPlayer(0.25, 0.30, math.pi - 0.3, p.side, pitch=0.05)
+                steps.append(Player(p.x, z, 0.2, p.side, pitch=0.05))
+            p = Player(0.25, 0.30, math.pi - 0.3, p.side, pitch=0.05)
         return steps
 
     def _run(self, compositor: str, width: int, height: int) -> None:
         adapters = json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8"))
-        views = [PitchedPlayer(x, z, yaw, side, pitch=pitch) for side in (0, 1) for x, z, yaw, pitch in VIEWS]
+        views = [Player(x, z, yaw, side, pitch=pitch) for side in (0, 1) for x, z, yaw, pitch in VIEWS]
         walk = self._walk()
         zones = [p.z < _STRADDLE_M for p in walk]
         self.assertGreaterEqual(sum(zones), 6)
@@ -516,9 +516,9 @@ class LiveExitClipTests(unittest.TestCase):
                         self.check_remote(local_rgb(s, remote), normal[i][remote], p, remote)
                     if i < len(views):
                         # Control: the same view without clipping, right after a clipped one.
-                        clip_sides, s.clip_sides = s.clip_sides, set()
+                        clip_worlds, s.clip_worlds = s.clip_worlds, set()
                         control = surface_rgb(s.frame(p, 0.5))
-                        s.clip_sides = clip_sides
+                        s.clip_worlds = clip_worlds
                         view = p.view(remote)
                         cam = CameraPose(view["x"], 1.6, view["z"], view["yaw"], p.pitch)
                         wall = aperture & interior(render_depth([WALL], cam, width, height)[1])

@@ -1,8 +1,12 @@
 [
-  {"id":"sun","title":"SOL   /   GODOT","bottom_up":false,
+  {"id":"sun","title":"SOL   /   GODOT","name":"Sol","bottom_up":false,
+   "theme":{"base":[79,32,49],"line":[126,50,49],"light":[251,156,78],"trim":[101,255,240]},
+   "goal":{"label":"SHARDS","target":3,"points":[[0,7],[-1.8,8.8],[1.8,8.8]]},
    "command":["{godot}","--path","{root}/sun","--audio-driver","Dummy","--position","0,0","--script","res://world.gd","--"],
    "gpu_args":{"windows":["--rendering-method","forward_plus","--rendering-driver","d3d12"]},
    "gpu_requires_file":{"windows":"sun/bin/relay_godot_interop.dll"}},
-  {"id":"moon","title":"LUNE   /   PANDA3D","bottom_up":true,
+  {"id":"moon","title":"LUNE   /   PANDA3D","name":"Lune","bottom_up":true,
+   "theme":{"base":[19,24,67],"line":[37,45,106],"light":[80,151,215],"trim":[255,247,178]},
+   "goal":{"label":"SHARDS","target":3,"points":[[0,6],[-1.8,7.8],[1.8,7.8]]},
    "command":["{python}","{root}/moon.py"]}
 ]

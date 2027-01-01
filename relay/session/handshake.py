@@ -248,8 +248,12 @@ def report_missing_variants(world_id: str, requested: str, hello: dict[str, Any]
         )
 
 
-def load_adapter_manifest(path: Path) -> dict[str, Any]:
-    """Load and validate a drop-in adapter.json manifest, recording _adapter_dir."""
+def load_adapter_manifest(path: Path, adapter_id: str = "") -> dict[str, Any]:
+    """Load and validate a drop-in adapter.json manifest, recording _adapter_dir.
+
+    A file can also be a list of adapters, as in the repository's ``adapters.json``. ``adapter_id``
+    names the entry to use then; such entries are v0.1 manifests and are not validated further.
+    """
     manifest_path = Path(path).resolve()
     try:
         raw_text = manifest_path.read_text(encoding="utf-8")
@@ -265,6 +269,14 @@ def load_adapter_manifest(path: Path) -> dict[str, Any]:
             ERR_FORMAT_UNSUPPORTED,
             f"Invalid JSON in adapter manifest {manifest_path}: {exc}",
         ) from exc
+    if isinstance(data, list) and adapter_id:
+        entries = [e for e in data if isinstance(e, dict) and e.get("id") == adapter_id]
+        if len(entries) != 1:
+            raise ProtocolError(
+                ERR_FORMAT_UNSUPPORTED,
+                f"Adapter manifest {manifest_path} lists {len(entries)} adapters named {adapter_id!r}",
+            )
+        return {**entries[0], "_adapter_dir": str(manifest_path.parent)}
     if not isinstance(data, dict):
         raise ProtocolError(
             ERR_FORMAT_UNSUPPORTED,

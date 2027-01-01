@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -141,11 +140,6 @@ try:
 finally:
     sock.close()
 """
-
-
-@dataclass
-class _PitchedPlayer(Player):
-    pitch: float = 0.0
 
 
 def _surface_to_rgb(surf: Any, width: int, height: int) -> np.ndarray:
@@ -286,7 +280,7 @@ class SessionLiveDepthTests(unittest.TestCase):
 
     def test_session_live_depth_top_left_and_bottom_up_cpu_gpu_parity(self) -> None:
         has_gpu = gpu_is_available()
-        player = _PitchedPlayer(x=0.0, z=4.3, yaw=0.0, side=0, pitch=0.25)
+        player = Player(x=0.0, z=4.3, yaw=0.0, side=0, pitch=0.25)
         clip_plane = [0.0, 0.0, -1.0, -2.5]
 
         cam = CameraPose(0.0, 1.6, 4.3, yaw=0.0, pitch=0.25, world_id="world_a")
