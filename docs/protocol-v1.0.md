@@ -21,7 +21,7 @@ adapter                                   host
    | -- hello ------------------------------> |
    | <- hello_ack --------------------------- |
    | <- surface_init ------------------------ |  \ only if a GPU transport
-   | -- surface_ack ------------------------> |  / was selected
+   | -- surface_ack ------------------------> |  / was selected; twice with shared depth
    | <- frame_req --------------------------- |  \
    | -- frame_resp (+ pixels) --------------> |   > repeats
    | <- slot_release (GPU only) ------------- |  /
@@ -102,7 +102,7 @@ A violation ends the session: length or plane sizes out of bounds with `1003`, a
 
 ### `hello` (adapter to host)
 
-MUST be the first message, complete within 5 s of the connection. The host serves one new connection at a time, so send it at once.
+MUST be the first message, complete within 5 s of the connection. The host serves one new connection at a time, so send it at once. For the same reason the answer can take a while if another world is still being set up: wait for `hello_ack` for up to 60 s, as long as the connection is open.
 
 ```json
 {
@@ -142,7 +142,7 @@ MUST be the first message, complete within 5 s of the connection. The host serve
 
 #### Capabilities
 
-`hello` and the manifest carry the same object. They MUST be equal, with one exception: leave out a GPU transport (and its `sync_kinds`) in `hello` if the graphics driver of this computer cannot do it.
+`hello` and the manifest carry the same object. They MUST be equal, with one exception: leave out a GPU transport (and its `sync_kinds`) and `depth_shared` in `hello` if the graphics driver of this computer cannot do it.
 
 | Field | Values | Default | Meaning |
 | :--- | :--- | :--- | :--- |
@@ -150,6 +150,8 @@ MUST be the first message, complete within 5 s of the connection. The host serve
 | `sync_kinds` | `d3d12_fence` | `[]` | needed with `gpu_win32_nt` |
 | `depth_plane` | boolean | `false` | you can send depth (section 8) |
 | `depth_formats` | `R32_SFLOAT` | `[]` | needed with `depth_plane` |
+| `depth_shared` | boolean | `false` | on `gpu_win32_nt` you can write depth into a shared texture (section 9). Needs `depth_plane`. |
+| `depth_shared_reason` | text | none | only in `hello`, informative: why `depth_shared` is false here although you know the feature. The host shows it. |
 | `oblique_clip` | `matrix`, `clip_plane`, `shader_discard` | `[]` | how you can clip (section 8). The host treats all alike. |
 | `origin` | `top_left`, `bottom_left` | `top_left` | which row of the picture comes first |
 | `colorspace` | `srgb_encoded_unorm` | the same | 8 bits per channel, encoded for display. Nothing else is accepted. |
@@ -186,7 +188,7 @@ MUST be the first message, complete within 5 s of the connection. The host serve
 | `protocol_version` | version of this session |
 | `selected_transport` | the transport to use, `null` if refused |
 | `selected_sync_kind` | `d3d12_fence` with a GPU transport, else `null` |
-| `selected_features` | the part of your capabilities that the host can use. A feature that is missing or off is never requested. |
+| `selected_features` | the part of your capabilities that the host can use. A feature that is missing or off is never requested. `depth_shared` is there, and `true`, only if a second `surface_init` follows. |
 | `projection` | optional. Near and far plane in metres. If present, you MUST give them to your camera. |
 | `fallback_reason` | optional. Why the CPU is used although you offer a GPU transport: `compositor_unavailable`, `adapter_mismatch` or `surface_init_failed`. |
 
@@ -265,6 +267,7 @@ A doorway is a rectangle with its origin in the middle of its sill. With yaw 0 i
 | `skip_render` | yes | nobody sees this world now. Advance the simulation, draw nothing and answer without a picture. |
 | `camera` | yes | section 6 |
 | `request_depth` | no | `true`: also send depth |
+| `depth_surface_id` | no | only with `request_depth` and a slot: write the depth there instead of sending it (section 9) |
 | `oblique_clip_plane` | no | clip this frame (section 8) |
 | `surface_id`, `surface_slot` | no | both or none: draw into this slot of this ring (section 9) |
 | `telemetry` | no | `true`: please measure. You MAY send `telemetry` in any case. |
@@ -301,6 +304,7 @@ The host sends the next request only after it has your answer, or has given you 
 | `inline_planes` | with pixels | `plane`, `format` and `byte_len` of each plane that follows. `[]` or absent if none follows. |
 | `projection` | with depth | near and far plane that your camera really used |
 | `surface_id`, `surface_slot`, `fence_value` | on the GPU | section 9 |
+| `depth_surface_id` | with shared depth | the one of the request: this frame's depth is in the slot (section 9) |
 | `transport` | no | informative: name of the transport that carries this picture |
 | `telemetry` | no | whole microseconds `render_us`, `readback_us`, `convert_us`, `ipc_send_us`, and `frames_drawn` (below). Only reported, never acted on. |
 
@@ -316,7 +320,7 @@ The host sends the next request only after it has your answer, or has given you 
 
 **Colour**: one plane `color`, format `RGB8`: width × height × 3 bytes, rows without padding, in the order of `origin`. The values are as they go to the screen, sRGB-encoded after tone mapping. Draw only the world: no HUD, no cursor, no letterbox. Exactly one colour plane per inline picture.
 
-**Depth** (only if `request_depth` is `true`): one more plane `depth`, format `R32_SFLOAT`: width × height × 4 bytes, little-endian 32-bit floats, rows in the same order. Each value is the distance **along the direction of view**, view space `-z`, in metres. It is not the distance to the eye and not the value in the depth buffer. Where nothing was drawn, and for the sky, send `far_m`. All values are above 0 and at most `far_m`. On a GPU transport the depth plane still comes inline.
+**Depth** (only if `request_depth` is `true`): one more plane `depth`, format `R32_SFLOAT`: width × height × 4 bytes, little-endian 32-bit floats, rows in the same order. Each value is the distance **along the direction of view**, view space `-z`, in metres. It is not the distance to the eye and not the value in the depth buffer. Where nothing was drawn, and for the sky, send `far_m`. All values are above 0 and at most `far_m`. On a GPU transport too the depth plane comes inline, unless you offer shared textures for it ([section 9](#depth-in-shared-textures)).
 
 Always report `projection` with depth. If it differs from what `hello_ack` asked for, the host does not use your depth, and things in front of the doorway no longer cover it.
 
@@ -343,7 +347,7 @@ Comes directly after `hello_ack`. It describes a ring of textures that the host 
 | Field | Meaning |
 | :--- | :--- |
 | `surface_id` | name of the ring; it returns in all messages about it |
-| `plane` | `color` |
+| `plane` | `color`; `depth` only if you offer `depth_shared` (below) |
 | `transport` | `gpu_win32_nt` |
 | `width`, `height`, `format`, `colorspace` | size; `R8G8B8A8_UNORM`; `srgb_encoded_unorm`. Write display-encoded values: with an sRGB render target, use a typeless or UNORM view so that they are not encoded twice. Alpha is not used. |
 | `origin` | your `origin`. Row 0 of the texture is the first row of the picture. |
@@ -357,7 +361,7 @@ Handles are hexadecimal text, `0x00001A2C`, and already valid in the process `he
 
 ### `surface_ack` (adapter to host)
 
-`{"type": "surface_ack", "surface_id": "…", "ok": true}`, within 5 s. If the import failed: `"ok": false` and `error`, a text. The session then goes on with inline pixels, unless the user insisted on the GPU. Clean up what you opened and stay connected.
+`{"type": "surface_ack", "surface_id": "…", "ok": true}`, within 15 s. If the import failed: `"ok": false` and `error`, a text. The session then goes on with inline pixels, unless the user insisted on the GPU. Clean up what you opened and stay connected.
 
 ### Order of work in a frame
 
@@ -371,6 +375,28 @@ With `surface_id` and `surface_slot` in the request, and a picture to draw:
 `fence_value` MUST be higher than every value signalled before on this fence. You use odd values and the host the even one above each: 1, 3, 5 and so on, always above the highest `release_fence_value` you have seen. If you send the answer before the work is submitted, the host waits for a signal that may not come.
 
 A skipped request names no slot. Do not touch the textures at any other time.
+
+### Depth in shared textures
+
+Optional. Without it the depth of every frame goes from the graphics card to the CPU, through the connection and back: 8.3 MB at 1920x1080. To offer it, set `depth_shared` besides `depth_plane`, whatever version you announce.
+
+If `hello_ack.selected_features.depth_shared` is `true`, a second `surface_init` comes after you have accepted the colour ring and before the first frame. Answer it with a `surface_ack` of its own. What is different in it:
+
+| Field | Meaning |
+| :--- | :--- |
+| `plane` | `depth` |
+| `color_surface_id` | the colour ring it belongs to. Size, number of slots, `origin` and GPU are the same. |
+| `format`, `colorspace` | `R32_SFLOAT`, an ordinary colour format with one channel, not a depth format; `none` |
+| `sync` | `{}`: there is no second fence, and no other handle than those of the slots |
+
+Each slot now has two textures. Its `fence_value` and its `release_fence_value` stand for both, so colour and depth of a picture cannot come from different frames. `slot_release` names only the colour ring.
+
+- If the request has `depth_surface_id`, write the depth into the same `surface_slot` of that ring, in step 2, before the one signal. The values are those of section 8: metres along the direction of view, `far_m` where nothing was drawn, rows in the order of `origin`. Your depth buffer has other values, so fill the texture with a small shader, by the formula of section 8. No value may be left from an earlier frame.
+- Then answer with the same `depth_surface_id` and with `projection`, and send no depth plane. `depth_surface_id` in the answer is the only sign that the slot has this frame's depth. Without it the host does not look at the texture.
+- A request with `request_depth` but without `depth_surface_id` wants the depth inline, also in a session that has the ring. A request without `request_depth` wants none: leave the depth texture alone. A skipped request names no slot, so neither texture is touched.
+- If you cannot write the texture any more, send the depth inline and leave out `depth_surface_id`. The host then goes on with inline depth until the end of the session, and says so.
+- If you refuse this `surface_init` (`"ok": false`), the colour ring stays in use, and depth comes inline, even if the user insisted on the GPU. The picture is the same, only slower, and the host reports your `error`. Close every handle all the same.
+- `surface_teardown` with the `surface_id` of this ring ends only the shared depth. With that of the colour ring it ends both; no second message follows.
 
 ### `slot_release` (host to adapter)
 
@@ -432,9 +458,9 @@ If you send one, the host ends the session with it, or, in a GPU session, closes
 
 | What | Time | If it runs out |
 | :--- | ---: | :--- |
-| start of the process to an accepted `hello`, all worlds | 25 s | the host gives up |
+| start of the process to an accepted `hello`, all worlds | 25 s, plus the time in which other worlds import their textures | the host gives up |
 | connection to a complete `hello` | 5 s | `4001`, connection closed |
-| `surface_init` to `surface_ack` | 5 s | inline pixels instead, or the host gives up |
+| `surface_init` to `surface_ack` | 15 s | inline pixels instead, or the host gives up; for the depth ring: inline depth |
 | `frame_req` to a complete `frame_resp`, inline | 10 s | `4002`, session ends |
 | the same, and the fence, on the GPU | 2 s | the host gives up this world and closes its doorway; the other world goes on |
 | `shutdown` to the end of the process | 1 s | the process is terminated |
@@ -520,9 +546,9 @@ python tools/relay_conformance.py --manifest path/to/adapter.json
 
 It starts your adapter several times and checks the manifest, both ways of ending, refusals, heartbeats, pictures, axes, camera, depth, clipping, memory and every message against the schemas. It also plays a host of a later version, which sends fields and a message that you do not know. The [SDK README](../sdk/adapter_template/README.md#the-checks-in-detail) describes each check with its scene, cameras, colours, sizes and limits. Some need a small [test scene](../sdk/adapter_template/README.md#the-test-scenes): `axis_markers`, `foreground_pillar` and `exit_wall`, named in `RELAY_SCENE_VARIANT` and echoed in `hello.scene_variant`. `PASS` for everything is the goal; `PARTIAL` means that the tool could not see enough to decide.
 
-The repository's CI runs `tools/check_adapters.py`, which does this for every adapter in `adapters/` on the systems in its `platforms`. The optional manifest field `conformance` adjusts it: `checks` names the checks that must run (`["all"]` for all, optional features included), `platforms` leaves out a system whose CI cannot run the adapter, `requires_file` names a file per platform without which the adapter counts as not built, and `requires_program` a program that must be on the `PATH`. There `PARTIAL` is a failure, so a world without the test scenes names the checks it can pass.
+The repository's CI runs `tools/check_adapters.py`, which does this for every adapter in `adapters/` on the systems in its `platforms`. The optional manifest field `conformance` adjusts it: `checks` names the checks that must run (`["all"]` for all, optional features included, except `shared_depth`, which must be named), `platforms` leaves out a system whose CI cannot run the adapter, `requires_file` names a file per platform without which the adapter counts as not built, and `requires_program` a program that must be on the `PATH`. There `PARTIAL` is a failure, so a world without the test scenes names the checks it can pass.
 
-It cannot test the GPU transport beyond a failed import, or a connection that the host refuses for real reasons. Play a session with another world for that.
+On Windows it checks shared depth, and with it the GPU transport, if you offer `depth_shared`. Otherwise it cannot test the GPU transport beyond a failed import. Nor can it test a connection that the host refuses for real reasons. Play a session with another world for that.
 
 ## 13. Notes for left-handed D3D engines with their own main loop
 
@@ -541,4 +567,4 @@ These are the places where such an engine needs care. [`adapters/unity/`](../ada
 
 ## 14. Not in 1.0
 
-Not part of this version, so do not wait for it: a message that describes doorways (`configure_portal` in older drafts), depth on the GPU, GPU sharing on Linux, handing the player's input to the game (`native_handoff`), objects and sound through the doorway, changing the resolution during a session, and connections from another computer. New optional features come with a minor version.
+Not part of this version, so do not wait for it: a message that describes doorways (`configure_portal` in older drafts), GPU sharing on Linux, handing the player's input to the game (`native_handoff`), objects and sound through the doorway, changing the resolution during a session, and connections from another computer. New optional features come with a minor version.

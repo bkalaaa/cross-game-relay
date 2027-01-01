@@ -157,6 +157,10 @@ int main(int argc, char **argv) {
         printf("%llu\n", (unsigned long long)last);
         if (i) release = last + 1;
     }
+    for (i = 0; i < 2; i++) {
+        printf("%.3f %.3f %.3f\n", relay_linear_depth((float)i, 0.5f, 40.0f, i), relay_linear_depth(0.5f, 0.5f, 40.0f, i),
+               relay_linear_depth((float)(1 - i), 0.5f, 40.0f, i));
+    }
     return 0;
 }
 """
@@ -180,7 +184,7 @@ class NativeHeaderTests(unittest.TestCase):
         words = ["0x00001A2C", "0xffffffffffffffff", "0x", "1A2C", "0x12G4", "0x12345678901234567", luid, luid[:-1],
                  luid + "0", luid.replace("_", "-")]
         want = ["1 6700 0", f"1 {2**64 - 1} 0", *["0 0 0"] * 4, f"0 0 1 {luid}", *["0 0 0"] * 3]
-        want += ["1", "3", "5", "7"]
+        want += ["1", "3", "5", "7", *["0.500 0.988 40.000"] * 2]
         for lang, compiler in _COMPILERS:
             with self.subTest(lang), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp) / ("main.c" if lang == "c" else "main.cpp")

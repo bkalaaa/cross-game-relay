@@ -118,6 +118,7 @@ class Session(_CoreSession):
         link: PortalLink | None = None,
         bounds: dict[str, RoomBounds] | None = None,
         presenter: Any = None,
+        shared_depth: bool = True,
     ) -> None:
         super().__init__(
             width=width,
@@ -144,6 +145,7 @@ class Session(_CoreSession):
             link=link,
             bounds=bounds,
             presenter=presenter,
+            shared_depth=shared_depth,
         )
 
     def launch(
@@ -971,8 +973,9 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Let foreground objects hide the doorway, using the active world's depth (v0.2/v1.0; default: "
-        "on to play, off for --check, --bench and --barcode-sweep). The depth travels through the CPU, "
-        "also with --transport gpu; --no-occlusion saves that time",
+        "on to play, off for --check, --bench and --barcode-sweep). With --transport gpu the depth stays "
+        "on the GPU if the adapter can share it. Otherwise it travels through the CPU, which Relay then says; "
+        "--no-occlusion saves that time",
     )
     parser.add_argument(
         "--exit-clip",

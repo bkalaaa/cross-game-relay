@@ -80,6 +80,7 @@ _CHECK_NAMES = (
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
+    "shared_depth",
     "exit_clip",
     "capability_fallback",
     "rejection",
@@ -89,7 +90,8 @@ _CHECK_NAMES = (
 )
 # Each of these starts the adapter again. The first process answers the others.
 _OWN_PROCESS = (
-    "axis_markers", "depth_plane", "exit_clip", "capability_fallback", "rejection", "disconnect", "newer_host",
+    "axis_markers", "depth_plane", "shared_depth", "exit_clip", "capability_fallback", "rejection", "disconnect",
+    "newer_host",
 )
 CONNECT_TIMEOUT_S = 25.0  # the same as in a session, because a game may have to load first
 SHUTDOWN_TIMEOUT_S = 3.0  # more than the second that a session gives
@@ -375,7 +377,7 @@ def _verify_capabilities_match(
             raise AssertionError(
                 f"Capability mismatch on {trait!r}: manifest={expected!r}, hello={actual!r}"
             )
-    extra = sorted(set(hello_caps) - set(manifest_caps))
+    extra = sorted(set(hello_caps) - set(manifest_caps) - {"depth_shared_reason"})
     if manifest_caps and extra:
         raise AssertionError(f"Capability mismatch: hello has {', '.join(extra)}, the manifest does not")
 
@@ -384,8 +386,14 @@ def _without_missing_gpu(manifest_caps: dict[str, Any], hello_caps: dict[str, An
     """Return the manifest's capabilities as far as this computer can offer them, and a note.
 
     A GPU transport depends on the graphics driver, so an adapter leaves it out of ``hello`` where it does
-    not work. Everything else must be the same everywhere.
+    not work. So does a shared depth plane. Everything else must be the same everywhere.
     """
+    if manifest_caps.get("depth_shared") is True and hello_caps.get("depth_shared") is not True:
+        caps = {name: value for name, value in manifest_caps.items() if name != "depth_shared"}
+        caps.update({name: hello_caps[name] for name in ("depth_shared",) if name in hello_caps})
+        caps, note = _without_missing_gpu(caps, hello_caps)
+        why = hello_caps.get("depth_shared_reason")
+        return caps, f"{note}, no shared depth here{f' ({why})' if why else ''}"
     live = hello_caps.get("transports")
     promised = manifest_caps.get("transports")
     if not isinstance(live, list) or not isinstance(promised, list):
@@ -482,6 +490,105 @@ def _depth_error(got: np.ndarray, want: np.ndarray, inside: np.ndarray) -> np.nd
     return np.maximum(near.min(axis=(1, 2)) - values, values - near.max(axis=(1, 2))).clip(min=0.0)
 
 
+class _NotOffered(Exception):
+    """This adapter shares no depth on this computer."""
+
+
+class _SharedSurfaces:
+    """The host's side of a colour and a depth surface, for one adapter.
+
+    The two factories are for tests without a GPU; the defaults are the real Windows classes.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        ring_factory: Callable[[int, int, int], Any] | None = None,
+        gl_ring_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        from relay.compositor.gpu_compositor import GpuShaderCompositor
+
+        if ring_factory is None or gl_ring_factory is None:
+            from relay.transport.d3d12_ring import D3D12SharedRing
+            from relay.transport.win32_gl_interop import Win32GLSharedRing
+
+            ring_factory, gl_ring_factory = D3D12SharedRing, Win32GLSharedRing
+        self._compositor = GpuShaderCompositor(width=width, height=height)
+        self._ring: Any = None
+        self._gl_ring: Any = None
+        self._fence_value = 0
+        try:
+            self._ring = ring_factory(width, height, 3)
+            with self._compositor._ctx:
+                self._gl_ring = gl_ring_factory()
+        except BaseException:
+            self.close()
+            raise
+
+    def offer(self, channel: FrameChannel, origin: str, child_pid: int) -> None:
+        color = self._ring.to_win32_channel(surface_id="conformance_color", origin=origin)
+        depth = self._ring.create_depth_channel(
+            surface_id="conformance_depth", color_surface_id="conformance_color", origin=origin
+        )
+        with self._compositor._ctx:
+            self._gl_ring.import_from_surface_init(color.surface_init_message(), close_handles_after_import=False)
+            self._gl_ring.import_depth(depth.surface_init_message(), close_handles_after_import=False)
+        for surface in (color, depth):
+            offer = surface.export_to_child(child_pid)
+            surface.close_host_handles()
+            channel.send_frame(offer, timeout_s=5.0)
+            reply, _ = channel.recv_frame(timeout_s=15.0)
+            if (reply.get("type"), reply.get("surface_id"), reply.get("ok")) != (
+                "surface_ack", offer["surface_id"], True,
+            ):
+                raise AssertionError(f"{offer['plane']} surface_init was not accepted: {reply!r}")
+
+    def request(self, channel: FrameChannel, frame_id: int, *, depth: bool, **pose: float) -> dict[str, Any]:
+        """Render one frame into a slot and return the reply. Call ``read_depth`` and ``release`` next."""
+        extra = {"surface_id": "conformance_color", "surface_slot": frame_id % 3}
+        if depth:
+            extra["depth_surface_id"] = "conformance_depth"
+        msg, planes = _request_frame(channel, frame_id, request_depth=depth, extra=extra, **pose)
+        if msg.get("surface_id") != "conformance_color" or msg.get("surface_slot") != frame_id % 3 or planes:
+            raise AssertionError(f"expected the frame in slot {frame_id % 3} and nothing inline, got {msg!r}")
+        value = msg.get("fence_value")
+        if not isinstance(value, int) or value <= self._fence_value:
+            raise AssertionError(f"fence_value must rise above {self._fence_value}, got {value!r}")
+        self._fence_value = value
+        if not self._ring.wait_fence_bounded(value, 1000.0):
+            raise AssertionError(f"the GPU did not signal fence value {value} within a second")
+        with self._compositor._ctx:
+            self._gl_ring.wait_slot(frame_id % 3, value)
+        return msg
+
+    def read_depth(self, frame_id: int, origin: str) -> np.ndarray:
+        depth = self._compositor.read_fbo_depth(self._gl_ring.depth.fbos[frame_id % 3])
+        return depth[::-1] if origin == "bottom_left" else depth
+
+    def release(self, channel: FrameChannel, frame_id: int) -> None:
+        self._fence_value += 1
+        with self._compositor._ctx:
+            self._gl_ring.signal_slot_and_flush(frame_id % 3, self._fence_value)
+        channel.send_frame(
+            {
+                "type": "slot_release",
+                "surface_id": "conformance_color",
+                "slot": frame_id % 3,
+                "release_fence_value": self._fence_value,
+            },
+            timeout_s=5.0,
+        )
+
+    def close(self) -> None:
+        if self._gl_ring is not None:
+            with self._compositor._ctx:
+                self._gl_ring.close()
+        if self._ring is not None:
+            self._ring.close()
+        self._compositor.close()
+
+
 @contextlib.contextmanager
 def _variant_session(
     manifest: dict[str, Any],
@@ -493,8 +600,12 @@ def _variant_session(
     connect_timeout_s: float,
     log_dir: Path | None,
     faults: list[str] | None = None,
+    surfaces: _SharedSurfaces | None = None,
 ) -> Iterator[tuple[FrameChannel, dict[str, Any], bool]]:
-    """Run the adapter with a scene variant; yield (channel, selected features, has the variant)."""
+    """Run the adapter with a scene variant; yield (channel, selected features, has the variant).
+
+    With ``surfaces`` the GPU transport is used and they are offered to the adapter first.
+    """
     supervisor = ProcessSupervisor(log_dir=log_dir)
     channel: FrameChannel | None = None
     try:
@@ -508,12 +619,18 @@ def _variant_session(
             expected_token=token,
             connected_ids=set(),
             allowed_ids={manifest["id"]},
-            requested_transport="cpu",
+            requested_transport="cpu" if surfaces is None else "auto",
             projection=projection,
+            shared_depth=surfaces is not None,
         )
+        if surfaces is not None and not ack.get("selected_features", {}).get("depth_shared"):
+            caps = hello.get("capabilities", {})
+            raise _NotOffered(str(caps.get("depth_shared_reason") or "the adapter does not offer one here"))
         channel.send_frame(ack, timeout_s=5.0)
         if not ack.get("accepted"):
             raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
+        if surfaces is not None:
+            surfaces.offer(channel, str(ack["selected_features"]["origin"]), int(hello["pid"]))
         has_variant = variant in str(hello.get("scene_variant", "")).split("+")
         yield channel, ack["selected_features"], has_variant
         channel.send_frame({"type": "shutdown", "reason": "conformance_complete"}, timeout_s=2.0)
@@ -628,71 +745,150 @@ def check_depth_plane(
     are compared with the analytic pillar, which needs the ``foreground_pillar`` variant and a size that
     shows it; without them the entry has ``verified: False``. Raises AssertionError on a wrong reply.
     """
-    # Before the launch, so that the adapter never waits for it.
-    expected = []
-    for yaw, pitch in DEPTH_CHECK_VIEWS:
-        want, index = render_depth([PILLAR], CameraPose(0.0, 1.6, 4.3, yaw, pitch), width, height)
-        expected.append((want, interior(index)))
-    unverified = ""
-    if min(np.count_nonzero(inside) for _, inside in expected) < DEPTH_MIN_PIXELS:
-        unverified = (
-            f"{width}x{height} is unsuitable for this check, because its views show too little of the "
-            "pillar; use a landscape size of at least 160x90"
-        )
-
-    want_range = DEPTH_CHECK_PROJECTION
+    judge = _DepthJudge(width, height)  # Before the launch, so that the adapter never waits for it.
     with _variant_session(
-        manifest, cmd, PILLAR_VARIANT, want_range, width, height, connect_timeout_s, log_dir, faults
+        manifest, cmd, PILLAR_VARIANT, judge.range, width, height, connect_timeout_s, log_dir, faults
     ) as (channel, features, has_variant):
         if not features["depth_plane"]:
             if manifest.get("capabilities", {}).get("depth_plane"):
                 raise AssertionError("depth_plane is advertised without the R32_SFLOAT format")
             return dict(_NOT_ADVERTISED)
-        if not has_variant:
-            unverified = f"the adapter does not have the scene variant {PILLAR_VARIANT!r}"
+        judge.require_variant(has_variant)
         origin = str(features.get("origin", "top_left"))
 
         msg, _ = _request_frame(channel, 1)
         if any(e.get("plane") == "depth" for e in msg.get("inline_planes") or []):
             raise AssertionError("sent depth although frame_req did not request it")
 
-        lowest_share, worst = 1.0, 0.0
-        for i, ((yaw, pitch), (want, inside)) in enumerate(zip(DEPTH_CHECK_VIEWS, expected)):
-            view = f"yaw={yaw:g} pitch={pitch:g}"
+        for i, (yaw, pitch) in enumerate(DEPTH_CHECK_VIEWS):
             msg, planes = _request_frame(channel, 2 + i, yaw=yaw, pitch=pitch, request_depth=True)
-            got = _extract_depth(msg, planes, width, height, origin).astype(np.float64)
-            if "projection" not in msg:
-                raise AssertionError("frame_resp with depth does not report 'projection'")
-            problem = want_range.mismatch(msg["projection"])
-            if problem:
-                raise AssertionError(f"near/far planes were not applied: {problem}")
-            if not np.isfinite(got).all() or got.min() <= 0 or got.max() > want_range.far_m * (1 + 1e-5):
-                raise AssertionError(
-                    f"{view}: depth must lie in (0, {want_range.far_m:g}] m, got "
-                    f"[{got.min():g}, {got.max():g}]"
-                )
-            if unverified:
-                continue
-            error = _depth_error(got, want, inside)
-            right = error <= DEPTH_MAX_ERROR_M
-            share = float(right.mean())
-            lowest_share = min(lowest_share, share)
-            worst = max(worst, float(error[right].max(initial=0.0)))
-            if share < DEPTH_MIN_SHARE:
-                raise AssertionError(
-                    f"{view}: {share:.1%} of the pillar's {right.size} pixels have the expected planar "
-                    f"depth within {DEPTH_MAX_ERROR_M * 1000:g} mm, {DEPTH_MIN_SHARE:.0%} are needed. "
-                    f"Error: median {np.median(error):.3f} m, worst {error.max():.3f} m"
-                )
-        planes_ok = f"near/far {want_range.near_m:g}/{want_range.far_m:g} m applied"
-        if unverified:
-            detail = f"content not verified: {unverified}. Passed: depth on request only, range, {planes_ok}"
+            judge.judge(i, msg, _extract_depth(msg, planes, width, height, origin))
+        return judge.result()
+
+
+def check_shared_depth(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+    surfaces_factory: Callable[[int, int], _SharedSurfaces] | None = None,
+) -> dict[str, Any]:
+    """Check the depth that an adapter writes to a shared surface, with the limits of the inline depth.
+
+    Runs only where the adapter offers it: on Windows with its GPU. The camera moves with every frame, so
+    the depth of an earlier frame fails too.
+    """
+    if surfaces_factory is None:
+        if sys.platform != "win32":
+            return {"passed": True, "not_run": True, "detail": "not run: shared surfaces need Windows and a GPU"}
+        surfaces_factory = _SharedSurfaces
+    judge = _DepthJudge(width, height)
+    try:
+        surfaces = surfaces_factory(width, height)
+    except Exception as exc:  # A computer without a usable GPU is not the adapter's fault.
+        return {"passed": True, "not_run": True, "detail": f"not run: no shared surfaces on this computer ({exc})"}
+    try:
+        with _variant_session(
+            manifest, cmd, PILLAR_VARIANT, judge.range, width, height, connect_timeout_s, log_dir, faults, surfaces
+        ) as (channel, features, has_variant):
+            judge.require_variant(has_variant)
+            origin = str(features.get("origin", "top_left"))
+            msg = surfaces.request(channel, 1, depth=False)
+            surfaces.release(channel, 1)
+            if "depth_surface_id" in msg:
+                raise AssertionError("sent depth although frame_req did not request it")
+            for i, (yaw, pitch) in enumerate(DEPTH_CHECK_VIEWS):
+                msg = surfaces.request(channel, 2 + i, depth=True, yaw=yaw, pitch=pitch)
+                if msg.get("depth_surface_id") != "conformance_depth":
+                    raise AssertionError("frame_resp does not say that the depth is in the shared surface")
+                got = surfaces.read_depth(2 + i, origin)
+                surfaces.release(channel, 2 + i)
+                judge.judge(i, msg, got)
+            # A host may ask for the inline plane at any time.
+            yaw, pitch = DEPTH_CHECK_VIEWS[0]
+            slot = (2 + len(DEPTH_CHECK_VIEWS)) % 3
+            msg, planes = _request_frame(
+                channel,
+                2 + len(DEPTH_CHECK_VIEWS),
+                yaw=yaw,
+                pitch=pitch,
+                request_depth=True,
+                extra={"surface_id": "conformance_color", "surface_slot": slot},
+            )
+            if "depth_surface_id" in msg:
+                raise AssertionError("wrote shared depth although frame_req did not name the surface")
+            judge.judge(0, msg, _extract_depth(msg, planes, width, height, origin))
+            return judge.result()
+    except _NotOffered as exc:
+        return {"passed": True, "not_run": True, "detail": f"no shared depth: {exc}"}
+    finally:
+        surfaces.close()
+
+
+class _DepthJudge:
+    """Compares depth planes with the analytic pillar."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.range = DEPTH_CHECK_PROJECTION
+        self._expected = []
+        for yaw, pitch in DEPTH_CHECK_VIEWS:
+            want, index = render_depth([PILLAR], CameraPose(0.0, 1.6, 4.3, yaw, pitch), width, height)
+            self._expected.append((want, interior(index)))
+        self._unverified = ""
+        if min(np.count_nonzero(inside) for _, inside in self._expected) < DEPTH_MIN_PIXELS:
+            self._unverified = (
+                f"{width}x{height} is unsuitable for this check, because its views show too little of the "
+                "pillar; use a landscape size of at least 160x90"
+            )
+        self._lowest_share, self._worst = 1.0, 0.0
+
+    def require_variant(self, has_variant: bool) -> None:
+        if not has_variant:
+            self._unverified = f"the adapter does not have the scene variant {PILLAR_VARIANT!r}"
+
+    def judge(self, view: int, msg: dict[str, Any], got: np.ndarray) -> None:
+        """Judge the depth (row 0 on top) of a frame seen from ``DEPTH_CHECK_VIEWS[view]``."""
+        yaw, pitch = DEPTH_CHECK_VIEWS[view]
+        want, inside = self._expected[view]
+        where = f"yaw={yaw:g} pitch={pitch:g}"
+        got = got.astype(np.float64)
+        if "projection" not in msg:
+            raise AssertionError("frame_resp with depth does not report 'projection'")
+        problem = self.range.mismatch(msg["projection"])
+        if problem:
+            raise AssertionError(f"near/far planes were not applied: {problem}")
+        if not np.isfinite(got).all() or got.min() <= 0 or got.max() > self.range.far_m * (1 + 1e-5):
+            raise AssertionError(
+                f"{where}: depth must lie in (0, {self.range.far_m:g}] m, got [{got.min():g}, {got.max():g}]"
+            )
+        if self._unverified:
+            return
+        error = _depth_error(got, want, inside)
+        right = error <= DEPTH_MAX_ERROR_M
+        share = float(right.mean())
+        self._lowest_share = min(self._lowest_share, share)
+        self._worst = max(self._worst, float(error[right].max(initial=0.0)))
+        if share < DEPTH_MIN_SHARE:
+            raise AssertionError(
+                f"{where}: {share:.1%} of the pillar's {right.size} pixels have the expected planar "
+                f"depth within {DEPTH_MAX_ERROR_M * 1000:g} mm, {DEPTH_MIN_SHARE:.0%} are needed. "
+                f"Error: median {np.median(error):.3f} m, worst {error.max():.3f} m"
+            )
+
+    def result(self) -> dict[str, Any]:
+        planes_ok = f"near/far {self.range.near_m:g}/{self.range.far_m:g} m applied"
+        if self._unverified:
+            detail = f"content not verified: {self._unverified}. Passed: depth on request only, range, {planes_ok}"
         else:
             detail = (
-                f"at least {lowest_share:.1%} of the pillar right in {len(DEPTH_CHECK_VIEWS)} views, "
-                f"those within {worst * 1000:.3f} mm, {planes_ok}"
+                f"at least {self._lowest_share:.1%} of the pillar right in {len(DEPTH_CHECK_VIEWS)} views, "
+                f"those within {self._worst * 1000:.3f} mm, {planes_ok}"
             )
-        return {"passed": True, "verified": not unverified, "detail": detail}
+        return {"passed": True, "verified": not self._unverified, "detail": detail}
 
 
 def _rotation(yaw: float, pitch: float) -> np.ndarray:
@@ -1239,7 +1435,7 @@ def check_capability_fallback(
                 },
                 timeout_s=5.0,
             )
-            reply, _ = channel.recv_frame(timeout_s=5.0)
+            reply, _ = channel.recv_frame(timeout_s=15.0)
             if reply.get("type") != "surface_ack" or reply.get("ok") is not False:
                 raise AssertionError(f"surface_init with null handles must be answered with ok: false, got {reply!r}")
             channel.send_frame({"type": "surface_teardown", "surface_id": "conformance_color"}, timeout_s=5.0)
@@ -1320,6 +1516,7 @@ def run_conformance(
     for name, trait, check in (
         ("axis_markers", "", check_axis_markers),
         ("depth_plane", "depth_plane", check_depth_plane),
+        ("shared_depth", "depth_shared", check_shared_depth),
         ("exit_clip", "oblique_clip", check_exit_clip),
         ("capability_fallback", "", check_capability_fallback),
         ("rejection", "", check_rejection),
@@ -1633,6 +1830,14 @@ def _finalize_report(
     return report
 
 
+def asked_but_not_run(report: dict[str, Any], all_checks: bool) -> list[str]:
+    """The checks that did not run although someone asked for them, by name or with ``all_checks``.
+
+    "all" does not ask for shared depth: it changes only the speed, and few computers can check it.
+    """
+    return [name for name in report["not_run"] if not all_checks or name != "shared_depth"]
+
+
 def _print_table(report: dict[str, Any]) -> None:
     print(f"Relay Conformance Report: {report['manifest']} ({report['width']}x{report['height']})")
     print("-" * 78)
@@ -1670,7 +1875,8 @@ def main() -> int:
         "--require-verified",
         action="store_true",
         help="Also fail if a check is PARTIAL, that is, if it could not verify the content, or if a check "
-        "named with --checks did not run because the adapter does not advertise the feature",
+        "named with --checks did not run because the adapter does not advertise the feature ('all' does not "
+        "count shared_depth)",
     )
     parser.add_argument("--width", type=int, default=160)
     parser.add_argument("--height", type=int, default=90)
@@ -1697,7 +1903,7 @@ def main() -> int:
     allow_any_text()
     _print_table(report)
     # Without --checks an adapter may leave out optional features. A check that is asked for must run.
-    missing = report["unverified"] + (report["not_run"] if args.checks else [])
+    missing = report["unverified"] + (asked_but_not_run(report, args.checks == "all") if args.checks else [])
     if args.require_verified and missing:
         print(f"FAIL: --require-verified is set, but these checks verified nothing: {', '.join(missing)}")
         return 1

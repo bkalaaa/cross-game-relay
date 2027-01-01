@@ -160,6 +160,10 @@
             "minLength": 1
           }
         },
+        "depth_shared": {
+          "type": "boolean",
+          "description": "Can also write depth into a shared R32_SFLOAT texture of the host. Needs depth_plane and a GPU transport."
+        },
         "oblique_clip": {
           "type": "array",
           "items": {

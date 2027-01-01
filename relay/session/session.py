@@ -14,7 +14,7 @@ import selectors
 import socket
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -78,6 +78,9 @@ from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# Time for an adapter to import a ring. An engine may still be building its shaders then, which takes long on a
+# machine that has no shader cache yet.
+_SURFACE_ACK_TIMEOUT_S = 15.0
 # Longest the host polls one fence before re-checking that its producer is still alive.
 _FENCE_POLL_SLICE_MS = 50.0
 # After the frame budget, how long a reply that is already part-way through the socket may take to finish.
@@ -88,6 +91,10 @@ _RECV_CHUNK_BYTES = 262144
 
 _FOV_Y_DEG = 60.0
 _FOV_Y_RAD = math.radians(_FOV_Y_DEG)
+
+
+class SurfaceRefused(RuntimeError):
+    """An adapter answered ``surface_init`` with an error."""
 
 
 def _load_default_adapters() -> list[dict[str, Any]]:
@@ -115,6 +122,7 @@ class Session:
         host_adapter_luid: str | None = None,
         host_device_uuid: str | None = None,
         request_depth: bool = False,
+        shared_depth: bool = True,
         gpu_ring_factory: Callable[[int, int, int], Any] | None = None,
         host_gl_ring_factory: Callable[[], Any] | None = None,
         gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
@@ -133,6 +141,8 @@ class Session:
         objects are drawn in front of the doorway. ``exit_clip`` hides what stands between the camera and
         the doorway in the world seen through it. ``near_m`` and ``far_m`` are the camera planes that
         every world must use; without them, depth or clipping each world keeps its own.
+        On the GPU transport an adapter that can does not send its depth but writes it to a shared
+        surface; ``shared_depth=False`` asks for the inline plane instead (to compare the two).
         ``scene_variant`` names one or more test variants of the scenes, joined with "+"; the host only
         passes the names on. All of these need protocol v0.2 or later.
 
@@ -198,6 +208,7 @@ class Session:
         self.host_adapter_luid = host_adapter_luid
         self.host_device_uuid = host_device_uuid
         self.request_depth = bool(request_depth)
+        self.shared_depth = bool(shared_depth)
         self.exit_clip = bool(exit_clip)
         self._gpu_ring_factory = gpu_ring_factory
         self._host_gl_ring_factory = host_gl_ring_factory
@@ -236,6 +247,16 @@ class Session:
         # Worlds that can still deliver depth, and how many depth planes each has delivered.
         self.depth_worlds: set[str] = set()
         self.depth_frames_rx: WorldMap[int] = self._world_map()
+        # How each world answered the requests for depth: (world_id, "shared" | "inline" | "none") -> frames.
+        self.depth_answers: Counter[tuple[str, str]] = Counter()
+        # Worlds with a shared depth plane. Without one (or after removing a world from this set) the same
+        # depth comes inline. The worlds whose depth of the last frame is in their slot of that plane.
+        self.shared_depth_worlds: set[str] = set()
+        self._last_shared_depth: set[str] = set()
+        # For verification: copy the active world's depth to ``captured_depth`` (row 0 on top), however
+        # it came. With a shared plane this is a readback, which normal play never makes.
+        self.capture_depth = False
+        self.captured_depth: np.ndarray | None = None
         self._depth_warned: set[tuple[str, str]] = set()
         # Worlds that can clip, and how many clipped frames each has been asked for.
         self.clip_worlds: set[str] = set()
@@ -436,10 +457,108 @@ class Session:
             surf_info["channel"].teardown()
         except Exception:
             pass
+        self._drop_depth_surface(side, surf_info)
         try:
             surf_info["d3d_ring"].close()
         except Exception:
             pass
+
+    def _with_gl(self, call: Callable[[], Any]) -> Any:
+        """Run ``call`` with the compositor's GL context current, if it has one."""
+        ctx = getattr(self.compositor, "_ctx", None)
+        if ctx is None:
+            return call()
+        with ctx:
+            return call()
+
+    def _create_depth_surface(self, world_id: str, surf_info: dict[str, Any]) -> None:
+        """Add the depth plane to a world's colour ring and import it into the compositor."""
+        surface_id = f"{world_id}_depth"
+        channel = surf_info["d3d_ring"].create_depth_channel(
+            surface_id=surface_id, color_surface_id=surf_info["surface_id"], origin=surf_info["origin"]
+        )
+        surf_info["depth"] = {"channel": channel, "surface_id": surface_id}
+        host_desc = channel.surface_init_message()
+        self._with_gl(lambda: surf_info["gl_ring"].import_depth(host_desc, close_handles_after_import=False))
+
+    def _drop_depth_surface(self, world_id: str, surf_info: dict[str, Any]) -> None:
+        """Free a world's depth plane. Its colour ring is closed already, or stays in use without depth."""
+        self.shared_depth_worlds.discard(world_id)
+        depth = surf_info.pop("depth", None)
+        if depth is None:
+            return
+        for step in (
+            lambda: surf_info["torn_down"] or self._with_gl(surf_info["gl_ring"].close_depth),
+            depth["channel"].teardown,
+            surf_info["d3d_ring"].close_depth,
+        ):
+            try:
+                step()
+            except Exception:
+                pass
+
+    def _report_inline_depth(self, world_id: str, why: str) -> None:
+        print(
+            f"[relay] World {world_id!r}: no shared depth plane, its depth is read back and sent inline "
+            f"(the same picture, but slower): {why}",
+            file=sys.stderr,
+        )
+
+    def _offer_surface(self, channel: FrameChannel, side: str, surface_init: dict[str, Any]) -> None:
+        """Send a ``surface_init`` and wait for its ``surface_ack``. Raises if the adapter refuses."""
+        surface_id = surface_init["surface_id"]
+        channel.send_frame(surface_init, timeout_s=5.0)
+        ack_deadline = time.monotonic() + _SURFACE_ACK_TIMEOUT_S
+        while True:
+            dead = self.supervisor.check_alive()
+            if dead is not None:
+                dead_idx, dead_rc = dead
+                raise AdapterFailure(
+                    f"Adapter '{self.adapters[dead_idx]['id']}' exited while "
+                    f"awaiting surface_ack (rc={dead_rc})"
+                )
+            rem = ack_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for surface_ack on {surface_id!r}")
+            try:
+                msg, _ = channel.recv_frame(timeout_s=min(0.25, rem))
+            except TimeoutError:
+                continue
+            if msg.get("type") == "heartbeat":
+                channel.send_frame(heartbeat_ack(msg, side), timeout_s=1.0)
+                continue
+            if (
+                msg.get("type") != "surface_ack"
+                or msg.get("surface_id") != surface_id
+                or msg.get("ok") is not True
+            ):
+                raise SurfaceRefused(f"surface_ack failed for {surface_id!r}: {msg.get('error', msg)}")
+            return
+
+    def _offer_depth_surface(
+        self, channel: FrameChannel, side: str, surf_info: dict[str, Any], child_pid: int
+    ) -> None:
+        """Hand the depth plane to the adapter. If it cannot use it, its depth comes inline instead.
+
+        Unlike a colour surface that fails, this never ends the session or the GPU transport: the
+        picture is the same either way. Only an adapter that is gone is an error here.
+        """
+        surface_id = surf_info["depth"]["surface_id"]
+        depth_channel = surf_info["depth"]["channel"]
+        try:
+            try:
+                surface_init = depth_channel.export_to_child(child_pid)
+                depth_channel.close_host_handles()
+            except Exception as exc:
+                raise SurfaceRefused(f"cannot hand over {surface_id!r}: {exc}") from exc
+            self._offer_surface(channel, side, surface_init)
+        except (TimeoutError, SurfaceRefused) as exc:
+            self._torndown_surface_ids.setdefault(side, set()).add(surface_id)
+            channel.send_frame({"type": "surface_teardown", "surface_id": surface_id}, timeout_s=1.0)
+            self._drop_depth_surface(side, surf_info)
+            self._report_inline_depth(side, str(exc))
+        else:
+            self.shared_depth_worlds.add(side)
 
     def _await_release_fences(self) -> None:
         """Check (bounded) that the GPU executed every release signal before asking for new frames.
@@ -539,6 +658,11 @@ class Session:
             self.compositor.output_texture, labels, wait_complete=wait_complete, capture=capture
         )
         self.last_metrics.update(times)
+        if self.compositor.poll_aperture():
+            stats = self.compositor.last_stats
+            for key in ("aperture_px", "aperture_frac", "aperture_exact"):
+                if key in stats:
+                    self.last_metrics[key] = stats[key]
         return picture
 
     def read_surface(self) -> Any:
@@ -688,6 +812,7 @@ class Session:
                             platform_name=self._platform_name,
                             available_compositors=avail_compositors,
                             projection=self.projection,
+                            shared_depth=self.request_depth and self.shared_depth,
                         )
 
                         adapter_id = msg.get("adapter_id", "")
@@ -737,6 +862,18 @@ class Session:
                                     "quarantined": False,
                                     "torn_down": False,
                                 }
+                                if ack["selected_features"].get("depth_shared"):
+                                    try:
+                                        self._create_depth_surface(adapter_id, gpu_surface_pending)
+                                    except Exception as exc:
+                                        self._drop_depth_surface(adapter_id, gpu_surface_pending)
+                                        del ack["selected_features"]["depth_shared"]
+                                        self._report_inline_depth(adapter_id, str(exc))
+                                elif self.request_depth and self.shared_depth:
+                                    caps = msg["capabilities"]
+                                    why = caps.get("depth_shared_reason") or "the adapter does not offer one"
+                                    if ack["selected_features"]["depth_plane"]:
+                                        self._report_inline_depth(adapter_id, " ".join(why[:300].split()))
                             except Exception as exc:
                                 self._close_gl_ring(gl_ring)
                                 if win32_channel is not None:
@@ -759,6 +896,7 @@ class Session:
                                     ack["selected_transport"] = CPU_TRANSPORT
                                     ack["selected_sync_kind"] = None
                                     ack["fallback_reason"] = "surface_init_failed"
+                                    ack["selected_features"].pop("depth_shared", None)
                                     ack["detail"] = str(exc)
                                 else:
                                     reject_ack = {
@@ -805,42 +943,11 @@ class Session:
                             continue
 
                         side = adapter_id
+                        offered_at = time.monotonic()
                         if gpu_surface_pending is not None and child_surface_init is not None:
                             surface_id = gpu_surface_pending["surface_id"]
                             try:
-                                channel.send_frame(child_surface_init, timeout_s=5.0)
-                                ack_deadline = time.monotonic() + 5.0
-                                surface_ack: dict[str, Any] | None = None
-                                while surface_ack is None:
-                                    dead = self.supervisor.check_alive()
-                                    if dead is not None:
-                                        dead_idx, dead_rc = dead
-                                        raise RuntimeError(
-                                            f"Adapter '{self.adapters[dead_idx]['id']}' exited while "
-                                            f"awaiting surface_ack (rc={dead_rc})"
-                                        )
-                                    rem = ack_deadline - time.monotonic()
-                                    if rem <= 0:
-                                        raise TimeoutError(
-                                            f"Timed out waiting for surface_ack on {surface_id!r}"
-                                        )
-                                    try:
-                                        resp_msg, _ = channel.recv_frame(timeout_s=min(0.25, rem))
-                                    except TimeoutError:
-                                        continue
-                                    if resp_msg.get("type") == "heartbeat":
-                                        channel.send_frame(heartbeat_ack(resp_msg, side), timeout_s=1.0)
-                                        continue
-                                    surface_ack = resp_msg
-                                if (
-                                    surface_ack.get("type") != "surface_ack"
-                                    or surface_ack.get("surface_id") != surface_id
-                                    or surface_ack.get("ok") is not True
-                                ):
-                                    err_detail = surface_ack.get("error", surface_ack)
-                                    raise RuntimeError(
-                                        f"surface_ack failed for {surface_id!r}: {err_detail}"
-                                    )
+                                self._offer_surface(channel, side, child_surface_init)
                             except Exception as exc:
                                 self._torndown_surface_ids.setdefault(side, set()).add(surface_id)
                                 self._close_gl_ring(gpu_surface_pending.get("gl_ring"))
@@ -872,6 +979,7 @@ class Session:
                                     ack["selected_transport"] = CPU_TRANSPORT
                                     ack["selected_sync_kind"] = None
                                     ack["fallback_reason"] = "surface_init_failed"
+                                    ack["selected_features"].pop("depth_shared", None)
                                     ack["detail"] = str(exc)
                                 else:
                                     channel.close()
@@ -880,7 +988,17 @@ class Session:
                                     ) from exc
                             else:
                                 self._gpu_surfaces[side] = gpu_surface_pending
+                                if "depth" in gpu_surface_pending:
+                                    try:
+                                        self._offer_depth_surface(
+                                            channel, side, gpu_surface_pending, int(msg.get("pid", 0))
+                                        )
+                                    except BaseException:
+                                        channel.close()
+                                        raise
 
+                        # The adapters that are still to come must not pay for this one's imports.
+                        deadline += time.monotonic() - offered_at
                         connected_ids.add(adapter_id)
                         self.channels[side] = channel
                         self.negotiated[side] = ack
@@ -1089,6 +1207,7 @@ class Session:
         timeout_s: float = 10.0,
         expected_skip_sides: set[str] | None = None,
         pending_gpu_slots: dict[str, int] | None = None,
+        shared_depth_ids: dict[str, str] | None = None,
     ) -> tuple[
         dict[str, bytes],
         dict[str, np.ndarray],
@@ -1106,6 +1225,7 @@ class Session:
         gpu_ready_slots: dict[str, tuple[int, int]] = self._world_map()
         raw_frames: dict[str, bytes] = self._world_map()
         depth_frames: dict[str, np.ndarray] = {}
+        shared_depth: set[str] = set()
         bytes_rx_by_side: dict[str, int] = {}
         adapter_tel: dict[str, dict[str, int]] = {}
         t_start = time.perf_counter_ns()
@@ -1329,6 +1449,15 @@ class Session:
                                 f"surface_id mismatch from world {side!r}: "
                                 f"got {msg_surface_id!r}, expected {surf_info['surface_id']!r}",
                             )
+                        # Only this answer says that the slot holds this frame's depth: without it the
+                        # texture still shows an earlier frame.
+                        depth_id = msg.get("depth_surface_id")
+                        if depth_id is not None and depth_id != (shared_depth_ids or {}).get(side):
+                            raise ProtocolError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"depth_surface_id mismatch from world {side!r}: got {depth_id!r}, "
+                                f"expected {(shared_depth_ids or {}).get(side)!r}",
+                            )
                         inline_meta = msg.get("inline_planes") or []
                         depth_payload = _extract_inline_depth(side, inline_meta, planes)
 
@@ -1362,6 +1491,12 @@ class Session:
                         gpu_deadlines.pop(side, None)
                         gpu_ready_slots[side] = (slot_val, fence_val)
                         bytes_rx_by_side[side] = 0
+                        if depth_id is not None and self._accept_depth(side, msg):
+                            self.depth_frames_rx[side] = self.depth_frames_rx.get(side, 0) + 1
+                            shared_depth.add(side)
+                        elif depth_id is None and side in (shared_depth_ids or {}) and depth_payload is not None:
+                            self.shared_depth_worlds.discard(side)
+                            self._warn_depth(side, "sent its depth inline, so its shared depth plane is no longer used")
                         color_payload = self._last_raw_frames.get(side)
                         if color_payload is None:
                             color_payload = bytes(expected_bytes)
@@ -1401,13 +1536,13 @@ class Session:
 
                     if depth_payload is not None:
                         bytes_rx_by_side[side] += len(depth_payload)
-                    if depth_payload is not None and self._accept_depth(side, msg):
+                    if depth_payload is not None and side not in shared_depth and self._accept_depth(side, msg):
                         self.depth_frames_rx[side] = self.depth_frames_rx.get(side, 0) + 1
                         depth_arr = np.frombuffer(depth_payload, dtype=np.float32).reshape(
                             self.height, self.width
                         )
                         if self._is_bottom_up(side):
-                            depth_arr = depth_arr[::-1].copy()
+                            depth_arr = depth_arr[::-1]  # A view: the compositor reads it once anyway.
                         depth_frames[side] = depth_arr
 
                     hud = hud_values(msg)
@@ -1530,6 +1665,7 @@ class Session:
 
         self._last_skipped_sides = actual_skipped_sides
         self._last_gpu_ready_slots = gpu_ready_slots
+        self._last_shared_depth = shared_depth
         t_first_ns = t_first if t_first is not None else t_start
         t_second_ns = t_second if t_second is not None else t_first_ns
         host_wait_first_ms = (t_first_ns - t_start) / 1e6
@@ -1608,6 +1744,8 @@ class Session:
         self._collect_barcode_checks()
         depth_frames: dict[str, np.ndarray] = {}
         pending_gpu_slots: dict[str, int] = {}
+        shared_depth_ids: dict[str, str] = {}
+        self._last_shared_depth = set()
         if self.protocol == "v0.1":
             if p.pitch != 0.0 or p.y != EYE_HEIGHT_M:
                 # v0.1 cannot send pitch or height, so the doorway must be drawn without them too.
@@ -1655,6 +1793,10 @@ class Session:
                 # the world behind the doorway does not have to send any.
                 if active and side in self.depth_worlds:
                     req["request_depth"] = True
+                    if slot_idx is not None and side in self.shared_depth_worlds:
+                        # Into this slot of the depth plane instead of inline.
+                        shared_depth_ids[side] = surf_info["depth"]["surface_id"]
+                        req["depth_surface_id"] = shared_depth_ids[side]
                 # A plane belongs to this one request: without the field the adapter must not clip, so a
                 # crossing cannot leave a plane behind.
                 clip_plane = validated_clip_planes.get(side)
@@ -1694,6 +1836,7 @@ class Session:
             ) = self._receive_all_frames_v02(
                 expected_skip_sides=expected_skip_sides,
                 pending_gpu_slots=pending_gpu_slots,
+                shared_depth_ids=shared_depth_ids,
             )
         t_after_recv = time.perf_counter_ns()
 
@@ -1728,12 +1871,23 @@ class Session:
         t_after_flip = time.perf_counter_ns()
 
         z_local_m = depth_frames.get(p.world_id)
+        z_far_m = self.projection.far_m if self.projection is not None else None
+        depth_is_shared = p.world_id in self._last_shared_depth
+        if self.capture_depth:
+            self.captured_depth = None if z_local_m is None else z_local_m.copy()
         if z_local_m is not None:
-            z_local_m = depth_without_background(z_local_m, self.projection.far_m)
-        elif p.world_id in self.depth_worlds and p.world_id not in self._quarantined_sides:
+            # The shader treats the background like this function does, without a pass over the array here.
+            if not isinstance(self.compositor, GpuShaderCompositor):
+                z_local_m = depth_without_background(z_local_m, z_far_m)
+        asked = p.world_id in self.depth_worlds and p.world_id not in self._quarantined_sides
+        if asked:
+            how = "shared" if depth_is_shared else "none" if z_local_m is None else "inline"
+            self.depth_answers[p.world_id, how] += 1
+        if asked and how == "none":
             self._warn_depth(p.world_id, "advertises depth but sent none when asked")
         if gpu_ready_slots and isinstance(self.compositor, GpuShaderCompositor):
             ext_tex_ids: dict[str, int] = {}
+            z_local_tex: int | None = None
             release_plan: list[tuple[str, int, int]] = []
             with self.compositor._ctx:
                 for side, (slot_idx, write_fence) in gpu_ready_slots.items():
@@ -1741,6 +1895,12 @@ class Session:
                     gl_ring = surf_info["gl_ring"]
                     gl_ring.wait_slot(slot_idx, write_fence)
                     ext_tex_ids[side] = int(gl_ring.textures[slot_idx])
+                    if side == p.world_id and depth_is_shared:
+                        z_local_tex = int(gl_ring.depth.textures[slot_idx])
+                        if self.capture_depth:
+                            # Before the release: from then on the slot belongs to the adapter.
+                            depth = self.compositor.read_fbo_depth(gl_ring.depth.fbos[slot_idx])
+                            self.captured_depth = depth[::-1] if bottom_up_by_side[side] else depth
                     if (
                         self.debug_barcode
                         and self.presenter is None
@@ -1759,6 +1919,8 @@ class Session:
                     bottom_up_by_side=bottom_up_by_side,
                     cpu_images=images if images else None,
                     z_local_m=z_local_m,
+                    z_local_tex=z_local_tex,
+                    z_far_m=z_far_m,
                 )
                 comp_stats = dict(self.compositor.last_stats)
                 if probe is not None:
@@ -1793,6 +1955,7 @@ class Session:
                 p,
                 bottom_up_by_side=bottom_up_by_side,
                 z_local_m=z_local_m,
+                z_far_m=z_far_m,
             )
         else:
             out, comp_stats = self.compositor.composite(
@@ -1854,7 +2017,12 @@ class Session:
             "readback_ms": comp_stats.get("readback_ms", 0.0),
             "surf_ms": (t_after_surf - t_after_composite) / 1e6,
             "t_frame_start_ns": t_frame_start,
-            "has_depth": bool(depth_frames),
+            "has_depth": bool(depth_frames) or depth_is_shared,
+            # How the active world's depth came: "shared" (GPU only), "inline" or "" (none).
+            "depth_transport": "shared" if depth_is_shared else "inline" if depth_frames else "",
+            # False in a presented frame until present() finds that the GPU has counted: aperture_px is
+            # then the doorway's without the objects in front of it.
+            "aperture_exact": comp_stats.get("aperture_exact", True),
             "watchdog_timeouts": self.watchdog_timeouts,
             "fence_wait_ms": dict(self._last_fence_wait_ms),
         }
@@ -1904,6 +2072,8 @@ class Session:
         self.negotiated.clear()
         self.hud_kv.clear()
         self.depth_worlds.clear()
+        self.shared_depth_worlds.clear()
+        self._last_shared_depth.clear()
         self.clip_worlds.clear()
         self._last_raw_frames.clear()
         self._last_skipped_sides.clear()

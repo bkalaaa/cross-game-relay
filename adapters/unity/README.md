@@ -2,7 +2,7 @@
 
 A Unity world behind Relay's protocol v1.0: dusk over dark monoliths, a machine of turning rings and three shards to collect. The project holds only text; the scene, its meshes and materials are made by code.
 
-> **Status:** built, **not yet run in Unity**. The protocol client, scene, axes, projection, clip plane and depth conversion pass all 16 conformance checks under plain .NET with a software renderer in Unity's place. Shaders, readback, batch mode and the player build have only been checked against Unity's documentation.
+> **Status:** built, **not yet run in Unity**. The protocol client, scene, axes, projection, clip plane and depth conversion pass 16 conformance checks (all but `shared_depth`, which needs a GPU path) under plain .NET with a software renderer in Unity's place. Shaders, readback, batch mode and the player build have only been checked against Unity's documentation.
 
 ## Build and check (Windows)
 

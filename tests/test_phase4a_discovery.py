@@ -110,6 +110,17 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(code, 1, text)
         self.assertIn("verified nothing: depth_plane", text)
 
+    def test_all_checks_do_not_insist_on_shared_depth(self) -> None:
+        """Most computers that run "all" have no GPU, and the template has no shared depth."""
+        report = {"passed": True, "unverified": [], "not_run": ["shared_depth"], "checks": {}}
+        for name, checks, want in (("every", ["all"], 0), ("named", ["shared_depth"], 1)):
+            self._add(name, conformance={"checks": checks})
+            with mock.patch("tools.check_adapters.run_conformance", return_value=report), mock.patch(
+                "tools.check_adapters._print_table"
+            ):
+                code, text = self._run()
+            self.assertEqual(code, want, text)
+
     def test_two_adapters_with_one_id_are_refused(self) -> None:
         self._add("same")
         self._engines([{"manifest": "adapters/same/adapter.json"}])

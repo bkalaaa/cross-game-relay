@@ -157,6 +157,9 @@ class StubVerifySession:
     seal_side = 0
     raise_at_frame: int | None = None  # frame() raises instead, as after an adapter crash
     checks_per_frame = 2
+    rejected_depth: set[str] = set()  # Worlds whose depth the host does not accept.
+    silent_depth: set[str] = set()  # Worlds that agreed to share depth and then sent none.
+    no_shared_depth: set[str] = set()  # Worlds whose adapter falls back to inline depth.
     terminated_pids: list[int] = []
     frames_after_kill = 0
     frames_before_death = 0  # frames the killed adapter still delivers
@@ -175,6 +178,8 @@ class StubVerifySession:
         transport: str = "auto",
         adapters: list[dict[str, Any]] | None = None,
         presenter: Any = None,
+        request_depth: bool = False,
+        shared_depth: bool = True,
         **_kwargs: Any,
     ) -> None:
         type(self).terminated_pids.clear()  # Every kill gate starts with living adapters.
@@ -187,7 +192,11 @@ class StubVerifySession:
         self.requested_compositor = "gpu"
         self.adapters = adapters or STUB_ADAPTERS
         self.world_ids = [cfg["id"] for cfg in self.adapters]
-        self.depth_worlds: set[str] = set()
+        self.depth_worlds: set[str] = (set(self.world_ids) if request_depth else set()) - type(self).rejected_depth
+        offered = self.world_ids if request_depth and shared_depth and transport != "cpu" else []
+        self.shared_depth_worlds: set[str] = set(offered) - type(self).no_shared_depth
+        self.depth_answers: dict[tuple[str, str], int] = {(w, "shared"): 1 for w in self.shared_depth_worlds}
+        self.depth_answers.update({(w, "none"): 1 for w in type(self).silent_depth})
         self.negotiated = {
             side: {
                 "selected_transport": (

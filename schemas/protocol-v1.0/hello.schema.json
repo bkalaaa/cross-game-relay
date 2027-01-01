@@ -106,6 +106,14 @@
             "minLength": 1
           }
         },
+        "depth_shared": {
+          "type": "boolean",
+          "description": "Can also write depth into a shared R32_SFLOAT texture of the host. Needs depth_plane and a GPU transport."
+        },
+        "depth_shared_reason": {
+          "type": "string",
+          "description": "Informative: why depth_shared is false although this adapter has the feature, for example a driver that cannot do it."
+        },
         "oblique_clip": {
           "type": "array",
           "items": {

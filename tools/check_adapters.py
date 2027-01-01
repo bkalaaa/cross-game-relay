@@ -26,7 +26,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from relay.console import allow_any_text
 from relay.session.handshake import SUPPORTED_PLATFORMS
-from tools.relay_conformance import _CHECK_NAMES, _load_manifest, _print_table, run_conformance
+from tools.relay_conformance import _CHECK_NAMES, _load_manifest, _print_table, asked_but_not_run, run_conformance
 
 
 @dataclass(frozen=True)
@@ -115,7 +115,8 @@ def main(argv: list[str] | None = None, root: Path = _REPO_ROOT) -> int:
         )
         _print_table(report)
         # Checks that the adapter names must run. By default it may leave out optional features.
-        named = report["not_run"] if adapter.checks_named else []
+        everything = set(adapter.checks) == set(_CHECK_NAMES)
+        named = asked_but_not_run(report, everything) if adapter.checks_named else []
         good = report["passed"] and not report["unverified"] and not named
         (passed if good else failed).append(adapter.id)
         if report["passed"] and not good:

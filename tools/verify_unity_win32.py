@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from relay.console import allow_any_text
 from tools._verify_common import git_label, git_state, percentile, quick_edit_off
-from tools.relay_conformance import _print_table, run_conformance
+from tools.relay_conformance import _print_table, asked_but_not_run, run_conformance
 
 PROJECT = REPO_ROOT / "adapters" / "unity"
 MANIFEST = PROJECT / "adapter.json"
@@ -153,11 +153,13 @@ class Runner:
         print(without_names(table.getvalue()), end="", flush=True)
         checks = report["checks"]
         bad = [name for name, entry in checks.items() if not entry["passed"]]
-        open_ones = report["unverified"] + report["not_run"]
+        open_ones = report["unverified"] + asked_but_not_run(report, all_checks=True)
         if bad or open_ones:
             detail = "; ".join(f"{name}: {checks[name]['detail']}" for name in bad)
             raise RuntimeError(f"failed: {detail or 'none'}; not verified: {', '.join(open_ones) or 'none'}")
-        return {"summary": f"all {len(checks)} checks passed and verified"}
+        idle = report["not_run"]  # Shared depth, which needs a GPU path.
+        summary = f"{len(set(checks) - set(idle))} checks passed and verified"
+        return {"summary": summary + (f"; not run: {', '.join(idle)}" if idle else "")}
 
     def round_trip(self, pair: str) -> dict[str, Any]:
         lines = self.relay(pair, f"check_{pair}", "--check").splitlines()

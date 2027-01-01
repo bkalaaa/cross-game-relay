@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from relay.portal.depth import compute_visible_aperture
+from relay.portal.depth import background_from_m
 from relay.portal.geometry import H, W, Player, door_view, image_keys, make_grid
 from relay.portal.theme import BASEBOARD, EMBLEM, RIB_LINE, RIB_STRIPE, PortalTheme
 from relay.portal.transforms import PortalProjector
@@ -38,6 +38,9 @@ uniform sampler2D u_tex_portal_z;
 uniform int u_active_bottom_up;
 uniform int u_remote_bottom_up;
 uniform int u_has_depth;
+uniform int u_depth_bottom_up;
+uniform float u_depth_far;  // From here on nothing was drawn, as in depth_without_background().
+uniform int u_count_only;
 uniform int u_has_portal_z;
 uniform float u_depth_epsilon;
 
@@ -89,11 +92,21 @@ void main() {
     bool has_depth = (u_has_depth != 0);
     bool has_portal_z = (u_has_portal_z != 0);
     float portal_z = has_portal_z ? texture(u_tex_portal_z, base_uv).r : dist;
-    float z_local = has_depth ? texture(u_tex_depth, base_uv).r : 0.0;
+    vec2 depth_uv = vec2(base_uv.x, u_depth_bottom_up != 0 ? (1.0 - base_uv.y) : base_uv.y);
+    float z_local = has_depth ? texture(u_tex_depth, depth_uv).r : 0.0;
+    has_depth = has_depth && !(z_local >= u_depth_far);
     bool occl_aperture = has_depth && ((z_local + u_depth_epsilon) < portal_z);
     float wall_z = (has_portal_z && !isinf(portal_z)) ? portal_z : dist;
     bool occl_wall = has_depth && ((z_local + u_depth_epsilon) < wall_z);
     bool occl_trim = has_depth && ((z_local + u_depth_epsilon) < portal_z);
+
+    if (u_count_only != 0) {
+        if (!aperture || occl_aperture) {
+            discard;
+        }
+        fragColor = vec4(0.0);
+        return;
+    }
 
     vec3 color = (aperture && !occl_aperture)
         ? texture(u_tex_remote, remote_uv).rgb
@@ -174,6 +187,15 @@ _GL_READ_FRAMEBUFFER_BINDING = 0x8CAA
 _GL_PACK_ALIGNMENT = 0x0D05
 _GL_RGB = 0x1907
 _GL_UNSIGNED_BYTE = 0x1401
+_GL_RED = 0x1903
+_GL_FLOAT = 0x1406
+_GL_SAMPLES_PASSED = 0x8914
+_GL_QUERY_RESULT = 0x8866
+_GL_QUERY_RESULT_AVAILABLE = 0x8867
+
+# A query object is only reused once the GPU is done with the frame that used it (the presenter leaves
+# at most one unfinished), so that no driver has a reason to wait for it.
+_QUERY_RING = 4
 
 
 def _load_gl_proc(name: str, argtypes: list[Any], restype: Any = None) -> Any:
@@ -236,6 +258,23 @@ def _resolve_fbo_read_procs() -> tuple[Any, Any, Any, Any]:
     return gl_get_integerv, gl_bind_framebuffer, gl_pixel_store_i, gl_read_pixels
 
 
+def _resolve_query_procs() -> tuple[Any, ...]:
+    """Resolve glGenQueries, glBeginQuery, glEndQuery, glGetQueryObjectuiv and glDeleteQueries."""
+    uint, ids = ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)
+    return (
+        _load_gl_proc("glGenQueries", [ctypes.c_int32, ids]),
+        _load_gl_proc("glBeginQuery", [uint, uint]),
+        _load_gl_proc("glEndQuery", [uint]),
+        _load_gl_proc("glGetQueryObjectuiv", [uint, uint, ids]),
+        _load_gl_proc("glDeleteQueries", [ctypes.c_int32, ids]),
+    )
+
+
+def _far_limit(far_m: float | None) -> float:
+    """The smallest depth at which nothing was drawn, as a float32; without ``far_m`` none that is finite."""
+    return float(np.finfo(np.float32).max if far_m is None else background_from_m(far_m))
+
+
 class GpuShaderCompositor:
     """OpenGL 3.3 fullscreen-shader compositor replicating geometry.py on the GPU."""
 
@@ -260,6 +299,11 @@ class GpuShaderCompositor:
         self.readbacks = 0  # Every GPU to CPU copy made by this compositor.
         self._external_gl_procs: tuple[Any, Any, Any] | None = None
         self._fbo_read_procs: tuple[Any, Any, Any, Any] | None = None
+
+        # Occlusion queries that count the visible aperture, see _count_visible_on_gpu().
+        self._queries: tuple[Any, ...] | None = None
+        self._query_at = 0
+        self._count_pending = False
 
         self._ctx: Any = None
         self._prog: Any = None
@@ -317,6 +361,16 @@ class GpuShaderCompositor:
             arr = np.ascontiguousarray(arr)
         return arr
 
+    def _local_depth(self, depth: np.ndarray | None) -> tuple[np.ndarray | None, bool]:
+        """Return the array to upload and whether the shader has to read its rows from the bottom up.
+
+        A bottom-up world's depth arrives as an upside-down view. Its memory is uploaded as it is.
+        """
+        if depth is None:
+            return None, False
+        bottom_up = depth.ndim == 2 and depth.strides[0] < 0
+        return self._prepare_depth_upload(depth[::-1] if bottom_up else depth, "z_local_m"), bottom_up
+
     def _prepare_depth_upload(self, depth: np.ndarray, name: str) -> np.ndarray:
         arr = np.asarray(depth, dtype=np.float32)
         expected = (self.height, self.width)
@@ -339,21 +393,65 @@ class GpuShaderCompositor:
         ):
             self._prog[name].value = tuple(c / 255.0 for c in rgb)
 
-    def _count_visible(
-        self,
-        p: Player,
-        depth_arr: np.ndarray | None,
-        portal_z_arr: np.ndarray | None,
-        depth_epsilon_m: float,
-    ) -> int:
-        """Count the pixels that show the other world, with the same math as the CPU reference."""
-        view = door_view(p)
-        if depth_arr is None:
-            return self.projector.count_aperture(view)
-        hits = self.projector.hits(view)
-        z_hit = portal_z_arr if portal_z_arr is not None else self.projector.plane_depth(hits)
-        visible = compute_visible_aperture(hits.aperture(view), depth_arr, z_hit, depth_epsilon_m)
-        return int(np.count_nonzero(visible))
+    def _count_visible_on_gpu(self) -> None:
+        """Queue a count of the pixels that will show the other world, from the picture's own shader.
+
+        An occlusion query counts the pixels that the shader does not discard, so no depth is read back.
+        The picture is drawn over this pass afterwards.
+        """
+        if self._queries is None:
+            gen, begin, end, get, delete = _resolve_query_procs()
+            ids = (ctypes.c_uint32 * _QUERY_RING)()
+            gen(_QUERY_RING, ids)
+            self._queries = (list(ids), begin, end, get, delete)
+        ids, begin, end, *_ = self._queries
+        self._query_at = (self._query_at + 1) % _QUERY_RING
+        self._prog["u_count_only"].value = 1
+        begin(_GL_SAMPLES_PASSED, ids[self._query_at])
+        try:
+            self._vao.render(self._moderngl.TRIANGLES, vertices=3)
+        finally:
+            end(_GL_SAMPLES_PASSED)
+            self._prog["u_count_only"].value = 0
+        self._count_pending = True
+
+    def _aperture_stats(self, p: Player, has_depth: bool, wait: bool) -> dict[str, Any]:
+        """``aperture_px`` of the frame just drawn: the pixels that show the other world.
+
+        Without depth this is geometry. With depth the GPU counts, and a presented frame does not wait for
+        it: until ``poll_aperture`` has the count, ``aperture_px`` is that of the doorway without anything
+        in front of it, and ``aperture_exact`` is False.
+        """
+        whole = self.projector.count_aperture(door_view(p))
+        exact = not has_depth or whole == 0
+        if exact:
+            self._count_pending = False
+        px = whole
+        if not exact and (counted := self._take_count(wait)) is not None:
+            px, exact = counted, True
+        return {"aperture_px": px, "aperture_frac": px / float(self.width * self.height), "aperture_exact": exact}
+
+    def _take_count(self, wait: bool) -> int | None:
+        if not self._count_pending or self._queries is None:
+            return None
+        ids, _, _, get, _ = self._queries
+        value = ctypes.c_uint32(0)
+        with self._ctx:
+            if not wait:
+                get(ids[self._query_at], _GL_QUERY_RESULT_AVAILABLE, ctypes.byref(value))
+                if not value.value:
+                    return None
+            get(ids[self._query_at], _GL_QUERY_RESULT, ctypes.byref(value))
+        self._count_pending = False
+        return int(value.value)
+
+    def poll_aperture(self) -> bool:
+        """Complete ``last_stats`` once the GPU has counted the last frame's pixels. Does not wait."""
+        if not self.last_stats.get("aperture_exact", True) and (px := self._take_count(False)) is not None:
+            self.last_stats.update(
+                aperture_px=px, aperture_frac=px / float(self.width * self.height), aperture_exact=True
+            )
+        return bool(self.last_stats.get("aperture_exact", True))
 
     def composite(
         self,
@@ -363,6 +461,7 @@ class GpuShaderCompositor:
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
+        z_far_m: float | None = None,
     ) -> np.ndarray | None:
         """Run the fullscreen GPU portal shader and return an (H, W, 3) uint8 array."""
         if self._closed:
@@ -373,14 +472,12 @@ class GpuShaderCompositor:
 
         active_arr = self._prepare_upload(images[active_side])
         remote_arr = self._prepare_upload(images[remote_side])
-        depth_arr = (
-            self._prepare_depth_upload(z_local_m, "z_local_m")
-            if z_local_m is not None
-            else None
-        )
+        depth_arr, depth_bu = self._local_depth(z_local_m)
+        has_depth = depth_arr is not None
+        depth_far = _far_limit(z_far_m)
         portal_z_arr = (
             self._prepare_depth_upload(z_portal_hit_m, "z_portal_hit_m")
-            if (z_local_m is not None and z_portal_hit_m is not None)
+            if has_depth and z_portal_hit_m is not None
             else None
         )
 
@@ -402,23 +499,25 @@ class GpuShaderCompositor:
 
             self._prog["u_active_bottom_up"].value = 1 if active_bu else 0
             self._prog["u_remote_bottom_up"].value = 1 if remote_bu else 0
-            self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
+            self._prog["u_has_depth"].value = 1 if has_depth else 0
+            self._prog["u_depth_bottom_up"].value = 1 if depth_bu else 0
+            self._prog["u_depth_far"].value = depth_far
             self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
             self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
             self._set_doorway_uniforms(p)
 
             self._fbo.use()
             self._ctx.viewport = (0, 0, self.width, self.height)
+            if has_depth:
+                self._count_visible_on_gpu()
             self._vao.render(self._moderngl.TRIANGLES, vertices=3)
 
             t_submitted = time.perf_counter_ns()
             out = None if self._keep_on_gpu else self._copy_output()
         t_after_gpu = time.perf_counter_ns()
 
-        aperture_px = self._count_visible(p, depth_arr, portal_z_arr, depth_epsilon_m)
         self.last_stats = {
-            "aperture_px": aperture_px,
-            "aperture_frac": aperture_px / float(self.width * self.height),
+            **self._aperture_stats(p, has_depth, wait=out is not None),
             "mask_ms": 0.0,
             "copy_blend_ms": 0.0,
             "facade_trim_ms": (t_after_gpu - t0) / 1e6,
@@ -434,10 +533,16 @@ class GpuShaderCompositor:
         bottom_up_by_side: Mapping[int | str, bool] | None = None,
         cpu_images: Mapping[int | str, np.ndarray] | None = None,
         z_local_m: np.ndarray | None = None,
+        z_local_tex: int | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
+        z_far_m: float | None = None,
     ) -> np.ndarray | None:
-        """Composite external GL texture IDs and/or CPU-uploaded RGB8 arrays (mixed transport)."""
+        """Composite external GL texture IDs and/or CPU-uploaded RGB8 arrays (mixed transport).
+
+        ``z_local_tex`` is the active world's depth as an external R32F texture, in the row order of that
+        world's colour. It is sampled where it is: nothing is copied or read back.
+        """
         if self._closed:
             raise RuntimeError("GpuShaderCompositor is closed")
 
@@ -461,14 +566,16 @@ class GpuShaderCompositor:
                     f"Missing {label} side {side}: provide it in tex_ids or cpu_images"
                 )
 
-        depth_arr = (
-            self._prepare_depth_upload(z_local_m, "z_local_m")
-            if z_local_m is not None
-            else None
-        )
+        depth_arr, depth_bu = self._local_depth(z_local_m)
+        if z_local_tex is not None:
+            if z_local_m is not None or int(z_local_tex) <= 0:
+                raise ValueError("Give the local depth as one array or one positive GL texture ID")
+            depth_bu = bool(bottom_up_by_side.get(active_side, False)) if bottom_up_by_side else False
+        has_depth = depth_arr is not None or z_local_tex is not None
+        depth_far = _far_limit(z_far_m)
         portal_z_arr = (
             self._prepare_depth_upload(z_portal_hit_m, "z_portal_hit_m")
-            if (z_local_m is not None and z_portal_hit_m is not None)
+            if has_depth and z_portal_hit_m is not None
             else None
         )
 
@@ -486,23 +593,24 @@ class GpuShaderCompositor:
                 self._tex_portal_z.write(portal_z_arr, alignment=1)
 
             gl_active_texture = gl_bind_texture = gl_tex_parameter_i = None
-            if ext_ids:
+            if ext_ids or z_local_tex is not None:
                 if self._external_gl_procs is None:
                     self._external_gl_procs = _resolve_external_bind_procs()
                 gl_active_texture, gl_bind_texture, gl_tex_parameter_i = self._external_gl_procs
 
             bound_external_units: list[int] = []
             try:
-                for unit, side, internal_tex in (
-                    (0, active_side, self._tex_active),
-                    (1, remote_side, self._tex_remote),
+                for unit, external, internal_tex in (
+                    (0, ext_ids.get(active_side), self._tex_active),
+                    (1, ext_ids.get(remote_side), self._tex_remote),
+                    (2, z_local_tex, self._tex_depth),
                 ):
-                    if side in ext_ids:
+                    if external is not None:
                         assert gl_active_texture is not None
                         assert gl_bind_texture is not None
                         assert gl_tex_parameter_i is not None
                         gl_active_texture(_GL_TEXTURE0 + unit)
-                        gl_bind_texture(_GL_TEXTURE_2D, ext_ids[side])
+                        gl_bind_texture(_GL_TEXTURE_2D, int(external))
                         gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_NEAREST)
                         gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_NEAREST)
                         gl_tex_parameter_i(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
@@ -511,18 +619,21 @@ class GpuShaderCompositor:
                     else:
                         internal_tex.use(location=unit)
 
-                self._tex_depth.use(location=2)
                 self._tex_portal_z.use(location=3)
 
                 self._prog["u_active_bottom_up"].value = 1 if active_bu else 0
                 self._prog["u_remote_bottom_up"].value = 1 if remote_bu else 0
-                self._prog["u_has_depth"].value = 1 if depth_arr is not None else 0
+                self._prog["u_has_depth"].value = 1 if has_depth else 0
+                self._prog["u_depth_bottom_up"].value = 1 if depth_bu else 0
+                self._prog["u_depth_far"].value = depth_far
                 self._prog["u_has_portal_z"].value = 1 if portal_z_arr is not None else 0
                 self._prog["u_depth_epsilon"].value = float(depth_epsilon_m)
                 self._set_doorway_uniforms(p)
 
                 self._fbo.use()
                 self._ctx.viewport = (0, 0, self.width, self.height)
+                if has_depth:
+                    self._count_visible_on_gpu()
                 self._vao.render(self._moderngl.TRIANGLES, vertices=3)
 
                 t_submitted = time.perf_counter_ns()
@@ -536,10 +647,8 @@ class GpuShaderCompositor:
                         gl_bind_texture(_GL_TEXTURE_2D, 0)
         t_after_gpu = time.perf_counter_ns()
 
-        aperture_px = self._count_visible(p, depth_arr, portal_z_arr, depth_epsilon_m)
         self.last_stats = {
-            "aperture_px": aperture_px,
-            "aperture_frac": aperture_px / float(self.width * self.height),
+            **self._aperture_stats(p, has_depth, wait=out is not None),
             "mask_ms": 0.0,
             "copy_blend_ms": 0.0,
             "facade_trim_ms": (t_after_gpu - t0) / 1e6,
@@ -572,6 +681,18 @@ class GpuShaderCompositor:
         if self._closed:
             raise RuntimeError("GpuShaderCompositor is closed")
         out = np.empty((self.height, self.width, 3), dtype=np.uint8)
+        self._read_fbo(fbo_id, out, _GL_RGB, _GL_UNSIGNED_BYTE)
+        return out
+
+    def read_fbo_depth(self, fbo_id: int) -> np.ndarray:
+        """Read an R32F colour attachment as (H, W) float32, its row 0 first (verification only)."""
+        if self._closed:
+            raise RuntimeError("GpuShaderCompositor is closed")
+        out = np.empty((self.height, self.width), dtype=np.float32)
+        self._read_fbo(fbo_id, out, _GL_RED, _GL_FLOAT)
+        return out
+
+    def _read_fbo(self, fbo_id: int, out: np.ndarray, gl_format: int, gl_type: int) -> None:
         with self._ctx:
             if self._fbo_read_procs is None:
                 self._fbo_read_procs = _resolve_fbo_read_procs()
@@ -590,15 +711,14 @@ class GpuShaderCompositor:
                     0,
                     self.width,
                     self.height,
-                    _GL_RGB,
-                    _GL_UNSIGNED_BYTE,
+                    gl_format,
+                    gl_type,
                     out.ctypes.data_as(ctypes.c_void_p),
                 )
             finally:
                 gl_pixel_store_i(_GL_PACK_ALIGNMENT, prev_align.value)
                 gl_bind_framebuffer(_GL_READ_FRAMEBUFFER, prev_read.value)
         self.readbacks += 1
-        return out
 
     def composite_with_stats(
         self,
@@ -608,6 +728,7 @@ class GpuShaderCompositor:
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
+        z_far_m: float | None = None,
     ) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Composite on the GPU and return (image, stage_stats)."""
         out = self.composite(
@@ -617,6 +738,7 @@ class GpuShaderCompositor:
             z_local_m=z_local_m,
             z_portal_hit_m=z_portal_hit_m,
             depth_epsilon_m=depth_epsilon_m,
+            z_far_m=z_far_m,
         )
         return out, dict(self.last_stats)
 
@@ -645,6 +767,10 @@ class GpuShaderCompositor:
         if ctx is not None:
             try:
                 with ctx:
+                    if self._queries is not None:
+                        ids, *_, delete = self._queries
+                        delete(_QUERY_RING, (ctypes.c_uint32 * _QUERY_RING)(*ids))
+                        self._queries = None
                     for attr in gl_attrs:
                         obj = getattr(self, attr, None)
                         if obj is not None:

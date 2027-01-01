@@ -11,9 +11,15 @@ picture gates run at the default doorway (z = 0) and at the one of ``configs/doo
      gives when it is drawn again later, and none jumps.
   4. Direct present: the window equals the surface output, with occlusion and exit clipping on.
   5. ``relay.py --check`` on protocol v0.1 (78 frames), and on v0.2 with occlusion and exit clipping.
+  6. Shared depth: while the camera moves, the depth in the shared plane equals the inline depth and the
+     analytic pillar, and belongs to the frame of the picture. At every resolution and, in one more
+     session, at the first again. Then a soak with the handle and memory limits of the Phase 2 runner.
+
+On the GPU transport every gate needs the shared depth plane in both worlds. If one fell back to inline
+depth, the run fails and says why: most likely the Godot extension is an old build.
 
 Two measurements have no exit criterion, so they only fail if they cannot be taken: frame times without
-and with depth and clipping (which gives the cost of the inline depth plane), and the frames around the
+depth, with inline depth, with shared depth and with clipping as well, and the frames around the
 first crossing of a fresh session, where an engine could stall to build shaders. The latter run first, but
 the engines and the driver keep shader caches on disk: after an earlier run they are probably warm, and a
 stall that only a new machine has does not show.
@@ -47,9 +53,11 @@ from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 from tools._phase3_checks import (
     PICTURE_VARIANTS,
     REDRAW_MAX_PIXELS,
+    SIM_TIME_S,
     check_exit_clip,
     check_occlusion,
     check_seam,
+    check_shared_depth,
     check_walk,
     reference_scenes,
 )
@@ -63,7 +71,10 @@ from tools._verify_common import (
     run_bench_frames,
     run_gate,
     run_present_gate,
+    run_soak,
     slowest_frames_markdown,
+    soak_markdown,
+    soak_thresholds,
     vsync_failure,
 )
 from tools.verify_phase2_step2b_win32 import (
@@ -83,11 +94,16 @@ MAX_PROBLEMS_SHOWN = 3
 WRONG_PICTURE = "wrong_"  # Prefix of the pictures that a failed gate saves.
 CROSSING_LEAD_FRAMES = 20
 CROSSING_FRAMES_AFTER = 30
-BENCH_MODES: dict[str, dict[str, bool]] = {
-    "off": {},
-    "occlusion": {"request_depth": True},
-    "occlusion+clip": {"request_depth": True, "exit_clip": True},
-}
+SHARED, INLINE, CLIP = "shared depth", "inline depth", "+clip"
+
+
+def _bench_modes(transport: str) -> dict[str, dict[str, bool]]:
+    """What the frame times compare. Without shared textures the depth only comes inline."""
+    inline = {"request_depth": True, "shared_depth": False}
+    if transport == "cpu":
+        return {"off": {}, INLINE: inline, INLINE + CLIP: {**inline, "exit_clip": True}}
+    shared = {"request_depth": True}
+    return {"off": {}, INLINE: inline, SHARED: shared, SHARED + CLIP: {**shared, "exit_clip": True}}
 
 
 def _default_out_dir() -> Path:
@@ -124,6 +140,21 @@ def _build_plan(args: argparse.Namespace, resolutions: list[tuple[int, int]]) ->
                 "name": f"Window equals the surface output with occlusion and clipping, {where}",
                 "frames": PRESENT_PLAY_FRAMES,
                 "thresholds": {"max_channel_diff": 0, "readbacks": 0},
+            },
+        ]
+    if args.transport == "gpu":
+        gates += [
+            {
+                "id": "shared_depth",
+                "name": "Shared depth equals inline depth, frame by frame under a moving camera",
+                "resolutions": [f"{w}x{h}" for w, h in (*resolutions, resolutions[0])],
+                "thresholds": {"max_pixels_off": REDRAW_MAX_PIXELS, "max_pillar_error_m": 0.005},
+            },
+            {
+                "id": "shared_depth_soak",
+                "name": f"{args.soak_frames}-frame handle, memory and VRAM soak with shared depth",
+                "frames": args.soak_frames,
+                "thresholds": soak_thresholds(),
             },
         ]
     gates += [
@@ -187,20 +218,29 @@ class Runner:
             session.launch(godot=self.args.godot)
             if kwargs["transport"] == "gpu":
                 _require_dual_gpu_transport(session, gate)
+                _require_shared_depth(session, gate, kwargs)
             yield session
+            if kwargs["transport"] == "gpu":
+                _require_shared_depth(session, gate, kwargs, used=True)
             if kwargs["protocol"] != "v0.1":
                 require_peers_active(session, gate)
         finally:
             session.close()
 
-    def _presented(self, gate: str, layout: str, size: tuple[int, int], **kwargs: Any) -> Any:
+    @contextlib.contextmanager
+    def _presented(self, gate: str, layout: str, size: tuple[int, int], **kwargs: Any) -> Iterator[Any]:
         """A presented session; other arguments go to ``Session``."""
         pictures = kwargs.pop("pictures", False)
         kwargs = {**self._session_args(layout, pictures=pictures), **kwargs}
         out_dir = self.args.out_dir / gate / layout
-        return _presented_session(
+        with _presented_session(
             self.relay, self.args, *size, out_dir, gate, transport=self.args.transport, **kwargs
-        )
+        ) as session:
+            if self.args.transport == "gpu":
+                _require_shared_depth(session, gate, kwargs)
+            yield session
+            if self.args.transport == "gpu":  # Or was it lost on the way?
+                _require_shared_depth(session, gate, kwargs, used=True)
 
     def _pictures(self, spec: dict[str, Any], layout: str, check: Callable[..., Any]) -> dict[str, Any]:
         wrong: dict[str, Any] = {}
@@ -242,6 +282,27 @@ class Runner:
                 frames=spec["frames"], render_label=self.relay.label_font(26),
             )
 
+    def shared_depth(self, spec: dict[str, Any]) -> dict[str, Any]:
+        problems: list[str] = []
+        metrics: dict[str, Any] = {}
+        for i, size in enumerate((*self.resolutions, self.resolutions[0])):
+            label = f"{size[0]}x{size[1]}" + (" again" if i == len(self.resolutions) else "")
+            with self._presented(
+                f"{spec['id']}/{label.replace(' ', '_')}", "default", size, pictures=True, request_depth=True
+            ) as session:
+                found, metrics[label] = check_shared_depth(
+                    session, step=lambda p, i, session=session: present_step(session, p, SIM_TIME_S, i)
+                )
+                require_peers_active(session, spec["id"])
+            problems += [f"{label}: {problem}" for problem in found]
+        return _result(spec, problems, metrics)
+
+    def shared_depth_soak(self, spec: dict[str, Any]) -> dict[str, Any]:
+        with self._presented(spec["id"], "default", PICTURE_SIZE, request_depth=True, exit_clip=True) as session:
+            return run_soak(
+                session, player_at_doorway(session), spec_id=spec["id"], name=spec["name"], frames=spec["frames"]
+            )
+
     def check_v01(self, spec: dict[str, Any]) -> dict[str, Any]:
         with self._session(
             spec["id"], "default", pictures=False, protocol="v0.1", transport="cpu", compositor="cpu",
@@ -277,8 +338,8 @@ class Runner:
         for size in self.resolutions:
             label = f"{size[0]}x{size[1]}"
             runs: dict[str, Any] = {}
-            for mode, features in BENCH_MODES.items():
-                gate = f"{spec['id']}/{label}/{mode.replace('+', '_')}"
+            for mode, features in _bench_modes(self.args.transport).items():
+                gate = f"{spec['id']}/{label}/{mode.replace('+', '_').replace(' ', '_')}"
                 with self._presented(gate, "default", size, **features) as session:
                     stats = run_bench_frames(
                         session, player_at_doorway(session), frames=spec["frames"], label=f"{label} {mode}",
@@ -287,13 +348,18 @@ class Runner:
                 if why := vsync_failure(stats):
                     raise RuntimeError(f"{label} {mode}: {why}")
                 runs[mode] = stats
-            p50 = {mode: stats["e2e_p50_ms"] for mode, stats in runs.items()}
-            depth_bytes = runs["occlusion"]["max_bytes_rx_total"] - runs["off"]["max_bytes_rx_total"]
+            cost = {
+                mode: {
+                    "p50_ms": runs[mode]["e2e_p50_ms"] - runs["off"]["e2e_p50_ms"],
+                    "p95_ms": runs[mode]["e2e_p95_ms"] - runs["off"]["e2e_p95_ms"],
+                    "bytes": runs[mode]["max_bytes_rx_total"] - runs["off"]["max_bytes_rx_total"],
+                }
+                for mode in (INLINE, SHARED) if mode in runs
+            }
             results[label] = {
                 "frame_timings": {mode: stats.pop("frame_timing") for mode, stats in runs.items()},
                 "modes": runs,
-                "inline_depth_ms": p50["occlusion"] - p50["off"],
-                "inline_depth_bytes": depth_bytes,
+                "cost_over_off": cost,
             }
             parts.append(
                 f"{label}: "
@@ -301,7 +367,10 @@ class Runner:
                     f"{mode} p50={s['e2e_p50_ms']:.3f} ms (p95={s['e2e_p95_ms']:.3f}, max={s['e2e_max_ms']:.1f})"
                     for mode, s in runs.items()
                 )
-                + f"; the inline depth plane costs {p50['occlusion'] - p50['off']:+.3f} ms, {depth_bytes} bytes"
+                + "".join(
+                    f"; {mode} costs p50 {c['p50_ms']:+.3f} ms (p95 {c['p95_ms']:+.3f} ms), {c['bytes']} bytes"
+                    for mode, c in cost.items()
+                )
             )
         return {**_result(spec, [], {"resolutions": results}), "summary": "; ".join(parts)}
 
@@ -309,9 +378,10 @@ class Runner:
         """Time the frames around the first crossing in each direction, in a fresh session per mode."""
         modes: dict[str, Any] = {}
         parts = []
-        for mode in ("occlusion+clip", "off"):  # What is measured first meets the coldest caches.
-            gate = f"{spec['id']}/{mode.replace('+', '_')}"
-            with self._presented(gate, "default", PICTURE_SIZE, **BENCH_MODES[mode]) as session:
+        bench_modes = _bench_modes(self.args.transport)
+        for mode in (list(bench_modes)[-1], "off"):  # What is measured first meets the coldest caches.
+            gate = f"{spec['id']}/{mode.replace('+', '_').replace(' ', '_')}"
+            with self._presented(gate, "default", PICTURE_SIZE, **bench_modes[mode]) as session:
                 crossings = [_time_crossing(session, world_id) for world_id in session.world_ids]
                 require_peers_active(session, gate)
             modes[mode] = crossings
@@ -332,6 +402,33 @@ class Runner:
             if spec["id"].endswith(f"_{layout}"):
                 return getattr(self, spec["id"][: -len(layout) - 1])(spec, layout)
         return getattr(self, spec["id"])(spec)
+
+
+def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, Any], *, used: bool = False) -> None:
+    """Fail if a world that should share its depth on the GPU fell back to the inline plane.
+
+    With ``used``, after the frames of a gate: also if a world left a request for depth unanswered, or if no
+    frame had shared depth at all.
+    """
+    if not session_args.get("request_depth") or not session_args.get("shared_depth", True):
+        return
+    missing = sorted(set(session.world_ids) - set(session.shared_depth_worlds))
+    if missing:
+        raise RuntimeError(
+            f"[{gate_name}] No shared depth plane in {', '.join(missing)}: the depth came inline. The line "
+            "'no shared depth plane' above says why. After an update of sun/gdext, rebuild the Godot "
+            "extension with .\\run-local-windows.bat -BuildGdext"
+        )
+    if not used:
+        return
+    silent = sorted({world for (world, how), frames in session.depth_answers.items() if how == "none" and frames})
+    if silent:
+        raise RuntimeError(f"[{gate_name}] {', '.join(silent)} did not send the depth it was asked for")
+    refused = sorted(set(session.world_ids) - session.depth_worlds)
+    if refused:
+        raise RuntimeError(f"[{gate_name}] The depth of {', '.join(refused)} was rejected; the lines above say why")
+    if not any(frames for (_world, how), frames in session.depth_answers.items() if how == "shared"):
+        raise RuntimeError(f"[{gate_name}] No frame had shared depth, so this gate showed nothing about it")
 
 
 def _time_crossing(session: Any, world_id: str) -> dict[str, Any]:
@@ -416,7 +513,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         *(f"| {g['name']} | **{_tag(g)}** | {g.get('summary', '').replace('|', '/')} |" for g in report["gates"]),
         "",
     ]
-    return "\n".join(lines + slowest_frames_markdown(report["gates"]))
+    return "\n".join(lines + soak_markdown(report["gates"]) + slowest_frames_markdown(report["gates"]))
 
 
 def _write_reports(out_dir: Path, report: dict[str, Any]) -> None:
@@ -465,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         "--resolutions", default="640x360,1920x1080", help="Comma-separated WxH list for the frame times"
     )
     parser.add_argument("--bench-frames", type=int, default=150, help="Measured frames per resolution and mode")
+    parser.add_argument("--soak-frames", type=int, default=3000, help="Frames of the soak with shared depth")
     parser.add_argument("--watchdog-timeout-ms", type=float, default=DEFAULT_FRAME_TIMEOUT_MS)
     parser.add_argument(
         "--transport", choices=["gpu", "cpu"], default="gpu",

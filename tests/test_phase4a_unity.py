@@ -23,7 +23,7 @@ from typing import Any
 from tests.test_phase3_occlusion import _find_godot
 from tools import verify_unity_win32 as verify
 from tools.check_adapters import find_adapters
-from tools.relay_conformance import run_conformance
+from tools.relay_conformance import asked_but_not_run, run_conformance
 
 _ROOT = Path(__file__).resolve().parents[1]
 _UNITY = _ROOT / "adapters" / "unity"
@@ -162,7 +162,7 @@ class HeadlessTests(unittest.TestCase):
         report = run_conformance(self.manifest)
         failed = {name: entry["detail"] for name, entry in report["checks"].items() if not entry["passed"]}
         self.assertEqual(failed, {})
-        self.assertEqual(report["unverified"] + report["not_run"], [])
+        self.assertEqual(report["unverified"] + asked_but_not_run(report, all_checks=True), [])
 
     @unittest.skipIf(sys.platform == "win32", "needs a software GL renderer, which Windows runners lack")
     @unittest.skipUnless(_find_godot(), "Godot not found: set GODOT")

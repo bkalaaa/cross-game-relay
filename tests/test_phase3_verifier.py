@@ -37,7 +37,7 @@ GATES = [
     "first_crossing",
     "occlusion_default", "exit_clip_default", "walk_default", "present_default",
     "occlusion_side", "exit_clip_side", "walk_side", "present_side",
-    "check_v01", "check_v02", "frame_times",
+    "shared_depth", "shared_depth_soak", "check_v01", "check_v02", "frame_times",
 ]
 READY_PROBE = {
     "step2a_ready": True, "gl_renderer": "NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2", "gl_vendor": "NVIDIA",
@@ -49,7 +49,7 @@ def _args(out_dir: Path, **changes: Any) -> SimpleNamespace:
     return SimpleNamespace(
         **{
             "godot": "godot", "out_dir": out_dir, "transport": "gpu", "bench_frames": 6,
-            "watchdog_timeout_ms": 100.0, **changes,
+            "soak_frames": 12, "watchdog_timeout_ms": 100.0, **changes,
         }
     )
 
@@ -163,7 +163,7 @@ class ReportTests(unittest.TestCase):
         code, out, report, markdown = self._run(lambda spec: verify_mod._result(spec, [], {"n": 1}))
         self.assertEqual((code, report["passed"]), (0, True))
         lines = [line for line in out.splitlines() if line.startswith("[")]
-        self.assertEqual([line[:6] for line in lines], ["[INFO]"] + ["[PASS]"] * 10 + ["[INFO]"])
+        self.assertEqual([line[:6] for line in lines], ["[INFO]"] + ["[PASS]"] * 12 + ["[INFO]"])
         self.assertIn("OVERALL: PASS [HW: NVIDIA GeForce RTX 3060 Ti", out)
         self.assertRegex(report["git"]["commit"], r"^[0-9a-f]{40,64}$")
         self.assertIn(f"Commit: {report['git']['commit']}", out)
@@ -322,10 +322,14 @@ class GateTests(unittest.TestCase):
             result = runner.run(_spec("frame_times") | {"frames": 6})
             self.assertTrue(result["passed"])
             self.assertEqual(
-                [(m.get("request_depth", False), m.get("exit_clip", False)) for m in _Session.made],
-                [(False, False), (True, False), (True, True)],
+                [
+                    (m.get("request_depth", False), m.get("shared_depth", True), m.get("exit_clip", False))
+                    for m in _Session.made
+                ],
+                [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
             )
-            self.assertIn("inline depth plane costs", result["summary"])
+            for mode in ("inline depth", "shared depth"):
+                self.assertRegex(result["summary"], rf"; {mode} costs p50 [-+][0-9.]+ ms \(p95 [-+][0-9.]+ ms\)")
             with mock.patch.object(StubPresenter, "swap_interval", 1), self.assertRaisesRegex(RuntimeError, "vsync"):
                 runner.run(_spec("frame_times") | {"frames": 6})
 
@@ -342,6 +346,43 @@ class GateTests(unittest.TestCase):
                     self.assertAlmostEqual(lead, verify_mod.CROSSING_LEAD_FRAMES, delta=2)
             with mock.patch.object(_Session, "never_crosses", True), self.assertRaisesRegex(RuntimeError, "reach"):
                 runner.run(_spec("first_crossing"))
+
+    def test_every_gate_with_depth_needs_the_shared_plane(self) -> None:
+        nothing: Any = lambda *_a, **_k: ([], {"views": 1})
+        with (
+            _runner() as runner, mock.patch.object(verify_mod, "reference_scenes", lambda _s: {}),
+            mock.patch.multiple(
+                verify_mod, check_occlusion=nothing, check_exit_clip=nothing, check_walk=nothing,
+                check_seam=nothing, check_shared_depth=nothing, run_soak=lambda *_a, **_k: {"passed": True},
+            ),
+        ):
+            for gate_id in GATES:
+                result = runner.run(_spec(gate_id) | {"frames": 6})
+                self.assertTrue(result["passed"], gate_id)
+                with mock.patch.object(_Session, "no_shared_depth", {"sun"}):
+                    if gate_id == "check_v01":
+                        self.assertTrue(runner.run(_spec(gate_id))["passed"])
+                        continue
+                    with self.assertRaisesRegex(RuntimeError, "No shared depth plane in sun.*-BuildGdext"):
+                        runner.run(_spec(gate_id) | {"frames": 6})
+                for fault, text in (("silent_depth", "moon did not send the depth"), ("rejected_depth", "depth of moon was rejected")):
+                    with mock.patch.object(_Session, fault, {"moon"}), self.assertRaisesRegex(RuntimeError, text):
+                        runner.run(_spec(gate_id) | {"frames": 6})
+
+    def test_shared_depth_gate_restarts_at_every_size(self) -> None:
+        sizes = []
+
+        def check(session: Any, step: Any) -> Any:
+            step(session.new_player(), 0)
+            sizes.append((session.width, session.height))
+            return (["late"] if len(sizes) == 3 else []), {"judged_frames": 1}
+
+        with _runner() as runner, mock.patch.object(verify_mod, "check_shared_depth", check):
+            runner.resolutions = [(64, 36), (128, 72)]
+            result = runner.run(_spec("shared_depth"))
+        self.assertEqual(sizes, [(64, 36), (128, 72), (64, 36)])
+        self.assertFalse(result["passed"])
+        self.assertIn("FAILED 64x36 again: late", result["summary"])
 
     def test_poses_are_measured_from_the_doorway(self) -> None:
         from relay.session.session import Session
@@ -378,8 +419,10 @@ class RehearsalTests(unittest.TestCase):
                     result = runner.run(spec)
                     self.assertTrue(result["passed"], result)
                     if gate_id == "frame_times":
-                        # One float per pixel and world.
-                        size = result["metrics"]["resolutions"]["320x180"]["inline_depth_bytes"]
+                        # One float per pixel and world. Without the GPU transport there is no shared plane.
+                        cost = result["metrics"]["resolutions"]["320x180"]["cost_over_off"]
+                        self.assertEqual(list(cost), ["inline depth"])
+                        size = cost["inline depth"]["bytes"]
                         self.assertIn(size, (320 * 180 * 4, 2 * 320 * 180 * 4))
 
 

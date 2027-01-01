@@ -23,6 +23,7 @@ from tools.analytic_depth import (
     PILLAR_VARIANT,
     WALL_VARIANT,
     Box,
+    interior,
     render_depth,
 )
 
@@ -255,6 +256,97 @@ def check_occlusion(
         if covered < 0.02 * session.width * session.height:
             problems.append(f"in {world_id!r} the pillar covered only {covered} pixels: nothing was checked")
     return problems, {"views": 2 * len(views), "hidden_pixels": compared, "most_edge_pixels_off": worst}
+
+
+def _depth_differs(a: np.ndarray, b: np.ndarray, near_m: float) -> np.ndarray:
+    """Where two depth planes differ by more than the occlusion epsilon and two steps of a 24-bit buffer."""
+    far = np.maximum(a, b).astype(np.float64)
+    return np.abs(a.astype(np.float64) - b) > OCCLUSION_EPS_M + 2 * far**2 / (near_m * 2**24)
+
+
+def check_shared_depth(
+    session: Any, frames: int = 120, step: Callable[[Any, int], Any] | None = None
+) -> tuple[list[str], dict[str, Any]]:
+    """Depth in the shared plane equals the inline depth and belongs to the frame whose picture is shown.
+
+    The camera moves with every frame, and the frames follow each other without a pause. ``step`` draws the
+    ones in between, so that they may go to a window. Every seventh frame is judged: its depth is copied
+    for this test and compared with the analytic pillar. Once the walk is over, the same view and the one
+    before it are drawn again with inline depth. The depth and the picture must equal those of the same
+    view. How many pixels differ from the view before shows that depth of an earlier frame would be found.
+    """
+    from tools.relay_conformance import DEPTH_MAX_ERROR_M, DEPTH_MIN_SHARE, _depth_error
+
+    problems: list[str] = []
+    worst_m, worst_off, worst_picture, lowest_share, late = 0.0, 0, 0, 1.0, []
+    near_m = session.projection.near_m
+
+    def view(world_id: str, i: int) -> Any:
+        return place(session, world_id, (
+            0.5 * math.sin(i / 9), 3.6 + 0.4 * math.cos(i / 7), 0.15 * math.sin(i / 5), 0.1 * math.sin(i / 6)
+        ))
+
+    def draw(p: Any) -> tuple[np.ndarray, np.ndarray, str]:
+        session.capture_depth = True
+        try:
+            shown = session.frame(p, SIM_TIME_S)
+            rgb = picture(session.read_surface() if shown is None else shown)
+        finally:
+            session.capture_depth = False
+        how = session.last_metrics["depth_transport"]
+        if session.captured_depth is None:
+            raise RuntimeError(f"no depth from {p.world_id!r}")
+        return session.captured_depth, rgb, how
+
+    for world_id in session.world_ids:
+        judged = {}
+        for i in range(frames):
+            p = view(world_id, i)
+            if i % 7 == 6:
+                judged[i] = draw(p)
+            elif step is not None:
+                step(p, i)
+            else:
+                session.frame(p, SIM_TIME_S)
+        shared = set(session.shared_depth_worlds)
+        session.shared_depth_worlds.clear()
+        try:
+            again = {i: [draw(view(world_id, j)) for j in (i - 1, i)] for i in judged}
+        finally:
+            session.shared_depth_worlds |= shared
+        for i, (depth, rgb, how) in judged.items():
+            where = f"frame {i} in {world_id!r}"
+            before, same = again[i]
+            if (how, before[2], same[2]) != ("shared", "inline", "inline"):
+                problems.append(f"{where}: depth came {how!r}, then {before[2]!r} and {same[2]!r}")
+                continue
+            off = int(_depth_differs(depth, same[0], near_m).sum())
+            picture_off = int((np.abs(rgb.astype(np.int16) - same[1]) > 2).any(axis=-1).sum())
+            late.append(int(_depth_differs(depth, before[0], near_m).sum()))
+            worst_off, worst_picture = max(worst_off, off), max(worst_picture, picture_off)
+            near = same[0] < 20  # Farther away the step of a depth buffer alone is larger than this number.
+            worst_m = max(worst_m, float(np.abs(depth - same[0])[near].max(initial=0.0)))
+            if off > REDRAW_MAX_PIXELS:
+                problems.append(f"{where}: the shared depth differs from the inline depth in {off} pixels")
+            if picture_off > REDRAW_MAX_PIXELS:
+                problems.append(f"{where}: the picture differs from the one with inline depth in {picture_off} pixels")
+            cam = view(world_id, i).camera
+            want, index = render_depth([PILLAR], cam, session.width, session.height)
+            error = _depth_error(depth, want, interior(index))
+            share = float((error <= DEPTH_MAX_ERROR_M).mean()) if error.size else 0.0
+            lowest_share = min(lowest_share, share)
+            if share < DEPTH_MIN_SHARE:
+                problems.append(f"{where}: {share:.1%} of the pillar's pixels have the right depth")
+    if late and min(late) <= 10 * REDRAW_MAX_PIXELS:
+        problems.append(f"the camera moved too little: late depth would change only {min(late)} pixels")
+    return problems, {
+        "judged_frames": len(late),
+        "most_depth_pixels_off": worst_off,
+        "worst_near_depth_diff_mm": worst_m * 1000,
+        "most_picture_pixels_off": worst_picture,
+        "pillar_pixels_right": lowest_share,
+        "pixels_off_if_a_frame_late": min(late, default=0),
+    }
 
 
 def check_exit_clip(
