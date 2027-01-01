@@ -116,7 +116,7 @@ class PortalGraphValidationTests(unittest.TestCase):
     def test_load_portal_graph_json_round_trip(self) -> None:
         payload = {
             "worlds": [
-                {"world_id": "world_a", "manifest_path": "sdk/adapter_template/adapter.json", "config": {"label": "A"}},
+                {"world_id": "world_a", "manifest_path": "sdk/adapter_template/adapter.json", "config": {"name": "A"}},
                 {"world_id": "world_b", "manifest_path": "tests/mock_lh_adapter.json"},
                 {"world_id": "world_c", "manifest_path": "sdk/adapter_template/adapter.json"},
             ],
@@ -140,7 +140,7 @@ class PortalGraphValidationTests(unittest.TestCase):
 
             self.assertEqual(list(graph.worlds.keys()), ["world_a", "world_b", "world_c"])
             self.assertEqual(graph.worlds["world_a"].manifest_path, "sdk/adapter_template/adapter.json")
-            self.assertEqual(graph.worlds["world_a"].config, {"label": "A"})
+            self.assertEqual(graph.worlds["world_a"].config, {"name": "A"})
             self.assertEqual(len(graph.links), 2)
             self.assertEqual(graph.links[0].portal_a.width_m, 3.0)
             self.assertEqual(graph.links[0].portal_a.height_m, 3.2)

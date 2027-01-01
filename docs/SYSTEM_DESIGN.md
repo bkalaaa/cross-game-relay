@@ -36,7 +36,7 @@ flowchart LR
 
     subgraph IPC["Transport & Memory Planes"]
         direction TB
-        CP["Control Plane: Loopback TCP (Win) / AF_UNIX (Linux) + RELAY_AUTH_TOKEN"]
+        CP["Control Plane: Loopback TCP + RELAY_AUTH_TOKEN"]
         HT["OS Handle Transfer: Win32 DuplicateHandle + CloseHandle | Linux AF_UNIX SCM_RIGHTS"]
         RING["Host-Allocated Shared GPU Ring Buffers (SLOT_COUNT=3: RGBA8 Color + R32_SFLOAT Depth + Fence/Sem)"]
         INLINE["CPU Reference Bulk Plane: inline_planes[] (RGB8 / R32F, MAX_INLINE_BYTES=64 MiB)"]
@@ -78,7 +78,7 @@ flowchart LR
 
 ### Key Topology Rules
 - **Adapter identity lock:** Host and adapters verify matching physical GPU `AdapterLuid` (Windows) or `deviceUUID` (Linux) during `hello` / `hello_ack`; mismatches emit `ERR_ADAPTER_MISMATCH` and fall back cleanly to `--transport cpu`.
-- **Handle ownership hygiene:** On Windows, `DuplicateHandle()` is called *without* `DUPLICATE_CLOSE_SOURCE`; both host and adapter call `CloseHandle()` on their own handle copy after GPU import. On Linux, kernel FDs travel strictly over `AF_UNIX` `SCM_RIGHTS` (never TCP loopback).
+- **Handle ownership hygiene:** On Windows, `DuplicateHandle()` is called *without* `DUPLICATE_CLOSE_SOURCE`; both host and adapter call `CloseHandle()` on their own handle copy after GPU import. On Linux (not built yet), kernel FDs travel strictly over `AF_UNIX` `SCM_RIGHTS` (never TCP loopback).
 - **Non-blocking I/O discipline:** Host uses raw non-blocking `socket.recv()` with `selectors` + per-socket `bytearray` buffers (or dedicated reader threads) — never mixing `selectors` with Python's `conn.makefile("rb")`.
 - **Composable trait selection & zero-edit universality:** Adapters declare composable capability traits (`transports`, `sync_kinds`, `origin`, `colorspace`, `depth_formats`, `oblique_clip`, `control_mode`, `platforms`) in `hello.capabilities` and `adapter.json`. `relay/transport/registry.py` and `relay/compositor/registry.py` select backends strictly by trait negotiation — never hardcoded `engine_type` enums or game-name branches. Adding Unity (`Vespera`) or a Phase 5 native game touches only `adapters/<name>/` and declarative config; `relay/` core remains untouched.
 
@@ -362,11 +362,14 @@ Starting in **Phase 2 (W2.1)**, monolithic `relay.py` decomposes into a trait-dr
 
 ```text
 relay.py                          # Thin CLI & import facade (100% backward-compatible)
+docs/protocol-v1.0.md              # Normative protocol text for adapters (ADR-025)
+schemas/protocol-v1.0/            # One schema per message, manifest and graph; lock.json per version
+sdk/adapter_template/             # adapter.py, adapter.json, basis.py, relay_interop.h
 relay/
   transport/                      # framing.py, cpu_tcp.py, gpu_win32.py, gpu_linux.py, registry.py
   compositor/                     # cpu_rgb.py, gpu_compositor.py, registry.py
   portal/                         # transforms.py (P3), geometry.py, theme.py (P3), depth.py (P3), oblique.py (P3)
-  session/                        # supervision.py, handshake.py, session.py, worlds.py (P3), handoff.py (P5)
+  session/                        # supervision.py, handshake.py, session.py, worlds.py (P3), discovery.py, replies.py (P4A), handoff.py (P5)
   graph.py                        # Multi-world depth-1 router (P4B)
 adapters/<engine>/                # Self-contained drop-in plugins (new engines)
   adapter.json                    # id, title, platforms, command.{windows,linux}, capabilities, name?, theme?, goal?
@@ -374,7 +377,7 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 ```
 
 - **Trait negotiation only:** `relay/transport/registry.py` and `relay/compositor/registry.py` select backends strictly from `hello.capabilities` / `adapter.json` traits — zero `engine_type` enums or game-name branches.
-- **Declarative CI discovery:** `.github/workflows/test-linux.yml` and `.github/workflows/test-windows.yml` discover adapters from `environments/engines.json` / `adapters/*/adapter.json`, running Windows-only engines only on Windows and cross-platform engines on both OSes without YAML copy-paste.
+- **Declarative CI discovery:** `.github/workflows/test-linux.yml` and `.github/workflows/test-windows.yml` run `tools/check_adapters.py`, which finds adapters in `adapters/*/adapter.json` and `environments/engines.json`, running Windows-only engines only on Windows and cross-platform engines on both OSes without YAML copy-paste.
 
 ### Module-to-Phase Mapping
 
@@ -385,8 +388,8 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 | `analyze_bench.py`, `validate_bench.py` | P1, P2 | Deterministic `--bench` (`hidden`/`partial`/`fullscreen`, `--uncapped`), CSV schema validation, p50/p95/p99 analysis | `bench_frames.csv`, `env_*.json`, mandatory `renderer_kind` tag |
 | `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `present.py`, `barcode_probe.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, OpenGL GPU compositor, direct GPU present through an OpenGL window (ADR-021), trait-based compositor selection | Presented picture equals the surface output, 0 readbacks, same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
 | `relay/portal/` (`transforms.py`, `geometry.py`, `theme.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Camera pose and motion (one yaw/pitch → quaternion conversion, ADR-024), unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
-| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`) | Framing fuzz suite, JSON Schema validation, `--protocol v0.1` shim |
-| `sdk/adapter_template/`, `tools/relay_conformance.py` | P4A | ~150-line developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator | Clean-dir conformance pass, `adapter.json` trait match, LH-basis mock in Linux CI |
+| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`), version rules (an adapter announces the minimum it needs and offers the rest as capabilities; the host confirms what it uses). `v1.0` is a candidate until a third engine has run *(ADR-025)* | Fuzz suite with fixed seeds, every live message against its schema, schema lock, `--protocol v0.1` shim |
+| `sdk/adapter_template/`, `tools/relay_conformance.py`, `tools/check_adapters.py` | P4A | Developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator (all checks described for adapter authors), adapter discovery for CI | Clean-dir conformance pass and round trip, zero-edit proof with an adapter made at test time, `adapter.json` trait match, LH-basis mock and a Node.js adapter in CI |
 | `configs/doorway_90.json`, `tools/_phase3_checks.py`, `tools/verify_phase3_win32.py` | P3 | Doorway in a side wall; picture and walk checks shared by the tests and the Phase 3 hardware runner | Outlines `<= 1 px`, 0 magenta, walks forwards, backwards and at `+35°` pitch at both doorways |
 | `sun/`, `moon.py` (`adapters.json`) & `adapters/<engine>/adapter.json` | P0 → P4B | Independent engine adapters (`Sol`, `Lune`, `Vespera`, future engines) supporting `--transport gpu` and `--transport cpu` | Pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) + Engine Capability Gap matrix |
 | `relay/graph.py`, `configs/triple_sol_vespera_lune.json` | P4B | Arbitrary `N`-world `worlds[]`/`portals[]`/`links[]` router, depth-1 visibility culling (`skip_render`), config-driven `hud_kv` | Uncut 3-world live trip (`Godot → Unity → Panda3D → Unity → Godot`) |

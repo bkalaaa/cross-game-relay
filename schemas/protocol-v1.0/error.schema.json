@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/error.schema.json",
+  "title": "Relay Error Message (v1.0)",
+  "description": "Either direction. After a fatal error the sender closes the connection.",
+  "type": "object",
+  "required": [
+    "type",
+    "code",
+    "fatal",
+    "detail"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "error"
+    },
+    "code": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 5999
+    },
+    "fatal": {
+      "type": "boolean"
+    },
+    "detail": {
+      "type": "string"
+    },
+    "frame_id": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "additionalProperties": true
+}

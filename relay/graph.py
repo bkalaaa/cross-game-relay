@@ -31,7 +31,9 @@ from relay.portal.transforms import (
     RoomBounds,
     move_through_doorways,
 )
+from relay.session.discovery import find_manifest
 from relay.session.handshake import (
+    ID_PATTERN,
     load_adapter_manifest,
     join_variants,
     negotiate_hello,
@@ -40,10 +42,16 @@ from relay.session.handshake import (
     resolve_adapter_command,
     set_variant_env,
 )
-from relay.session.supervision import ProcessSupervisor, SocketBuffer
+from relay.session.replies import hud_values, heartbeat_ack, is_for_frame, reported_error
+from relay.session.supervision import AdapterFailure, AdapterStartTimeout, ProcessSupervisor, SocketBuffer
 from relay.transport.framing import (
+    ERR_CONNECT_TIMEOUT,
     ERR_FORMAT_UNSUPPORTED,
+    ERR_FRAME_TIMEOUT,
+    HELLO_TIMEOUT_S,
     FrameChannel,
+    PeerError,
+    PeerTimeout,
     ProtocolError,
 )
 
@@ -59,9 +67,23 @@ def _as_finite_float(val: Any, field_name: str) -> float:
     return out
 
 
+# Fields of a manifest that a graph file can replace.
+_PRESENTATION = ("title", "name", "theme", "goal")
+
+
+def _only_known(raw: dict[str, Any], known: set[str], label: str) -> None:
+    """A misspelt key must not be ignored: the session would run with a default instead."""
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {unknown}")
+
+
 def _parse_portal_frame(raw: Any, label: str) -> PortalFrame:
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be a JSON object")
+    _only_known(
+        raw, {"world_id", "portal_id", "x", "y", "z", "yaw", "width_m", "height_m", "trim_m"}, label
+    )
     for req in ("world_id", "portal_id", "x", "z", "yaw"):
         if req not in raw:
             raise ValueError(f"{label} missing required field {req!r}")
@@ -89,9 +111,7 @@ def _parse_bounds(raw: Any, label: str) -> RoomBounds | None:
         return None
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be a JSON object")
-    unknown = sorted(set(raw) - {"min_x", "max_x", "min_z", "max_z"})
-    if unknown:
-        raise ValueError(f"{label} has unknown key(s) {unknown}")
+    _only_known(raw, {"min_x", "max_x", "min_z", "max_z"}, label)
     return RoomBounds(**{key: _as_finite_float(val, f"{label}.{key}") for key, val in raw.items()})
 
 
@@ -100,8 +120,9 @@ class WorldNode:
     """Declarative graph node representing one independently simulated world process.
 
     ``config`` is the adapter manifest itself if it has a ``command``. Otherwise its ``title``, ``name``,
-    ``theme`` and ``goal`` replace those of the manifest at ``manifest_path``. ``adapter_id`` picks the
-    entry of a manifest that lists several adapters; without it that is the entry named ``world_id``.
+    ``theme`` and ``goal`` replace those of the manifest. That is the file at ``manifest_path``, or else the
+    drop-in adapter ``adapter_id`` (see ``relay.session.discovery``). ``adapter_id`` also picks the entry of a
+    manifest that lists several adapters. It is ``world_id`` unless set.
     ``bounds`` is the room that players walk in; None is unlimited.
     """
 
@@ -114,6 +135,8 @@ class WorldNode:
     def __post_init__(self) -> None:
         if not isinstance(self.world_id, str) or not self.world_id.strip():
             raise ValueError(f"world_id must be a non-empty string, got {self.world_id!r}")
+        if not ID_PATTERN.fullmatch(self.world_id):
+            raise ValueError(f"world_id may hold letters, digits, '_', '.' and '-', got {self.world_id!r}")
         if self.manifest_path is not None and (
             not isinstance(self.manifest_path, str) or not self.manifest_path.strip()
         ):
@@ -215,18 +238,19 @@ class PortalGraph:
         node = self.worlds[world_id]
         if node.config is not None and "command" in node.config:
             cfg = dict(node.config)
-        elif node.manifest_path is not None:
-            raw_path = Path(node.manifest_path)
-            if not raw_path.is_absolute() and self._base_dir is not None:
-                raw_path = self._base_dir / raw_path
-            cfg = load_adapter_manifest(raw_path, node.adapter_id or world_id)
-            for key in ("title", "name", "theme", "goal"):
+        else:
+            adapter_id = node.adapter_id or world_id
+            base = self._base_dir
+            if node.manifest_path is not None:
+                raw_path = Path(node.manifest_path)
+                if not raw_path.is_absolute() and base is not None:
+                    raw_path = base / raw_path
+            else:
+                raw_path = find_manifest(adapter_id, [*([base] if base is not None else []), _REPO_ROOT])
+            cfg = load_adapter_manifest(raw_path, adapter_id)
+            for key in _PRESENTATION:
                 if node.config is not None and key in node.config:
                     cfg[key] = node.config[key]
-        else:
-            raise ValueError(
-                f"No adapter command or manifest_path configured for world {world_id!r}"
-            )
         cfg.setdefault("id", world_id)
         return cfg
 
@@ -406,10 +430,13 @@ def load_portal_graph(path: Path) -> PortalGraph:
     A world's optional ``bounds`` object holds ``min_x``, ``max_x``, ``min_z`` and ``max_z`` in metres.
     """
     graph_path = Path(path).resolve()
-    raw_text = graph_path.read_text(encoding="utf-8")
-    data = json.loads(raw_text)
+    try:
+        data = json.loads(graph_path.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid JSON in portal graph {graph_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Portal graph manifest {graph_path} root must be a JSON object")
+    _only_known(data, {"$schema", "worlds", "links", "projection", "scene_variant"}, str(graph_path))
 
     raw_worlds = data.get("worlds")
     raw_links = data.get("links")
@@ -424,11 +451,14 @@ def load_portal_graph(path: Path) -> PortalGraph:
             raise ValueError(f"worlds[{idx}] must be a JSON object")
         if "world_id" not in entry:
             raise ValueError(f"worlds[{idx}] missing required field 'world_id'")
+        _only_known(entry, {"world_id", "adapter_id", "manifest_path", "config", "bounds"}, f"worlds[{idx}]")
         world_id = entry["world_id"]
         if not isinstance(world_id, str):
             raise ValueError(f"worlds[{idx}].world_id must be a string, got {world_id!r}")
         if world_id in worlds:
             raise ValueError(f"Duplicate world_id {world_id!r} in {graph_path}")
+        if isinstance(entry.get("config"), dict):
+            _only_known(entry["config"], set(_PRESENTATION), f"worlds[{idx}].config")
         worlds[world_id] = WorldNode(
             world_id=world_id,
             manifest_path=entry.get("manifest_path"),
@@ -444,6 +474,7 @@ def load_portal_graph(path: Path) -> PortalGraph:
         for req in ("link_id", "portal_a", "portal_b"):
             if req not in entry:
                 raise ValueError(f"links[{idx}] missing required field {req!r}")
+        _only_known(entry, {"link_id", "portal_a", "portal_b"}, f"links[{idx}]")
         links.append(
             PortalLink(
                 link_id=entry["link_id"],
@@ -455,6 +486,7 @@ def load_portal_graph(path: Path) -> PortalGraph:
     raw_projection = data.get("projection", {})
     if not isinstance(raw_projection, dict):
         raise ValueError(f"Portal graph manifest {graph_path} 'projection' must be a JSON object")
+    _only_known(raw_projection, {"near_m", "far_m"}, "projection")
     projection = ProjectionRange.resolve(
         raw_projection.get("near_m"), raw_projection.get("far_m"), needed=False
     )
@@ -618,11 +650,12 @@ class MultiWorldSession:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
                         idx, rc = dead
-                        raise RuntimeError(
+                        raise AdapterFailure(
                             f"World '{world_ids[idx]}' exited early during launch with code {rc}"
+                            + self.supervisor.log_excerpt(world_ids[idx])
                         )
                     if time.monotonic() > deadline:
-                        raise TimeoutError(
+                        raise AdapterStartTimeout(
                             f"Timed out after {connect_timeout_s}s waiting for worlds "
                             f"({len(self.channels)}/{len(world_ids)} connected)"
                         )
@@ -634,20 +667,15 @@ class MultiWorldSession:
                     conn.setblocking(False)
                     channel = FrameChannel(SocketBuffer(conn))
                     try:
-                        msg, _ = channel.recv_frame(timeout_s=5.0)
+                        msg, _ = channel.recv_frame(timeout_s=HELLO_TIMEOUT_S)
                     except ProtocolError as exc:
-                        try:
-                            channel.send_frame(
-                                {
-                                    "type": "error",
-                                    "code": exc.code,
-                                    "fatal": True,
-                                    "detail": exc.detail,
-                                },
-                                timeout_s=1.0,
-                            )
-                        except Exception:
-                            pass
+                        channel.send_error(exc)
+                        channel.close()
+                        continue
+                    except TimeoutError:
+                        channel.send_error(
+                            ProtocolError(ERR_CONNECT_TIMEOUT, f"No complete hello within {HELLO_TIMEOUT_S:g} s")
+                        )
                         channel.close()
                         continue
                     except Exception:
@@ -791,37 +819,17 @@ class MultiWorldSession:
                     msg, planes = decoded
                     mtype = msg.get("type")
                     if mtype == "heartbeat":
-                        channel.send_frame(
-                            {
-                                "type": "heartbeat_ack",
-                                "seq": msg.get("seq", 0),
-                                "monotonic_ms": int(time.monotonic() * 1000),
-                            },
-                            timeout_s=1.0,
-                        )
+                        channel.send_frame(heartbeat_ack(msg, world_id), timeout_s=1.0)
                         continue
                     if mtype == "error":
-                        raise ProtocolError(
-                            int(msg.get("code", ERR_FORMAT_UNSUPPORTED)),
-                            str(msg.get("detail", "Adapter reported error")),
-                        )
+                        raise reported_error(msg, world_id)
                     if mtype != "frame_resp":
                         raise ProtocolError(
                             ERR_FORMAT_UNSUPPORTED,
                             f"Unexpected message type {mtype!r} from world {world_id!r}",
                         )
-                    frame_id = msg.get("frame_id")
-                    if isinstance(frame_id, bool) or not isinstance(frame_id, int):
-                        raise ProtocolError(
-                            ERR_FORMAT_UNSUPPORTED,
-                            f"Invalid frame_id {frame_id!r} from world {world_id!r}",
-                        )
-                    if frame_id < self.serial:
+                    if not is_for_frame(msg, self.serial, world_id):
                         continue
-                    if frame_id > self.serial:
-                        raise ValueError(
-                            f"Future frame_id {frame_id} from world {world_id!r} (expected {self.serial})"
-                        )
 
                     status = msg.get("status", "ok")
                     bytes_rx = 0
@@ -830,12 +838,13 @@ class MultiWorldSession:
 
                     if status == "skipped":
                         if world_id not in skip_worlds:
-                            raise RuntimeError(
-                                f"World {world_id!r} returned status 'skipped' when skip_render was False"
+                            raise PeerError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"World {world_id!r} returned status 'skipped' when skip_render was False",
                             )
                         actual_skipped_worlds.add(world_id)
                     elif status != "ok":
-                        raise RuntimeError(f"World {world_id!r} returned status {status!r}")
+                        raise PeerError(ERR_FORMAT_UNSUPPORTED, f"World {world_id!r} returned status {status!r}")
                     else:
                         inline_meta = msg.get("inline_planes") or []
                         for entry, payload in zip(inline_meta, planes):
@@ -908,9 +917,9 @@ class MultiWorldSession:
                             depth_arr = depth_arr[::-1].copy()
                         depth_frames[world_id] = depth_arr
 
-                    hud = msg.get("hud_kv")
-                    if isinstance(hud, dict):
-                        self.hud_kv[world_id] = dict(hud)
+                    hud = hud_values(msg)
+                    if hud is not None:
+                        self.hud_kv[world_id] = hud
 
                     bytes_rx_by_world[world_id] = bytes_rx
                     self.total_bytes_rx_by_world[world_id] += bytes_rx
@@ -924,14 +933,22 @@ class MultiWorldSession:
 
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for frame {self.serial} from worlds")
+                    late = [w for w in self.channels if w not in raw_frames]
+                    exc = PeerTimeout(
+                        ERR_FRAME_TIMEOUT,
+                        f"Timed out after {timeout_s:g} s waiting for frame {self.serial} from {', '.join(late)}",
+                    )
+                    for world_id in late:
+                        self.channels[world_id].send_error(exc)
+                    raise exc
                 events = sel.select(timeout=min(0.25, rem))
                 if not events:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
                         idx, rc = dead
-                        raise RuntimeError(
+                        raise AdapterFailure(
                             f"World '{world_ids[idx]}' crashed mid-session (rc={rc})"
+                            + self.supervisor.log_excerpt(world_ids[idx])
                         )
                     continue
                 for key, _ in events:
@@ -941,7 +958,13 @@ class MultiWorldSession:
                     except (BlockingIOError, InterruptedError):
                         continue
                     if n == 0:
-                        raise RuntimeError(f"World {world_id!r} disconnected")
+                        raise AdapterFailure(f"World {world_id!r} disconnected{self.supervisor.log_excerpt(world_id)}")
+        except PeerTimeout:
+            raise
+        except ProtocolError as exc:
+            # Raised while ``world_id``'s message was read. Say why before the session closes the connection.
+            self.channels[world_id].send_error(exc)
+            raise
         finally:
             sel.close()
 

@@ -58,8 +58,9 @@ class ProjectionRange:
             return f"invalid projection report {reported!r}"
         for name, expected in self.to_wire().items():
             got = reported.get(name)
-            if isinstance(got, bool) or not isinstance(got, (int, float)) or not math.isfinite(got):
-                return f"invalid {name} {got!r}"
+            # The range comes first: an integer of hundreds of digits does not fit into a float.
+            if isinstance(got, bool) or not isinstance(got, (int, float)) or not 0 < got < 1e30:
+                return f"invalid {name}"
             if not math.isclose(got, expected, rel_tol=_PROJECTION_REL_TOL):
                 return f"{name} is {got:g} m, expected {expected:g} m"
         return ""

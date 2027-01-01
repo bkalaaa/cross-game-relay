@@ -1,0 +1,18 @@
+{
+  "1.0.0": {
+    "adapter.schema.json": "1683e5aec5c6e1e7839f635a6da7ae9def1b7a9567e06888221d3bea6353ef25",
+    "error.schema.json": "243ac14a8186a991b043078ab84711ee2ce0b51f4638217c8be0bd69981fef59",
+    "frame_req.schema.json": "166439490e241c64987aa00490734ea55595277164b527e951d60b1c1b30862a",
+    "frame_resp.schema.json": "7d4fb1ebf820261676a867d99a40cbee9cb722ff2b97389b7245a1e7bdc78b0f",
+    "graph.schema.json": "9e63f2949e2cf1555514d490fb4eb07907b2249baa42f5e90fc4dc0edeb4a489",
+    "heartbeat.schema.json": "6eb0e222a9ca2b183903cb65504967e4389bdbd66f1b964b918af3a41b0fd37b",
+    "heartbeat_ack.schema.json": "eb3733b30b54f3c343143e1e331971999c9262ab4ad795d318ece976643aab17",
+    "hello.schema.json": "2dfc9027a8adb1f6fa8db8797953f914124b2e2b9ea99e47ef6a01b78b3fa545",
+    "hello_ack.schema.json": "d704d6ef784674a9aa4101fce82e396b68782a749ec48093ee6ea7f9eeb3936a",
+    "shutdown.schema.json": "8385225e0694a3b63360e2b96e7baea90c3960a9d87d8f99bd22097838c5519c",
+    "slot_release.schema.json": "d5730c01550ca258fcbeabff18f703bff5927cf30f066564838792c098a5e72c",
+    "surface_ack.schema.json": "ab79bab426a90c56f9c98648223eb4673ed2e95e78abf39d205631984eb4fbeb",
+    "surface_init.schema.json": "f81d5d0b7ee55e2ea2efa911793885cd63fcfb1028fe8bc3aeffdf24c9b694f1",
+    "surface_teardown.schema.json": "db57442d418ad90167e10e1359feb6f7704df3233be0afa13be73eeda99aab9c"
+  }
+}

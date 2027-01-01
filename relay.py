@@ -19,6 +19,7 @@ import pygame as pg
 
 from relay.compositor.present import GlWindowPresenter, Label, PresentError
 from relay.compositor.registry import WindowCompositorError
+from relay.console import allow_any_text
 from relay.controls import QUIT, RECENTER, PlayerControls
 from relay.portal.depth import DEFAULT_FAR_M, DEFAULT_NEAR_M, ProjectionRange
 from relay.portal.geometry import (
@@ -36,6 +37,7 @@ from relay.portal.geometry import (
 from relay.portal.transforms import PortalLink, RoomBounds
 from relay.session.handshake import join_variants
 from relay.session.session import Session as _CoreSession
+from relay.session.supervision import AdapterFailure
 from relay.session.worlds import WorldInfo
 from relay.transport.framing import ProtocolError
 from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
@@ -205,6 +207,10 @@ def _apply_pair(args: argparse.Namespace) -> dict[str, Any]:
         if getattr(args, name, None) is None:
             setattr(args, name, value)
     return pair
+
+
+def _command_vars(args: argparse.Namespace) -> dict[str, str]:
+    return dict(item.split("=", 1) for item in getattr(args, "var", []))
 
 
 class SetupError(ValueError):
@@ -823,7 +829,7 @@ def run_benchmark(args: argparse.Namespace, pair: dict[str, Any] | None = None) 
                 )
                 if run_id == 1:
                     _report_occlusion_off(session)
-                session.launch(args.godot)
+                session.launch(args.godot, command_vars=_command_vars(args))
                 if presenter is not None:
                     presenter.show()
                 detected_kind, _ = detect_renderer_kind(out_dir, args.renderer_kind, session.world_ids)
@@ -922,6 +928,13 @@ def main() -> None:
         help="Portal graph with the two worlds and the doorway to run, instead of adapters.json "
         "(v0.2/v1.0)",
     )
+    parser.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Value for a {NAME} placeholder in an adapter's command, e.g. the path of its engine (repeatable)",
+    )
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Short 10-frame-per-segment CI benchmark smoke run")
@@ -1018,6 +1031,7 @@ def main() -> None:
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--renderer-kind", choices=["auto", "hardware", "software", "mixed"], default="auto")
     args = parser.parse_args()
+    allow_any_text()
     _apply_mode_defaults(args)
     args.compositor = (
         args.compositor
@@ -1030,6 +1044,8 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
+    if not all("=" in item for item in args.var):
+        parser.error("--var takes NAME=VALUE")
     if args.barcode_frames < 0:
         parser.error("--barcode-frames must be >= 0")
     if args.barcode_sweep and args.protocol not in ("v0.2", "v1.0"):
@@ -1071,6 +1087,8 @@ def main() -> None:
             parser.error(str(exc))
         except PresentError as exc:
             parser.exit(1, f"--present gpu: {exc}\n")
+        except (ProtocolError, AdapterFailure) as exc:
+            parser.exit(1, f"[relay] Session ended: {exc}\n")
         return
 
     out_dir = Path(args.out_dir) if args.out_dir else None
@@ -1114,8 +1132,9 @@ def main() -> None:
     if presenter is not None:
         print(f"[relay] Presenting from the GPU: {presenter.describe()}")
     _report_occlusion_off(session)
+    failure = ""
     try:
-        session.launch(args.godot)
+        session.launch(args.godot, command_vars=_command_vars(args))
         if args.barcode_sweep:
             n_frames = args.barcode_frames or (120 if args.smoke else 500)
             run_barcode_sweep(
@@ -1131,11 +1150,16 @@ def main() -> None:
             check(session, out_dir=out_dir, dump_frame=dump_frame)
         else:
             play(session, dump_frame=dump_frame)
+    except (ProtocolError, AdapterFailure) as exc:
+        # An adapter's fault, not one of this program: its author needs the message, not a traceback.
+        failure = f"[relay] Session ended: {exc}\n"
     finally:
         session.close()
         if presenter is not None:
             presenter.close()
         pg.quit()
+    if failure:
+        parser.exit(1, failure)
 
 
 __all__ = [

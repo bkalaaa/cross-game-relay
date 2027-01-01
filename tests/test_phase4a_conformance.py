@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -45,6 +46,15 @@ EXPECTED_SCHEMAS = (
     "hello_ack.schema.json",
     "frame_req.schema.json",
     "frame_resp.schema.json",
+    "surface_init.schema.json",
+    "surface_ack.schema.json",
+    "surface_teardown.schema.json",
+    "slot_release.schema.json",
+    "heartbeat.schema.json",
+    "heartbeat_ack.schema.json",
+    "shutdown.schema.json",
+    "error.schema.json",
+    "graph.schema.json",
 )
 EXPECTED_CONFORMANCE_CHECKS = (
     "manifest",
@@ -58,6 +68,11 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "clean_shutdown",
     "depth_plane",
     "exit_clip",
+    "capability_fallback",
+    "rejection",
+    "disconnect",
+    "newer_host",
+    "messages",
 )
 
 
@@ -144,8 +159,8 @@ class ProtocolV10SchemaAndHandshakeTests(unittest.TestCase):
         self.assertFalse(bad_ack["accepted"])
         self.assertEqual(bad_ack["error_code"], ERR_VERSION_MISMATCH)
 
-        # Reject invalid oblique_clip modes
-        for bad_modes in (["invalid_mode"], [""]):
+        # Reject oblique_clip of a wrong type. Modes that are only unknown are tested in test_phase4a_protocol.py.
+        for bad_modes in ([1], "matrix"):
             bad_caps = dict(base_caps, oblique_clip=bad_modes)
             ack_bad_clip = negotiate_hello(
                 {
@@ -178,7 +193,7 @@ class ProtocolV10SchemaAndHandshakeTests(unittest.TestCase):
                 load_adapter_manifest(bad_path)
             self.assertEqual(ctx.exception.code, ERR_FORMAT_UNSUPPORTED)
 
-            for bad_modes in (["invalid_mode"], [""]):
+            for bad_modes in ([1], "matrix"):
                 bad_manifest = dict(manifest)
                 bad_manifest.pop("_adapter_dir", None)
                 bad_manifest["capabilities"] = dict(manifest["capabilities"], oblique_clip=bad_modes)
@@ -226,6 +241,9 @@ class ProtocolV10SchemaAndHandshakeTests(unittest.TestCase):
         bad_scalar = dict(manifest_caps, depth_plane=1)
         with self.assertRaises(AssertionError):
             _verify_capabilities_match(manifest_caps, bad_scalar)
+
+        with self.assertRaises(AssertionError):
+            _verify_capabilities_match(manifest_caps, dict(manifest_caps, laser=True))
 
         bad_list = dict(manifest_caps, oblique_clip=["matrix"])
         with self.assertRaises(AssertionError):
@@ -315,7 +333,8 @@ class ConformanceHarnessTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            timeout=30.0,
+            timeout=60.0,
+            env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
         )
         self.assertEqual(
             proc.returncode,
@@ -386,9 +405,11 @@ class ConformanceHarnessTests(unittest.TestCase):
         self.assertTrue(checks["memory_growth"]["passed"], checks)
         self.assertEqual(len(self._growth(checks)), 2, checks)
 
-    def _run_edited_template(self, *edits: tuple[str, str]) -> dict[str, Any]:
-        """Conformance report of the template with text edits to its script."""
-        from tools.relay_conformance import run_conformance
+    def _run_edited_template(
+        self, *edits: tuple[str, str], checks: tuple[str, ...] = (), capabilities: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Conformance report of the template with text edits to its script and its manifest's capabilities."""
+        from tools.relay_conformance import _CHECK_NAMES, run_conformance
 
         with tempfile.TemporaryDirectory() as tmp:
             copied_dir = Path(tmp) / "adapter_template"
@@ -399,7 +420,78 @@ class ConformanceHarnessTests(unittest.TestCase):
                 self.assertEqual(source.count(old), 1, old)
                 source = source.replace(old, new)
             script.write_text(source, encoding="utf-8")
-            return run_conformance(copied_dir / "adapter.json")
+            manifest = copied_dir / "adapter.json"
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["capabilities"].update(capabilities or {})
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+            return run_conformance(manifest, checks=checks or _CHECK_NAMES)
+
+    def _assert_only_failure(self, name: str, message: str, report: dict[str, Any]) -> None:
+        checks = report["checks"]
+        self.assertEqual([n for n, c in checks.items() if not c["passed"]], [name], checks)
+        self.assertIn(message, checks[name]["detail"])
+
+    def test_messages_fails_a_wrong_field(self) -> None:
+        self._assert_only_failure(
+            "messages",
+            "hud_kv.score",
+            self._run_edited_template(
+                ('"sim_time_s": round(sim_time_s, 3)', '"score": str(sim_ticks)'), checks=("heartbeat", "messages")
+            ),
+        )
+
+    def test_rejection_fails_an_adapter_that_does_not_mind(self) -> None:
+        refused = 'if ack_pair is None or not ack_pair[0].get("accepted"):\n            return 2'
+        for instead, message in (("return 0", "exit code 0"), ("time.sleep(60)", "still runs")):
+            report = self._run_edited_template((refused, refused.replace("return 2", instead)), checks=("rejection",))
+            self._assert_only_failure("rejection", message, report)
+
+    def test_disconnect_fails_an_adapter_that_stays(self) -> None:
+        report = self._run_edited_template(
+            ("if incoming is None:\n                return 0", "if incoming is None:\n                time.sleep(60)"),
+            checks=("disconnect", "rejection"),
+        )
+        self._assert_only_failure("disconnect", "still runs", report)
+
+    def test_live_capabilities_must_equal_the_manifest(self) -> None:
+        for edit, message in (
+            (('"multi_portal": False,', ""), "'multi_portal': missing"),
+            (('"multi_portal": False,', '"multi_portal": False, "laser": True,'), "hello has laser"),
+        ):
+            report = self._run_edited_template(edit, checks=("heartbeat",))
+            self.assertIn(message, report["checks"]["handshake_and_auth"]["detail"])
+            self.assertFalse(report["passed"])
+
+    def test_capability_fallback(self) -> None:
+        always = ('include_depth = bool(msg.get("request_depth", False))', "include_depth = True")
+        self._assert_only_failure(
+            "capability_fallback",
+            "more than the inline colour plane",
+            self._run_edited_template(always, checks=("capability_fallback",)),
+        )
+        gpu = {"transports": ["gpu_win32_nt", "cpu_rgb8_tcp"], "sync_kinds": ["d3d12_fence"]}
+        # A computer whose driver cannot do it: the live list is shorter than the manifest's.
+        report = self._run_edited_template(checks=("capability_fallback", "heartbeat"), capabilities=gpu)
+        self.assertTrue(report["passed"], report)
+        self.assertIn("not available here: gpu_win32_nt", report["checks"]["handshake_and_auth"]["detail"])
+        # One where it can, and where importing the handles fails or is claimed to have worked.
+        offer = (
+            ('"transports": ["cpu_rgb8_tcp"],', '"transports": ["gpu_win32_nt", "cpu_rgb8_tcp"],'),
+            ('"sync_kinds": [],', '"sync_kinds": ["d3d12_fence"],'),
+        )
+        shutdown = '            elif mtype == "shutdown":\n'
+        for answer, good in (
+            ('{"ok": False, "error": "no"}', True),
+            ('{"ok": True}', False),
+        ):
+            reply = (
+                f'            elif mtype == "surface_init":\n                _send_frame(sock, {{"type": "surface_ack", '
+                f'"surface_id": msg["surface_id"], **{answer}}})\n'
+            )
+            report = self._run_edited_template(
+                *offer, (shutdown, reply + shutdown), checks=("capability_fallback", "messages"), capabilities=gpu
+            )
+            self.assertEqual(report["checks"]["capability_fallback"]["passed"], good, report)
 
     def test_adapter_that_allows_one_instance_passes(self) -> None:
         # The lock file exists exactly as long as an instance runs.
@@ -431,11 +523,12 @@ class ConformanceHarnessTests(unittest.TestCase):
 
         report = self._run_edited_template(('"RELAY_SCENE_VARIANT", ""', '"OTHER", ""'))
         self.assertTrue(report["passed"], report)
-        self.assertEqual(report["unverified"], ["depth_plane", "exit_clip"])
+        self.assertEqual(report["unverified"], ["axis_markers", "depth_plane", "exit_clip"])
         with contextlib.redirect_stdout(io.StringIO()) as out:
             _print_table(report)
+        self.assertRegex(out.getvalue(), r"axis_markers +PARTIAL +not verified: .*'axis_markers'")
         self.assertRegex(out.getvalue(), r"depth_plane +PARTIAL +content not verified")
-        self.assertIn("OVERALL: PASS (content not verified: depth_plane, exit_clip)", out.getvalue())
+        self.assertIn("OVERALL: PASS (content not verified: axis_markers, depth_plane, exit_clip)", out.getvalue())
 
     def test_render_on_request_fails_an_engine_that_draws_more_frames(self) -> None:
         # One more frame per request, skipped or not, like a main loop that draws on its own.
@@ -444,11 +537,117 @@ class ConformanceHarnessTests(unittest.TestCase):
         self.assertIn("the engine draws frames nobody requested", checks["render_on_request"]["detail"])
 
     def test_render_on_request_admits_what_it_cannot_check(self) -> None:
+        report = self._run_edited_template(('"frames_drawn": frames_drawn,', ""), checks=("render_on_request",))
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["unverified"], ["render_on_request"])
+        self.assertIn("does not report telemetry.frames_drawn", report["checks"]["render_on_request"]["detail"])
+
+    def test_axis_markers_names_the_mistake(self) -> None:
+        picture = "color_bytes = np.ascontiguousarray(img, dtype=np.uint8).tobytes()"
+        x = '[float(camera.get("x", 0.0)), float(camera.get("y", 1.6)), float(camera.get("z", 4.3))]'
+        for (old, new), message in (
+            ((picture, picture.replace("img", "img[:, ::-1]")), "mirrored left to right"),
+            ((picture, picture.replace("img", "img[::-1]")), "upside down"),
+            ((picture, picture.replace("img", "img[::-1, ::-1]")), "half a circle"),
+            ((picture, picture.replace("img", "img[..., ::-1]")), "BGR"),
+            # Right from the middle of the doorway, so only the moved view shows them.
+            ((x, x.replace('float(camera.get("x", 0.0))', '-float(camera.get("x", 0.0))')), "x=0.5 y=2 z=3.8"),
+            ((x, x.replace('float(camera.get("y", 1.6))', '3.2 - float(camera.get("y", 1.6))')), "x=0.5 y=2 z=3.8"),
+            ((x, x.replace('float(camera.get("z", 4.3))', '8.6 - float(camera.get("z", 4.3))')), "x=0.5 y=2 z=3.8"),
+            # Centimetres for metres, and a left-handed world: both put the markers elsewhere.
+            ((x, x.replace('float(camera.get("z", 4.3))', '100 * float(camera.get("z", 4.3))')), "not where they should be"),
+            ((x, x.replace('float(camera.get("z", 4.3))', '-float(camera.get("z", 4.3))')), "not where they should be"),
+            (("yaw = float(camera.get", "yaw = -float(camera.get"), "straight ahead is right"),
+            (("pitch = float(camera.get", "pitch = -float(camera.get"), "straight ahead is right"),
+        ):
+            with self.subTest(new=new):
+                report = self._run_edited_template((old, new), checks=("axis_markers",))
+                self._assert_only_failure("axis_markers", message, report)
+
+    def test_axis_markers_judges_only_a_size_that_shows_them(self) -> None:
         from tools.relay_conformance import run_conformance
 
-        check = run_conformance(MOCK_LH_MANIFEST)["checks"]["render_on_request"]
-        self.assertTrue(check["passed"], check)
-        self.assertIn("not checked: the adapter does not report telemetry.frames_drawn", check["detail"])
+        report = run_conformance(SDK_DIR / "adapter.json", width=48, height=27, checks=("axis_markers",))
+        self.assertEqual((report["passed"], report["unverified"]), (True, ["axis_markers"]), report)
+
+    def test_newer_host_fails_an_adapter_that_minds_what_it_does_not_know(self) -> None:
+        known = (
+            '{"type", "frame_id", "sim_time_s", "dt_s", "active", "skip_render", "camera", "telemetry", "seq", '
+            '"monotonic_ms", "reason"}'
+        )
+        read = '            mtype = msg.get("type")\n'
+        camera = "x y z yaw pitch fov_v_deg rot_quat vel ang_vel".split()
+        for edit, where in (
+            ((read, f"{read}            assert set(msg) <= {known}\n"), "a message of an unknown type"),
+            (
+                (read, f'{read}            assert mtype in ("heartbeat", "shutdown", "frame_req")\n'),
+                "a message of an unknown type",
+            ),
+            (
+                (read, f'{read}            assert mtype != "frame_req" or set(msg) <= {known}\n'),
+                "frame_req with unknown fields",
+            ),
+            (
+                (read, f'{read}            assert set(msg.get("camera") or []) <= set({camera})\n'),
+                "frame_req with unknown fields",
+            ),
+            (
+                (read, f'{read}            assert mtype != "heartbeat" or set(msg) <= {known}\n'),
+                "heartbeat with an unknown field",
+            ),
+            (
+                ("        sock.settimeout(None)\n", "        sock.settimeout(None)\n        assert len(ack_pair[0]) < 8\n"),
+                "hello_ack with unknown fields",
+            ),
+            (
+                (
+                    "        sock.settimeout(None)\n",
+                    '        sock.settimeout(None)\n        assert len(ack_pair[0]["selected_features"]) < 6\n',
+                ),
+                "hello_ack with unknown fields",
+            ),
+        ):
+            with self.subTest(where, edit=edit[1]):
+                report = self._run_edited_template(edit, checks=("newer_host",))
+                self._assert_only_failure("newer_host", f"does not go on after {where}", report)
+
+    def test_manifest_check_points_at_unknown_names_but_passes(self) -> None:
+        report = self._run_edited_template(
+            ('"oblique_clip": ["shader_discard"],', '"oblique_clip": ["shader_discard", "stencil"],'),
+            ('"multi_portal": False,', '"multi_portal": False, "weather": {"rain": True},'),
+            checks=("manifest", "newer_host", "exit_clip", "messages"),
+            capabilities={"oblique_clip": ["shader_discard", "stencil"], "weather": {"rain": True}},
+        )
+        self.assertTrue(report["passed"], report)
+        detail = report["checks"]["manifest"]["detail"]
+        self.assertIn("'weather' is not described", detail)
+        self.assertIn("$.capabilities.oblique_clip: 'stencil'", detail)
+        self.assertRegex(report["checks"]["exit_clip"]["detail"], "^shader_discard: wall removed")
+
+    def test_manifest_from_notepad_and_any_text_on_any_console(self) -> None:
+        """A byte order mark is read over, and text that the console cannot show does not end the tool."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "\u65e5\u672c"
+            shutil.copytree(SDK_DIR, folder)
+            manifest = folder / "adapter.json"
+            manifest.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8-sig")
+            proc = subprocess.run(
+                [sys.executable, str(CONFORMANCE_TOOL), "--manifest", str(manifest), "--checks", "heartbeat"],
+                capture_output=True, timeout=60.0, env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn(b"\\u65e5\\u672c", proc.stdout)
+
+    def test_adapter_that_ends_at_once_is_reported_with_its_last_words(self) -> None:
+        from tools.relay_conformance import run_conformance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(SDK_DIR, Path(tmp) / "a")
+            (Path(tmp) / "a" / "adapter.py").write_text("raise SystemExit('no licence')", encoding="utf-8")
+            report = run_conformance(Path(tmp) / "a" / "adapter.json", out_dir=Path(tmp) / "out")
+            detail = report["checks"]["handshake_and_auth"]["detail"]
+            self.assertIn("exited before connecting (rc=1)", detail)
+            self.assertIn("| no licence", detail)
 
     def test_mock_lh_adapter_passes_conformance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

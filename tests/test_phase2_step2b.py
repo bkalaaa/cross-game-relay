@@ -25,10 +25,11 @@ from unittest import mock
 
 from relay.portal.geometry import Player
 from relay.session.handshake import apply_gpu_args
+from relay.session.replies import MAX_FENCE_VALUE
 from relay.session.session import _TRANSFER_POLL_S, Session
 from relay.session.supervision import SocketBuffer
 from relay.transport.d3d12_ring import DEVICE_REMOVED_FENCE_VALUE, D3D12SharedRing
-from relay.transport.framing import FrameChannel, encode_frame
+from relay.transport.framing import FrameChannel, ProtocolError, encode_frame
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
 from tests.verifier_stubs import (
@@ -721,6 +722,19 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1), "w1": (0, 1)})
                 self.assertEqual(sess.watchdog_timeouts, 0)
 
+    def test_fence_value_must_fit_the_fence(self) -> None:
+        for value in (MAX_FENCE_VALUE + 1, -1, 1.0, True, "1"):
+            with self.subTest(value=value):
+                sess = self._gpu_session(_FakeFenceRing(completed=2**64), budget_ms=1000.0)
+                self._reply(0, fence_value=value)
+                with self.assertRaisesRegex(ProtocolError, "fence_value") as ctx:
+                    self._receive(sess)
+                self.assertEqual(ctx.exception.code, 2004)
+        sess = self._gpu_session(_FakeFenceRing(completed=2**64), budget_ms=1000.0)
+        self._reply(0, fence_value=MAX_FENCE_VALUE)
+        self._receive(sess)
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, MAX_FENCE_VALUE)})
+
     def test_reply_that_arrived_during_a_host_stall_is_accepted(self) -> None:
         sess = self._gpu_session(_FakeFenceRing(), budget_ms=1000.0)
         with self._stall_host_once(sess, 1.1, before=lambda: self._reply(0)):
@@ -918,7 +932,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
         from relay.transport.gpu_linux import LinuxDmaBufChannel
 
         spec = (ROOT / "docs" / "SYSTEM_DESIGN_AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("`frame_timeout_ms = 2,000` (interactive)", spec)
+        self.assertIn("`frame_timeout_ms = 2,000` for a world on the GPU", spec)
         self.assertEqual(DEFAULT_FRAME_TIMEOUT_MS, 2000.0)
         for cls, param in (
             (Session, "gpu_watchdog_timeout_ms"),

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/heartbeat.schema.json",
+  "title": "Relay Heartbeat Message (v1.0)",
+  "description": "Either direction. The receiver answers with heartbeat_ack.",
+  "type": "object",
+  "required": [
+    "type",
+    "seq",
+    "monotonic_ms"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "heartbeat"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "monotonic_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The sender's own clock. Informative."
+    }
+  },
+  "additionalProperties": true
+}

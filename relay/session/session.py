@@ -46,7 +46,15 @@ from relay.session.handshake import (
     resolve_adapter_command,
     set_variant_env,
 )
-from relay.session.supervision import ProcessSupervisor, SocketBuffer
+from relay.session.replies import (
+    MAX_FENCE_VALUE,
+    hud_values,
+    heartbeat_ack,
+    is_for_frame,
+    reported_error,
+    telemetry_values,
+)
+from relay.session.supervision import AdapterFailure, AdapterStartTimeout, ProcessSupervisor, SocketBuffer
 from relay.session.worlds import WorldInfo, WorldMap
 from relay.transport.barcode import (
     MIN_BARCODE_HEIGHT,
@@ -54,9 +62,14 @@ from relay.transport.barcode import (
     verify_frame_barcode,
 )
 from relay.transport.framing import (
+    ERR_CONNECT_TIMEOUT,
     ERR_FORMAT_UNSUPPORTED,
+    ERR_FRAME_TIMEOUT,
     ERR_HANDLE_IMPORT,
+    HELLO_TIMEOUT_S,
     FrameChannel,
+    PeerError,
+    PeerTimeout,
     ProtocolError,
 )
 from relay.transport.gpu_win32 import query_dxgi_primary_adapter_luid
@@ -608,11 +621,12 @@ class Session:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
                         idx, rc = dead
-                        raise RuntimeError(
+                        raise AdapterFailure(
                             f"Adapter '{self.adapters[idx]['id']}' exited early during launch with code {rc}"
+                            + self.supervisor.log_excerpt(self.adapters[idx]["id"])
                         )
                     if time.monotonic() > deadline:
-                        raise TimeoutError(
+                        raise AdapterStartTimeout(
                             f"Timed out after {connect_timeout_s}s waiting for adapters "
                             f"({_connected_count()}/{len(self.adapters)} connected)"
                         )
@@ -644,20 +658,15 @@ class Session:
                     else:
                         channel = FrameChannel(sbuf)
                         try:
-                            msg, _ = channel.recv_frame(timeout_s=5.0)
+                            msg, _ = channel.recv_frame(timeout_s=HELLO_TIMEOUT_S)
                         except ProtocolError as exc:
-                            try:
-                                channel.send_frame(
-                                    {
-                                        "type": "error",
-                                        "code": exc.code,
-                                        "fatal": True,
-                                        "detail": exc.detail,
-                                    },
-                                    timeout_s=1.0,
-                                )
-                            except Exception:
-                                pass
+                            channel.send_error(exc)
+                            channel.close()
+                            continue
+                        except TimeoutError:
+                            channel.send_error(
+                                ProtocolError(ERR_CONNECT_TIMEOUT, f"No complete hello within {HELLO_TIMEOUT_S:g} s")
+                            )
                             channel.close()
                             continue
                         except Exception:
@@ -820,14 +829,7 @@ class Session:
                                     except TimeoutError:
                                         continue
                                     if resp_msg.get("type") == "heartbeat":
-                                        channel.send_frame(
-                                            {
-                                                "type": "heartbeat_ack",
-                                                "seq": resp_msg.get("seq", 0),
-                                                "monotonic_ms": int(time.monotonic() * 1000),
-                                            },
-                                            timeout_s=1.0,
-                                        )
+                                        channel.send_frame(heartbeat_ack(resp_msg, side), timeout_s=1.0)
                                         continue
                                     surface_ack = resp_msg
                                 if (
@@ -1019,8 +1021,9 @@ class Session:
                     dead = self.supervisor.check_alive()
                     if dead is not None:
                         idx, rc = dead
-                        raise RuntimeError(
+                        raise AdapterFailure(
                             f"Adapter '{self.adapters[idx]['id']}' crashed mid-session (rc={rc})"
+                            + self.supervisor.log_excerpt(self.adapters[idx]["id"])
                         )
                     continue
                 for key, _ in events:
@@ -1030,7 +1033,7 @@ class Session:
                     except (BlockingIOError, InterruptedError):
                         continue
                     if n == 0:
-                        raise RuntimeError(f"Adapter {side!r} disconnected")
+                        raise AdapterFailure(f"Adapter {side!r} disconnected{self.supervisor.log_excerpt(side)}")
         finally:
             sel.close()
 
@@ -1191,7 +1194,7 @@ class Session:
                 if n > 0:
                     return n
                 if not _sealable(rside):
-                    raise RuntimeError(f"Adapter {rside!r} disconnected")
+                    raise AdapterFailure(f"Adapter {rside!r} disconnected{self.supervisor.log_excerpt(rside)}")
                 reason = f"GPU world {rside!r} disconnected mid-frame"
             _fallback_gpu_side(sel_obj, rside, reason=reason)
             return None
@@ -1245,14 +1248,7 @@ class Session:
                     msg, planes = decoded
                     mtype = msg.get("type")
                     if mtype == "heartbeat":
-                        channel.send_frame(
-                            {
-                                "type": "heartbeat_ack",
-                                "seq": msg.get("seq", 0),
-                                "monotonic_ms": int(time.monotonic() * 1000),
-                            },
-                            timeout_s=1.0,
-                        )
+                        channel.send_frame(heartbeat_ack(msg, side), timeout_s=1.0)
                         continue
                     if mtype == "error":
                         if side in gpu_pending:
@@ -1262,10 +1258,7 @@ class Session:
                                 reason=f"World {side!r} reported error: {msg.get('detail')}",
                             )
                             continue
-                        raise ProtocolError(
-                            int(msg.get("code", ERR_FORMAT_UNSUPPORTED)),
-                            str(msg.get("detail", "Adapter reported error")),
-                        )
+                        raise reported_error(msg, side)
                     if mtype == "surface_ack":
                         ack_sid = str(msg.get("surface_id", ""))
                         if ack_sid and ack_sid in self._torndown_surface_ids.get(side, set()):
@@ -1275,25 +1268,17 @@ class Session:
                             ERR_FORMAT_UNSUPPORTED,
                             f"Unexpected message type {mtype!r} from world {side!r}",
                         )
-                    frame_id = msg.get("frame_id")
-                    if isinstance(frame_id, bool) or not isinstance(frame_id, int):
-                        raise ProtocolError(
-                            ERR_FORMAT_UNSUPPORTED,
-                            f"Invalid frame_id {frame_id!r} from world {side!r}",
-                        )
-                    if frame_id < self.serial:
+                    if not is_for_frame(msg, self.serial, side):
                         # Drop stale/late replies per Section 4.4.
                         continue
-                    if frame_id > self.serial:
-                        raise ValueError(
-                            f"Future frame_id {frame_id} from world {side!r} (expected {self.serial})"
-                        )
+                    frame_id = self.serial
                     status = msg.get("status", "ok")
                     depth_payload: bytes | None = None
                     if status == "skipped":
                         if side not in skip_sides:
-                            raise RuntimeError(
-                                f"World {side!r} returned status 'skipped' when skip_render was False"
+                            raise PeerError(
+                                ERR_FORMAT_UNSUPPORTED,
+                                f"World {side!r} returned status 'skipped' when skip_render was False",
                             )
                         actual_skipped_sides.add(side)
                         bytes_rx_by_side[side] = 0
@@ -1308,7 +1293,7 @@ class Session:
                                 reason=f"World {side!r} returned status {status!r}",
                             )
                             continue
-                        raise RuntimeError(f"World {side!r} returned status {status!r}")
+                        raise PeerError(ERR_FORMAT_UNSUPPORTED, f"World {side!r} returned status {status!r}")
                     elif (
                         side in gpu_pending
                         and "surface_slot" in msg
@@ -1331,7 +1316,7 @@ class Session:
                         if (
                             isinstance(fence_val, bool)
                             or not isinstance(fence_val, int)
-                            or fence_val < 0
+                            or not 0 <= fence_val <= MAX_FENCE_VALUE
                         ):
                             raise ProtocolError(
                                 ERR_FORMAT_UNSUPPORTED,
@@ -1425,11 +1410,10 @@ class Session:
                             depth_arr = depth_arr[::-1].copy()
                         depth_frames[side] = depth_arr
 
-                    hud = msg.get("hud_kv")
-                    if isinstance(hud, dict):
-                        self.hud_kv[side] = dict(hud)
-                    tel = msg.get("telemetry")
-                    adapter_tel[side] = dict(tel) if isinstance(tel, dict) else {}
+                    hud = hud_values(msg)
+                    if hud is not None:
+                        self.hud_kv[side] = hud
+                    adapter_tel[side] = telemetry_values(msg)
 
                     now_ns = time.perf_counter_ns()
                     if t_first is None:
@@ -1501,7 +1485,14 @@ class Session:
                 if active_gpu_rems:
                     rem = min(rem, max(0.0, min(active_gpu_rems)))
                 if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for frame {self.serial} from adapters")
+                    late = [s for s in self.channels if s not in raw_frames]
+                    exc = PeerTimeout(
+                        ERR_FRAME_TIMEOUT,
+                        f"Timed out after {timeout_s:g} s waiting for frame {self.serial} from {', '.join(late)}",
+                    )
+                    for side in late:
+                        self.channels[side].send_error(exc)
+                    raise exc
                 events = sel.select(timeout=min(0.05 if active_gpu_rems else 0.25, rem))
                 if not events:
                     # A quarantined peer exits normally once its channel is closed. A GPU peer that
@@ -1521,9 +1512,19 @@ class Session:
                                 reason=f"GPU adapter '{dead_side}' crashed mid-frame (rc={rc})",
                             )
                             continue
-                        raise RuntimeError(f"Adapter '{dead_side}' crashed mid-session (rc={rc})")
+                        raise AdapterFailure(
+                            f"Adapter '{dead_side}' crashed mid-session (rc={rc})"
+                            + self.supervisor.log_excerpt(dead_side)
+                        )
                     continue
                 _read_ready(events)
+        except PeerTimeout:
+            raise
+        except ProtocolError as exc:
+            # Raised while ``side``'s message was read. Say why before the session closes the connection.
+            if side in self.channels:
+                self.channels[side].send_error(exc)
+            raise
         finally:
             sel.close()
 

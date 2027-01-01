@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/surface_init.schema.json",
+  "title": "Relay Surface Init Message (v1.0)",
+  "description": "Host-to-adapter: one ring of GPU textures that the host owns (SharedSurfaceDesc).",
+  "type": "object",
+  "required": [
+    "type",
+    "surface_id",
+    "plane",
+    "transport",
+    "adapter_luid",
+    "device_uuid",
+    "width",
+    "height",
+    "format",
+    "colorspace",
+    "origin",
+    "handoff_layout",
+    "allocation_size_bytes",
+    "dedicated_allocation",
+    "slot_count",
+    "slots",
+    "sync_kind",
+    "sync"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "surface_init"
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plane": {
+      "type": "string",
+      "enum": [
+        "color"
+      ],
+      "description": "Depth stays inline in 1.0."
+    },
+    "transport": {
+      "type": "string",
+      "enum": [
+        "gpu_win32_nt",
+        "gpu_linux_dmabuf"
+      ]
+    },
+    "adapter_luid": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "device_uuid": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "format": {
+      "type": "string",
+      "const": "R8G8B8A8_UNORM"
+    },
+    "colorspace": {
+      "type": "string",
+      "const": "srgb_encoded_unorm"
+    },
+    "origin": {
+      "type": "string",
+      "enum": [
+        "top_left",
+        "bottom_left"
+      ]
+    },
+    "handoff_layout": {
+      "type": "string",
+      "enum": [
+        "GENERAL",
+        "SHADER_READ_ONLY_OPTIMAL"
+      ]
+    },
+    "allocation_size_bytes": {
+      "type": "integer",
+      "minimum": 4
+    },
+    "dedicated_allocation": {
+      "type": "boolean"
+    },
+    "slot_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "slots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "slot",
+          "stride_bytes",
+          "offset_bytes",
+          "drm_modifier"
+        ],
+        "properties": {
+          "slot": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "handle": {
+            "type": "string",
+            "pattern": "^0x[0-9A-Fa-f]{1,16}$",
+            "description": "gpu_win32_nt: NT handle of the texture, valid in the adapter's process. The adapter must close it."
+          },
+          "fd_index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "gpu_linux_dmabuf: index into the received file descriptors."
+          },
+          "stride_bytes": {
+            "type": "integer",
+            "minimum": 4
+          },
+          "offset_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "drm_modifier": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "sync_kind": {
+      "type": "string",
+      "enum": [
+        "d3d12_fence",
+        "timeline_fence",
+        "binary_semaphore_pair"
+      ]
+    },
+    "sync": {
+      "type": "object",
+      "properties": {
+        "fence_handle": {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{1,16}$",
+          "description": "d3d12_fence: NT handle of the shared fence, valid in the adapter's process. The adapter must close it."
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "transport": {
+            "const": "gpu_win32_nt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "adapter_luid": {
+            "type": "string"
+          },
+          "sync_kind": {
+            "const": "d3d12_fence"
+          },
+          "slots": {
+            "items": {
+              "required": [
+                "handle"
+              ]
+            }
+          },
+          "sync": {
+            "required": [
+              "fence_handle"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "device_uuid": {
+            "type": "string"
+          },
+          "slots": {
+            "items": {
+              "required": [
+                "fd_index"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

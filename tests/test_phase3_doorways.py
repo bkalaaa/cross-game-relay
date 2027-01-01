@@ -45,7 +45,7 @@ from relay.portal.transforms import (
 )
 from relay.session import session as session_module
 from relay.session.session import Session
-from relay.session.worlds import WorldInfo, WorldMap
+from relay.session.worlds import WorldGoal, WorldInfo, WorldMap
 from tests.test_phase3_occlusion import (
     _find_godot,
     mock_pair,
@@ -731,12 +731,16 @@ class NamedWorldTests(unittest.TestCase):
         for color in vars(PortalTheme()).values():
             self.assertLess(max(color) - min(color), 20, "the default colours are neutral")
         for bad in (
-            {"name": ""}, {"title": 3}, {"theme": {"walls": [1, 2, 3]}}, {"theme": {"base": [1, 2, 300]}},
+            {"name": ""}, {"title": 3}, {"theme": []}, {"theme": {"base": [1, 2, 300]}},
             {"goal": {"label": "x"}}, {"goal": {"label": "x", "target": 0}},
             {"goal": {"label": "x", "target": 1, "points": [[1]]}},
         ):
             with self.subTest(**bad), self.assertRaises(ValueError):
                 WorldInfo.from_config({"id": "w", **bad})
+        # What a later version added to a manifest is ignored.
+        newer = {"theme": {"walls": [1, 2, 3]}, "goal": {"label": "x", "target": 1, "icon": "gem"}}
+        info = WorldInfo.from_config({"id": "w", **newer})
+        self.assertEqual((info.theme, info.goal), (PortalTheme(), WorldGoal("x", 1, ())))
 
     def test_goal_and_caption(self) -> None:
         adapters = json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8"))

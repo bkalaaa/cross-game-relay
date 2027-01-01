@@ -16,11 +16,12 @@ MAX_CONTROL_MSG = 1_048_576  # 1 MiB
 MAX_INLINE_BYTES = 67_108_864  # 64 MiB
 PROTOCOL_VERSION_V02 = "0.2.0"
 PROTOCOL_VERSION_V10 = "1.0.0"
+HELLO_TIMEOUT_S = 5.0  # From the connection to the complete hello.
 
 _HEADER_STRUCT = struct.Struct("<I")
 _HEADER_SIZE = _HEADER_STRUCT.size
 
-# Structured error codes (Section 3.5)
+# Structured error codes. docs/protocol-v1.0.md says which of them really travel on the wire.
 ERR_BAD_TOKEN = 1001
 ERR_VERSION_MISMATCH = 1002
 ERR_FRAME_TOO_LARGE = 1003
@@ -29,6 +30,8 @@ ERR_ADAPTER_MISMATCH = 2001
 ERR_HANDLE_IMPORT = 2002
 ERR_GPU_DEVICE_LOST = 2003
 ERR_FORMAT_UNSUPPORTED = 2004
+ERR_INVALID_PORTAL = 3001
+ERR_CLIP_DEGENERATE = 3002
 ERR_CONNECT_TIMEOUT = 4001
 ERR_FRAME_TIMEOUT = 4002
 ERR_HEARTBEAT_LOST = 4003
@@ -44,6 +47,18 @@ class ProtocolError(Exception):
         self.code = int(code)
         self.detail = str(detail)
         super().__init__(f"[{self.code}] {self.detail}")
+
+
+class PeerError(ProtocolError, RuntimeError):
+    """An adapter broke the protocol during a session, or reported an error itself."""
+
+
+class PeerTimeout(ProtocolError, TimeoutError):
+    """An adapter did not answer in time."""
+
+
+def _not_json(name: str) -> Any:
+    raise ValueError(f"{name} is not a JSON number")
 
 
 def _validate_inline_planes(
@@ -237,8 +252,9 @@ class FrameDecoder:
                         ProtocolError(ERR_FORMAT_UNSUPPORTED, f"Invalid UTF-8 in control frame: {exc}")
                     ) from exc
                 try:
-                    msg = json.loads(text)
-                except json.JSONDecodeError as exc:
+                    msg = json.loads(text, parse_constant=_not_json)
+                # ValueError is also raised for an integer of thousands of digits, RecursionError for deep nesting.
+                except (ValueError, RecursionError) as exc:
                     raise self._fail(
                         ProtocolError(ERR_FORMAT_UNSUPPORTED, f"Invalid JSON in control frame: {exc}")
                     ) from exc
@@ -320,6 +336,16 @@ class FrameChannel:
         )
         with self._write_lock:
             self.sbuf.send_all(data, timeout_s=timeout_s)
+
+    def send_error(self, exc: ProtocolError) -> None:
+        """Tell the peer why the connection is about to be closed. Never raises."""
+        try:
+            self.send_frame(
+                {"type": "error", "code": exc.code, "fatal": True, "detail": exc.detail[:500]},
+                timeout_s=1.0,
+            )
+        except Exception:
+            pass
 
     def recv_some(self, max_bytes: int = 262144) -> int:
         """Read available raw socket bytes directly into the incremental decoder."""

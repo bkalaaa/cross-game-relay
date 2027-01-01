@@ -11,8 +11,7 @@
     "token",
     "pid",
     "engine",
-    "capabilities",
-    "theme"
+    "capabilities"
   ],
   "properties": {
     "type": {
@@ -22,11 +21,12 @@
     "protocol_version": {
       "type": "string",
       "pattern": "^(0\\.2|1\\.0)\\.[0-9]+$",
-      "description": "Semantic protocol version string (e.g. 1.0.0)."
+      "description": "Lowest protocol version that has everything this adapter needs, for example 1.0.0."
     },
     "adapter_id": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "The value of RELAY_ADAPTER_ID. It can differ from the manifest's id: a session names its worlds."
     },
     "token": {
       "type": "string",
@@ -35,7 +35,8 @@
     },
     "pid": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "description": "Process that imports GPU handles. They are duplicated into it."
     },
     "engine": {
       "type": "object",
@@ -59,13 +60,15 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "description": "Windows: LUID of the GPU that renders, as 0x<high, 8 hex digits>_0x<low, 8 hex digits>, lower case. Needed for gpu_win32_nt."
     },
     "device_uuid": {
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "description": "Linux: UUID of the GPU that renders. Reserved with gpu_linux_dmabuf."
     },
     "capabilities": {
       "type": "object",
@@ -79,6 +82,10 @@
           "items": {
             "type": "string",
             "minLength": 1
+          },
+          "description": "cpu_rgb8_tcp is required: every adapter must be able to send its picture inline.",
+          "contains": {
+            "const": "cpu_rgb8_tcp"
           }
         },
         "sync_kinds": {
@@ -86,7 +93,8 @@
           "items": {
             "type": "string",
             "minLength": 1
-          }
+          },
+          "description": "d3d12_fence for gpu_win32_nt. Others are reserved."
         },
         "depth_plane": {
           "type": "boolean"
@@ -102,12 +110,9 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": [
-              "matrix",
-              "clip_plane",
-              "shader_discard"
-            ]
-          }
+            "minLength": 1
+          },
+          "description": "Ways to clip that the adapter can use: matrix, clip_plane, shader_discard. The host ignores others."
         },
         "origin": {
           "type": "string",
@@ -118,7 +123,9 @@
         },
         "colorspace": {
           "type": "string",
-          "minLength": 1
+          "enum": [
+            "srgb_encoded_unorm"
+          ]
         },
         "control_mode": {
           "type": "string",
@@ -133,11 +140,15 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
+            "minLength": 1
+          },
+          "contains": {
             "enum": [
               "windows",
               "linux"
             ]
-          }
+          },
+          "description": "windows, linux. The host ignores others, but needs one that it knows."
         },
         "native_control_handoff": {
           "type": "boolean"
@@ -161,7 +172,47 @@
           }
         }
       },
-      "additionalProperties": true
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "native_control_handoff": {
+                "const": true
+              }
+            },
+            "required": [
+              "native_control_handoff"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control_mode": {
+                "const": "native_handoff"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "control_mode": {
+                "const": "native_handoff"
+              }
+            },
+            "required": [
+              "control_mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "native_control_handoff": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
     },
     "theme": {
       "type": "object",

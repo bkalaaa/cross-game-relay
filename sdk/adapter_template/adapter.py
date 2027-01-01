@@ -25,7 +25,8 @@ _HEADER = struct.Struct("<I")
 BG_COLOR = np.array([24, 28, 36], dtype=np.uint8)
 NEAR_M = 0.025  # Used until hello_ack.projection replaces them.
 FAR_M = 200.0
-# Test variants for the depth and clip checks: the normal scene plus opaque boxes, and a sky colour.
+# Test variants for the conformance checks: the normal scene plus opaque boxes, and a sky colour.
+AXIS_MARKERS = "axis_markers"
 FOREGROUND_PILLAR = "foreground_pillar"
 EXIT_WALL = "exit_wall"
 SKY_COLOR = np.array([0, 0, 255], dtype=np.uint8)
@@ -158,6 +159,12 @@ def render_scene(
     ]
     # The objects of the variants are described from the doorway.
     variant_boxes = []
+    if AXIS_MARKERS in variants:
+        variant_boxes += [
+            (np.array([1.2, 1.6, 2.0], np.float32), np.array([0.25, 0.25, 0.25], np.float32), np.array([255, 0, 0], np.uint8)),
+            (np.array([0.0, 2.5, 2.0], np.float32), np.array([0.25, 0.25, 0.25], np.float32), np.array([0, 255, 0], np.uint8)),
+            (np.array([0.0, 1.6, 1.5], np.float32), np.array([0.25, 0.35, 0.25], np.float32), np.array([0, 0, 255], np.uint8)),
+        ]
     if FOREGROUND_PILLAR in variants:
         variant_boxes.append(
             (np.array([0.7, 1.3, 2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
@@ -186,7 +193,8 @@ def render_scene(
         # Rows are the doorway's axes in world space: +x along it, +y up, +z into the room.
         to_door = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float32)
         from_door = to_door @ (origin - np.array([door_x, door_y, door_z], dtype=np.float32))
-        placed += [(from_door, dirs @ to_door.T, *box) for box in variant_boxes]
+        # First, because the normal scene has dimmer markers in the same places.
+        placed = [(from_door, dirs @ to_door.T, *box) for box in variant_boxes] + placed
 
     for ray_origin, ray_dirs, center, half, color in placed:
         t_hit = _ray_aabb_hit(ray_origin, ray_dirs, center - half, center + half)
@@ -225,7 +233,7 @@ def main() -> int:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sim_ticks = 0
     requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
-    variants = [name for name in requested if name in (FOREGROUND_PILLAR, EXIT_WALL)]
+    variants = [name for name in requested if name in (AXIS_MARKERS, FOREGROUND_PILLAR, EXIT_WALL)]
     doorway = _doorway_pose()
     frames_drawn = 0
     try:

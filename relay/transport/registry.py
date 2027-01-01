@@ -19,9 +19,11 @@ _PLATFORM_GPU_TRANSPORTS: dict[str, tuple[str, ...]] = {
     "windows": ("gpu_win32_nt",),
     "linux": ("gpu_linux_dmabuf",),
 }
+KNOWN_TRANSPORTS = frozenset({CPU_TRANSPORT}).union(*_PLATFORM_GPU_TRANSPORTS.values())
 
+# Only what a session can really set up. A D3D12 fence is the only kind that the host creates on Windows.
 _PLATFORM_SYNC_PREFERENCE: dict[str, tuple[str, ...]] = {
-    "windows": ("d3d12_fence", "timeline_fence", "binary_semaphore_pair"),
+    "windows": ("d3d12_fence",),
     "linux": ("binary_semaphore_pair", "timeline_fence"),
 }
 
@@ -65,12 +67,12 @@ def validate_capability_traits(capabilities: dict[str, Any]) -> None:
     if platforms is not None:
         if (
             not isinstance(platforms, list)
-            or not platforms
-            or not all(isinstance(p, str) and p in SUPPORTED_PLATFORMS for p in platforms)
+            or not all(isinstance(p, str) for p in platforms)
+            or not SUPPORTED_PLATFORMS & set(platforms)
         ):
             raise ProtocolError(
                 ERR_FORMAT_UNSUPPORTED,
-                f"platforms must be a non-empty subset of {sorted(SUPPORTED_PLATFORMS)}",
+                f"platforms must be a list that names at least one of {sorted(SUPPORTED_PLATFORMS)}",
             )
 
 

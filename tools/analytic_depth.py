@@ -36,6 +36,16 @@ EXIT_MARKER = Box((-0.9, 1.0, 0.06), (1.0, 1.0, 0.1))
 BACKDROP = Box((0.0, 16.0, 35.0), (12.0, 10.0, 1.0))
 
 
+# The scene variant "axis_markers" adds one unlit box on each canonical axis: red to the right, green up and
+# blue ahead of a visitor who looks at the doorway.
+MARKERS_VARIANT = "axis_markers"
+AXIS_MARKERS = {
+    "red": Box((1.2, 1.6, 2.0), (0.5, 0.5, 0.5)),
+    "green": Box((0.0, 2.5, 2.0), (0.5, 0.5, 0.5)),
+    "blue": Box((0.0, 1.6, 1.5), (0.5, 0.7, 0.5)),
+}
+
+
 _CORNERS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
 
 

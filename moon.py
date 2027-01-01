@@ -25,6 +25,7 @@ FAR_M = 200.0
 # Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 FOREGROUND_PILLAR = "foreground_pillar"
 EXIT_WALL = "exit_wall"
+AXIS_MARKERS = "axis_markers"
 CLEAR_DOORWAY = "clear_doorway"
 
 REQUIRED_WIN32_GL_INTEROP_EXTS = (
@@ -360,6 +361,7 @@ class Win32GpuProducer:
 def main(argv: list[str] | None = None) -> None:
     from panda3d.core import (
         AmbientLight,
+        ClockObject,
         DirectionalLight,
         FrameBufferProperties,
         GraphicsOutput,
@@ -565,12 +567,21 @@ framebuffer-srgb false""",
                 unlit.setLightOff()
                 unlit.reparentTo(door)
             _add_sky((0, 0, 1))
+        elif variant == AXIS_MARKERS:
+            for unlit in (
+                box(1.2, 1.6, 2.0, 0.5, 0.5, 0.5, "ff0000"),
+                box(0, 2.5, 2.0, 0.5, 0.5, 0.5, "00ff00"),
+                box(0, 1.6, 1.5, 0.5, 0.7, 0.5, "0000ff"),
+            ):
+                unlit.setLightOff()
+                unlit.reparentTo(door)
         elif variant == CLEAR_DOORWAY:
             _clear_doorway()
         else:
             continue
         known_variants.append(variant)
     scene_variant = "+".join(known_variants)
+    frame_clock = ClockObject.getGlobalClock()  # the engine counts every frame that it draws
 
     def _tick_scene(
         x: float,
@@ -1007,6 +1018,7 @@ framebuffer-srgb false""",
                             ),
                             "convert_us": 0,
                             "ipc_send_us": last_ipc_send_us,
+                            "frames_drawn": frame_clock.getFrameCount(),
                         }
                     t4 = time.perf_counter_ns()
                     _send_v02(sock, deferred_resp, payload)
@@ -1054,6 +1066,7 @@ framebuffer-srgb false""",
                         "readback_us": (t2 - t1) // 1000,
                         "convert_us": (t3 - t2) // 1000,
                         "ipc_send_us": last_ipc_send_us,
+                        "frames_drawn": frame_clock.getFrameCount(),
                     }
                 t4 = time.perf_counter_ns()
                 _send_v02(sock, resp, payload)

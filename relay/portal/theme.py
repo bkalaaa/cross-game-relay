@@ -46,15 +46,12 @@ class PortalTheme:
     def from_config(cls, raw: Any, label: str = "theme") -> PortalTheme:
         """Read the colours ``base``, ``line``, ``light`` and ``trim``, each ``[r, g, b]`` in 0..255.
 
-        Missing colours keep their default.
+        Missing colours keep their default. Other keys can come from a later version and are ignored.
         """
         if raw is None:
             return cls()
         if not isinstance(raw, dict):
             raise ValueError(f"{label} must be a JSON object, got {raw!r}")
-        unknown = sorted(set(raw) - {f.name for f in fields(cls)})
-        if unknown:
-            raise ValueError(f"{label} has unknown key(s) {unknown}")
         colours: dict[str, RGB] = {}
         for f in fields(cls):
             if f.name not in raw:

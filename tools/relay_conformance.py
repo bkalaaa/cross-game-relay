@@ -32,22 +32,35 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from relay.console import allow_any_text
 from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import Player
 from relay.portal.oblique import exit_clip_plane
 from relay.portal.transforms import CameraPose, PortalFrame
 from relay.session.handshake import (
+    SUPPORTED_PLATFORMS,
+    VALID_OBLIQUE_CLIP_MODES,
     load_adapter_manifest,
     negotiate_hello,
     resolve_adapter_command,
     set_variant_env,
 )
-from relay.session.supervision import ProcessSupervisor, SocketBuffer
-from relay.transport.framing import FrameChannel, ProtocolError
+from relay.session.supervision import AdapterFailure, ProcessSupervisor, SocketBuffer
+from relay.transport.framing import (
+    ERR_BAD_TOKEN,
+    ERR_VERSION_MISMATCH,
+    PROTOCOL_VERSION_V10,
+    FrameChannel,
+    ProtocolError,
+)
+from relay.transport.registry import KNOWN_TRANSPORTS
+from tools._json_schema import message_problems, problems as schema_problems
 from tools._process_metrics import process_private_bytes, process_tree
 from tools.analytic_depth import (
+    AXIS_MARKERS,
     BACKDROP,
     EXIT_MARKER,
+    MARKERS_VARIANT,
     PILLAR,
     PILLAR_VARIANT,
     WALL,
@@ -68,7 +81,19 @@ _CHECK_NAMES = (
     "clean_shutdown",
     "depth_plane",
     "exit_clip",
+    "capability_fallback",
+    "rejection",
+    "disconnect",
+    "newer_host",
+    "messages",
 )
+# Each of these starts the adapter again. The first process answers the others.
+_OWN_PROCESS = (
+    "axis_markers", "depth_plane", "exit_clip", "capability_fallback", "rejection", "disconnect", "newer_host",
+)
+CONNECT_TIMEOUT_S = 25.0  # the same as in a session, because a game may have to load first
+SHUTDOWN_TIMEOUT_S = 3.0  # more than the second that a session gives
+EXIT_TIMEOUT_S = 5.0  # for an adapter whose hello was rejected or whose host has gone
 
 # Deliberately not the defaults, so an adapter that ignores hello_ack.projection fails.
 DEPTH_CHECK_PROJECTION = ProjectionRange(near_m=0.1, far_m=40.0)
@@ -82,6 +107,19 @@ DEPTH_MIN_PIXELS = 100
 # (yaw, pitch) at x=0, z=4.3. The second shows the pillar about 38 degrees off axis, where Euclidean
 # distance is a quarter longer than planar depth. The others find a vertical flip or a wrong pitch sign.
 DEPTH_CHECK_VIEWS = ((0.0, 0.0), (-0.35, 0.0), (0.1, 0.3), (0.1, -0.3))
+
+# (x, y, z, yaw, pitch) to look at the axis markers from: straight, turned right, looking up, and moved.
+MARKER_CHECK_VIEWS = (
+    (0.0, 1.6, 4.3, 0.0, 0.0),
+    (0.0, 1.6, 4.3, 0.35, 0.0),
+    (0.0, 1.6, 4.3, 0.0, 0.25),
+    (0.5, 2.0, 3.8, -0.2, -0.1),
+)
+# A pixel has a marker's colour if that channel is at least this bright and the other two at most half of it.
+MARKER_MIN_LEVEL = 100
+# Share of the markers' pixels that must be right in each view, and the least number of each to judge by.
+MARKER_MIN_SHARE = 0.95
+MARKER_MIN_PIXELS = 20
 
 # (x, z, yaw, pitch) of cameras behind the doorway, as the host sends them for the world seen through it:
 # straight, strafed, oblique, looking up, looking down.
@@ -160,6 +198,27 @@ _CLIP_SCENE_NOTE = (
 _CLIP_COLORS = {"wall": (1, "magenta wall"), "marker": (2, "yellow marker"), "backdrop": (0, "cyan backdrop")}
 
 
+_ADAPTER_MESSAGES = ("hello", "frame_resp", "surface_ack", "heartbeat", "heartbeat_ack", "error")
+
+
+class _CheckedChannel(FrameChannel):
+    """A channel that compares every message of the adapter with its JSON Schema."""
+
+    def __init__(self, sbuf: SocketBuffer, faults: list[str]) -> None:
+        super().__init__(sbuf)
+        self._faults = faults
+
+    def pop_frame(self) -> tuple[dict[str, Any], list[bytes]] | None:
+        frame = super().pop_frame()
+        if frame is not None:
+            kind = frame[0].get("type")
+            found = message_problems(frame[0])
+            if not found and kind not in _ADAPTER_MESSAGES:
+                found = [f"{kind} is a message of the host"]
+            self._faults.extend(text for text in found if text not in self._faults)
+        return frame
+
+
 def _write_rgb_png(path: Path, rgb: np.ndarray) -> None:
     """Minimal dependency-free RGB8 PNG writer for optional diagnostic captures."""
     height, width, _ = rgb.shape
@@ -206,23 +265,6 @@ def _extract_rgb_frame(
     raise AssertionError("frame_resp missing inline 'color' plane")
 
 
-def _color_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    r = rgb[:, :, 0].astype(np.int16)
-    g = rgb[:, :, 1].astype(np.int16)
-    b = rgb[:, :, 2].astype(np.int16)
-    red = (r - g > 40) & (r - b > 40)
-    green = (g - r > 40) & (g - b > 40)
-    blue = (b - r > 40) & (b - g > 40)
-    return red, green, blue
-
-
-def _centroid(mask: np.ndarray) -> tuple[float, float]:
-    ys, xs = np.nonzero(mask)
-    if xs.size == 0:
-        raise AssertionError("No matching pixels found to compute centroid")
-    return float(xs.mean()), float(ys.mean())
-
-
 def _is_valid_protocol_version(version: Any) -> bool:
     if not isinstance(version, str):
         return False
@@ -251,6 +293,8 @@ def _request_frame(
     request_depth: bool = False,
     clip_plane: list[float] | None = None,
     telemetry: bool = False,
+    camera: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
     timeout_s: float = 10.0,
 ) -> tuple[dict[str, Any], list[bytes]]:
     channel.send_frame(
@@ -262,7 +306,8 @@ def _request_frame(
             "active": active,
             "skip_render": skip_render,
             **({"telemetry": True} if telemetry else {}),
-            "camera": CameraPose(x, y, z, yaw, pitch).to_wire(60.0),
+            "camera": camera or CameraPose(x, y, z, yaw, pitch).to_wire(60.0),
+            **(extra or {}),
             **({"request_depth": True} if request_depth else {}),
             **({"oblique_clip_plane": clip_plane} if clip_plane is not None else {}),
         },
@@ -330,6 +375,28 @@ def _verify_capabilities_match(
             raise AssertionError(
                 f"Capability mismatch on {trait!r}: manifest={expected!r}, hello={actual!r}"
             )
+    extra = sorted(set(hello_caps) - set(manifest_caps))
+    if manifest_caps and extra:
+        raise AssertionError(f"Capability mismatch: hello has {', '.join(extra)}, the manifest does not")
+
+
+def _without_missing_gpu(manifest_caps: dict[str, Any], hello_caps: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Return the manifest's capabilities as far as this computer can offer them, and a note.
+
+    A GPU transport depends on the graphics driver, so an adapter leaves it out of ``hello`` where it does
+    not work. Everything else must be the same everywhere.
+    """
+    live = hello_caps.get("transports")
+    promised = manifest_caps.get("transports")
+    if not isinstance(live, list) or not isinstance(promised, list):
+        return manifest_caps, ""
+    missing = [name for name in promised if str(name).startswith("gpu_") and name not in live]
+    if not missing:
+        return manifest_caps, ""
+    caps = {**manifest_caps, "transports": [name for name in promised if name not in missing]}
+    if not any(str(name).startswith("gpu_") for name in caps["transports"]):
+        caps["sync_kinds"] = hello_caps.get("sync_kinds", [])
+    return caps, f", not available here: {', '.join(missing)}"
 
 
 def _launch_adapter(
@@ -342,6 +409,7 @@ def _launch_adapter(
     connect_timeout_s: float,
     out_dir: Path | None,
     scene_variant: str = "",
+    faults: list[str] | None = None,
 ) -> tuple[subprocess.Popen[Any], FrameChannel]:
     """Start the adapter process and return it with the channel it connected."""
     with socket.socket() as listener:
@@ -369,7 +437,10 @@ def _launch_adapter(
         while True:
             dead = supervisor.check_alive()
             if dead is not None:
-                raise RuntimeError(f"Adapter exited before connecting (rc={dead[1]})")
+                raise AdapterFailure(
+                    f"Adapter exited before connecting (rc={dead[1]})"
+                    + supervisor.log_excerpt(str(manifest["id"]))
+                )
             if time.monotonic() > deadline:
                 raise TimeoutError(f"Timed out waiting for adapter connection after {connect_timeout_s}s")
             try:
@@ -379,7 +450,7 @@ def _launch_adapter(
                 continue
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.setblocking(False)
-    return proc, FrameChannel(SocketBuffer(conn))
+    return proc, _CheckedChannel(SocketBuffer(conn), faults if faults is not None else [])
 
 
 def _extract_depth(
@@ -421,6 +492,7 @@ def _variant_session(
     height: int,
     connect_timeout_s: float,
     log_dir: Path | None,
+    faults: list[str] | None = None,
 ) -> Iterator[tuple[FrameChannel, dict[str, Any], bool]]:
     """Run the adapter with a scene variant; yield (channel, selected features, has the variant)."""
     supervisor = ProcessSupervisor(log_dir=log_dir)
@@ -428,7 +500,7 @@ def _variant_session(
     try:
         token = secrets.token_hex(12)
         _, channel = _launch_adapter(
-            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, variant
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, variant, faults
         )
         hello, _ = channel.recv_frame(timeout_s=5.0)
         ack = negotiate_hello(
@@ -451,14 +523,104 @@ def _variant_session(
         supervisor.close()
 
 
+def _marker_share(rgb: np.ndarray, index: np.ndarray, inside: np.ndarray) -> float:
+    """Share of the markers' pixels that have their marker's colour. ``index`` is the marker in each pixel."""
+    image = rgb.astype(np.int16)
+    want = np.clip(index, 0, 2)[..., None]
+    own = np.take_along_axis(image, want, axis=-1)[..., 0]
+    others = image.copy()
+    np.put_along_axis(others, want, 0, axis=-1)
+    right = (own >= MARKER_MIN_LEVEL) & (2 * others.max(axis=-1) <= own)
+    return float(right[inside].mean())
+
+
+# What a wrong picture looks like -> how to undo it.
+_MARKER_MISTAKES: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    "the picture is mirrored left to right": lambda rgb: rgb[:, ::-1],
+    "the picture is upside down; check capabilities.origin and the order of the rows": lambda rgb: rgb[::-1],
+    "the picture is turned by half a circle": lambda rgb: rgb[::-1, ::-1],
+    "red and blue are swapped; the pixels must be RGB, not BGR": lambda rgb: rgb[..., ::-1],
+}
+
+
+def check_axis_markers(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare pictures with the three boxes of the ``axis_markers`` variant and return the report entry.
+
+    Without the variant or a suitable size the entry has ``verified: False``. Raises AssertionError on a
+    wrong picture.
+    """
+    expected = []
+    for view in MARKER_CHECK_VIEWS:
+        index = render_depth(list(AXIS_MARKERS.values()), CameraPose(*view), width, height)[1]
+        expected.append((index, interior(index)))
+    unverified = ""
+    if min(int((inside & (index == i)).sum()) for index, inside in expected for i in range(3)) < MARKER_MIN_PIXELS:
+        unverified = f"{width}x{height} shows too little of the markers; use a landscape size of at least 160x90"
+
+    with _variant_session(
+        manifest, cmd, MARKERS_VARIANT, ProjectionRange(), width, height, connect_timeout_s, log_dir, faults
+    ) as (channel, features, has_variant):
+        if not has_variant:
+            unverified = (
+                f"the adapter does not have the scene variant {MARKERS_VARIANT!r}. camera_rotation finds "
+                "wrong turns, but a mirrored picture or swapped colours only show with the markers"
+            )
+        origin = str(features.get("origin", "top_left"))
+        pictures = []
+        for i, (x, y, z, yaw, pitch) in enumerate(MARKER_CHECK_VIEWS):
+            msg, planes = _request_frame(channel, 1 + i, x=x, y=y, z=z, yaw=yaw, pitch=pitch)
+            if msg.get("status") != "ok":
+                raise AssertionError(f"the frame has status {msg.get('status')!r}")
+            pictures.append(_extract_rgb_frame(msg, planes, width, height, origin))
+            if log_dir is not None:
+                _write_rgb_png(log_dir.parent / f"axis_markers_{i + 1}.png", pictures[-1])
+        if unverified:
+            return {"passed": True, "verified": False, "detail": f"not verified: {unverified}"}
+
+    shares = [_marker_share(image, *view) for image, view in zip(pictures, expected)]
+    if min(shares) < MARKER_MIN_SHARE:
+        for mistake, undo in _MARKER_MISTAKES.items():
+            if all(_marker_share(undo(image), *view) >= MARKER_MIN_SHARE for image, view in zip(pictures, expected)):
+                raise AssertionError(mistake)
+        worst = shares.index(min(shares))
+        x, y, z, yaw, pitch = MARKER_CHECK_VIEWS[worst]
+        colors = ", ".join(
+            f"{name} {_marker_share(pictures[worst], expected[worst][0], expected[worst][1] & (expected[worst][0] == i)):.0%}"
+            for i, name in enumerate(AXIS_MARKERS)
+        )
+        straight = "" if worst == 0 or shares[0] < MARKER_MIN_SHARE else (
+            " The view straight ahead is right, so check the signs and units of what differs"
+        )
+        raise AssertionError(
+            f"x={x:g} y={y:g} z={z:g} yaw={yaw:g} pitch={pitch:g}: the markers are not where they should be, or "
+            f"something hides them or changes their colours. Right pixels: {colors}; {MARKER_MIN_SHARE:.0%} are "
+            f"needed. +X is right (red), +Y up (green), -Z ahead (blue).{straight}"
+        )
+    return {
+        "passed": True,
+        "verified": True,
+        "detail": f"red right, green up, blue ahead: at least {min(shares):.1%} of them right in {len(shares)} views",
+    }
+
+
 def check_depth_plane(
     manifest: dict[str, Any],
     cmd: list[str],
     *,
     width: int = 160,
     height: int = 90,
-    connect_timeout_s: float = 10.0,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
     log_dir: Path | None = None,
+    faults: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check an adapter's depth in a process of its own and return the report entry.
 
@@ -480,7 +642,7 @@ def check_depth_plane(
 
     want_range = DEPTH_CHECK_PROJECTION
     with _variant_session(
-        manifest, cmd, PILLAR_VARIANT, want_range, width, height, connect_timeout_s, log_dir
+        manifest, cmd, PILLAR_VARIANT, want_range, width, height, connect_timeout_s, log_dir, faults
     ) as (channel, features, has_variant):
         if not features["depth_plane"]:
             if manifest.get("capabilities", {}).get("depth_plane"):
@@ -726,8 +888,9 @@ def check_exit_clip(
     *,
     width: int = 160,
     height: int = 90,
-    connect_timeout_s: float = 10.0,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
     log_dir: Path | None = None,
+    faults: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check exit clipping in a process of its own and return the report entry.
 
@@ -763,7 +926,7 @@ def check_exit_clip(
         )
 
     with _variant_session(
-        manifest, cmd, WALL_VARIANT, projection, width, height, connect_timeout_s, log_dir
+        manifest, cmd, WALL_VARIANT, projection, width, height, connect_timeout_s, log_dir, faults
     ) as (channel, features, has_variant):
         if not features.get("oblique_clip"):
             return dict(_NOT_ADVERTISED)
@@ -858,13 +1021,245 @@ def check_exit_clip(
         return {"passed": True, "verified": not unverified, "detail": detail}
 
 
+def _exit_code(proc: subprocess.Popen[Any], event: str) -> int:
+    try:
+        return proc.wait(timeout=EXIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"the adapter still runs {EXIT_TIMEOUT_S:g} s after {event}") from None
+
+
+def check_rejection(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+) -> dict[str, Any]:
+    """Refuse the adapter's hello, once for its token and once for its version. It must exit with an error."""
+    codes = []
+    for name, code, detail in (
+        ("token", ERR_BAD_TOKEN, "Invalid auth token"),
+        ("version", ERR_VERSION_MISMATCH, "Unsupported protocol version"),
+    ):
+        supervisor = ProcessSupervisor(log_dir=log_dir)
+        channel: FrameChannel | None = None
+        try:
+            proc, channel = _launch_adapter(
+                supervisor, manifest, cmd, secrets.token_hex(12), width, height, connect_timeout_s, None, "", faults
+            )
+            channel.recv_frame(timeout_s=5.0)
+            channel.send_frame(
+                {
+                    "type": "hello_ack",
+                    "protocol_version": PROTOCOL_VERSION_V10,
+                    "accepted": False,
+                    "selected_transport": None,
+                    "selected_sync_kind": None,
+                    "selected_features": {},
+                    "error_code": code,
+                    "detail": detail,
+                },
+                timeout_s=5.0,
+            )
+            rc = _exit_code(proc, f"its {name} was rejected")
+            if rc == 0:
+                raise AssertionError(f"exit code 0 although its {name} was rejected; use another one")
+            codes.append(rc)
+        finally:
+            if channel is not None:
+                channel.close()
+            supervisor.close()
+    return {"passed": True, "detail": f"exits after a rejected token and version (exit codes {codes[0]}, {codes[1]})"}
+
+
+def check_disconnect(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+) -> dict[str, Any]:
+    """Close the connection without a shutdown message, as when the host is killed. The adapter must exit."""
+    with _plain_session(
+        manifest, cmd, width, height, connect_timeout_s, log_dir, faults
+    ) as (proc, channel, _hello, ack):
+        channel.send_frame(ack, timeout_s=5.0)
+        _request_frame(channel, 1)
+        channel.close()
+        began = time.monotonic()
+        _exit_code(proc, "the connection was closed without a shutdown message")
+        return {"passed": True, "detail": f"exits {time.monotonic() - began:.1f} s after the connection was lost"}
+
+
+def check_newer_host(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+) -> dict[str, Any]:
+    """Send what a host of a later 1.x may send: unknown fields at every level and an unknown message.
+
+    The adapter must ignore them and go on.
+    """
+    new: dict[str, Any] = {"from_a_later_version": {"level": 1, "list": [None, True, "x"]}}
+    with _plain_session(
+        manifest, cmd, width, height, connect_timeout_s, log_dir, faults
+    ) as (proc, channel, _hello, ack):
+        origin = str(ack["selected_features"].get("origin", "top_left"))
+        ack["selected_features"].update(new)
+        ack["projection"] = {**ProjectionRange().to_wire(), **new}
+        camera = {**CameraPose(0.0, 1.6, 4.3, 0.0, 0.0).to_wire(60.0), **new}
+        steps: tuple[tuple[str, tuple[dict[str, Any], ...]], ...] = (
+            ("hello_ack with unknown fields", ({**ack, **new},)),
+            ("a message of an unknown type", ({"type": "message_from_a_later_version", **new},)),
+            ("frame_req with unknown fields", ()),
+            ("heartbeat with an unknown field", ({"type": "heartbeat", "seq": 7, "monotonic_ms": 1, **new},)),
+        )
+        for number, (what, messages) in enumerate(steps, 1):
+            try:
+                for msg in messages:
+                    channel.send_frame(msg, timeout_s=5.0)
+                if messages and messages[0]["type"] == "heartbeat":
+                    reply, _ = channel.recv_frame(timeout_s=5.0)
+                    if reply.get("type") != "heartbeat_ack" or reply.get("seq") != 7:
+                        raise AssertionError(f"expected heartbeat_ack(seq=7), got {reply!r}")
+                extra = new if what.startswith("frame_req") else {}
+                reply, planes = _request_frame(channel, number, extra=extra, camera=camera if extra else None)
+                if reply.get("status") != "ok":
+                    raise AssertionError(f"the next frame has status {reply.get('status')!r}")
+                _extract_rgb_frame(reply, planes, width, height, origin)
+            except Exception as exc:
+                raise AssertionError(
+                    f"the adapter does not go on after {what}: {exc}. Ignore what you do not know, so that later "
+                    "hosts can offer more"
+                ) from exc
+        channel.send_frame({"type": "shutdown", "reason": "conformance_complete", **new}, timeout_s=2.0)
+        if _exit_code(proc, "a shutdown with an unknown field") != 0:
+            raise AssertionError("exit code other than 0 after a shutdown with an unknown field")
+        return {"passed": True, "detail": "unknown fields and an unknown message type are ignored"}
+
+
+@contextlib.contextmanager
+def _plain_session(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    width: int,
+    height: int,
+    connect_timeout_s: float,
+    log_dir: Path | None,
+    faults: list[str] | None,
+) -> Iterator[tuple[subprocess.Popen[Any], FrameChannel, dict[str, Any], dict[str, Any]]]:
+    """Run the adapter up to its hello; yield (process, channel, hello, an accepting hello_ack not yet sent)."""
+    supervisor = ProcessSupervisor(log_dir=log_dir)
+    channel: FrameChannel | None = None
+    try:
+        token = secrets.token_hex(12)
+        proc, channel = _launch_adapter(
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, None, "", faults
+        )
+        hello, _ = channel.recv_frame(timeout_s=5.0)
+        ack = negotiate_hello(
+            hello,
+            expected_token=token,
+            connected_ids=set(),
+            allowed_ids={manifest["id"]},
+            requested_transport="cpu",
+        )
+        if not ack.get("accepted"):
+            raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
+        yield proc, channel, hello, ack
+    finally:
+        if channel is not None:
+            channel.close()
+        supervisor.close()
+
+
+def check_capability_fallback(
+    manifest: dict[str, Any],
+    cmd: list[str],
+    *,
+    width: int = 160,
+    height: int = 90,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
+    log_dir: Path | None = None,
+    faults: list[str] | None = None,
+) -> dict[str, Any]:
+    """Use none of the optional features. If the adapter offers the GPU here, also let its setup fail.
+
+    The picture must come inline and alone in both cases.
+    """
+    with _plain_session(
+        manifest, cmd, width, height, connect_timeout_s, log_dir, faults
+    ) as (_proc, channel, hello, ack):
+        ack["selected_features"].update(depth_plane=False, oblique_clip=[])
+        ack.pop("projection", None)
+        origin = str(ack["selected_features"].get("origin", "top_left"))
+        gpu = "gpu_win32_nt" in hello["capabilities"]["transports"]
+        if gpu:
+            ack.update(selected_transport="gpu_win32_nt", selected_sync_kind="d3d12_fence")
+        channel.send_frame(ack, timeout_s=5.0)
+        done = "without optional features the picture comes inline and alone"
+        if gpu:
+            # Null handles cannot be opened on any computer.
+            null = "0x00000000"
+            slots = [
+                {"slot": i, "handle": null, "stride_bytes": width * 4, "offset_bytes": 0, "drm_modifier": None}
+                for i in range(3)
+            ]
+            channel.send_frame(
+                {
+                    "type": "surface_init",
+                    "surface_id": "conformance_color",
+                    "plane": "color",
+                    "transport": "gpu_win32_nt",
+                    "adapter_luid": None,
+                    "device_uuid": None,
+                    "width": width,
+                    "height": height,
+                    "format": "R8G8B8A8_UNORM",
+                    "colorspace": "srgb_encoded_unorm",
+                    "origin": "top_left",
+                    "handoff_layout": "GENERAL",
+                    "allocation_size_bytes": width * height * 4,
+                    "dedicated_allocation": True,
+                    "slot_count": len(slots),
+                    "slots": slots,
+                    "sync_kind": "d3d12_fence",
+                    "sync": {"fence_handle": null},
+                },
+                timeout_s=5.0,
+            )
+            reply, _ = channel.recv_frame(timeout_s=5.0)
+            if reply.get("type") != "surface_ack" or reply.get("ok") is not False:
+                raise AssertionError(f"surface_init with null handles must be answered with ok: false, got {reply!r}")
+            channel.send_frame({"type": "surface_teardown", "surface_id": "conformance_color"}, timeout_s=5.0)
+            done += ", also after a failed GPU setup"
+        for frame_id in (1, 2):
+            msg, planes = _request_frame(channel, frame_id)
+            _extract_rgb_frame(msg, planes, width, height, origin)
+            if len(planes) != 1 or msg.get("surface_slot") is not None:
+                raise AssertionError("the reply has more than the inline colour plane")
+        channel.send_frame({"type": "shutdown", "reason": "conformance_complete"}, timeout_s=2.0)
+        return {"passed": True, "detail": done}
+
+
 def run_conformance(
     manifest_path: Path,
     *,
     width: int = 160,
     height: int = 90,
     out_dir: Path | None = None,
-    connect_timeout_s: float = 10.0,
+    connect_timeout_s: float = CONNECT_TIMEOUT_S,
     adapter_id: str = "",
     command_vars: dict[str, str] | None = None,
     checks: tuple[str, ...] = _CHECK_NAMES,
@@ -872,7 +1267,7 @@ def run_conformance(
     """Run the named ``checks`` (default: all) and return the report.
 
     ``adapter_id`` picks a world from a manifest that is a list; ``command_vars`` fills placeholders of
-    the command other than {python} and {adapter_dir}.
+    the command other than {python}, {adapter_dir} and {root}.
     """
     unknown = set(checks) - set(_CHECK_NAMES)
     if unknown or not checks:
@@ -886,24 +1281,33 @@ def run_conformance(
     manifest: dict[str, Any] | None = None
     cmd: list[str] = []
 
-    # Check 1: manifest
+    note = ""
     try:
         manifest = _load_manifest(manifest_path, adapter_id)
-        cmd = resolve_adapter_command(manifest, template_vars=command_vars)
+        # The entries of a list such as adapters.json have no schema.
+        if "_adapter_dir" in manifest:
+            raw = json.loads(Path(manifest_path).read_text(encoding="utf-8-sig"))
+            wrong = schema_problems(raw, "adapter")
+            if wrong:
+                raise AssertionError(f"adapter.json does not fit its schema: {'; '.join(wrong)}")
+            note = _unknown_here(raw)
+        cmd = resolve_adapter_command(
+            manifest, template_vars={"root": str(_REPO_ROOT), **(command_vars or {})}
+        )
         platforms = manifest.get("platforms", "not declared")
         results["manifest"] = {
             "passed": True,
-            "detail": f"id={manifest['id']} platforms={platforms} cmd={Path(cmd[-1]).name}",
+            "detail": f"id={manifest['id']} platforms={platforms} cmd={Path(cmd[-1]).name}{note}",
         }
     except Exception as exc:
         results["manifest"] = {"passed": False, "detail": str(exc)}
         return _finalize_report(manifest_path, width, height, results, out_dir)
 
     log_dir = (out_dir / "logs") if out_dir is not None else None
-    # The first process answers all checks but these two, which need one of their own.
-    if set(results) - {"manifest", "depth_plane", "exit_clip"}:
+    faults: list[str] = []
+    if set(results) - {"manifest", *_OWN_PROCESS}:
         first_ok = _run_first_process(
-            manifest, cmd, width, height, connect_timeout_s, out_dir, log_dir, results
+            manifest, cmd, width, height, connect_timeout_s, out_dir, log_dir, results, faults
         )
         # It always runs all of its checks. Those nobody asked for must not decide the result.
         for name in set(results) - set(checks) - {"manifest", "handshake_and_auth"}:
@@ -914,13 +1318,18 @@ def run_conformance(
     # They run once the first process has exited: some games allow only one instance, and an idle adapter
     # may give up on a silent host.
     for name, trait, check in (
+        ("axis_markers", "", check_axis_markers),
         ("depth_plane", "depth_plane", check_depth_plane),
         ("exit_clip", "oblique_clip", check_exit_clip),
+        ("capability_fallback", "", check_capability_fallback),
+        ("rejection", "", check_rejection),
+        ("disconnect", "", check_disconnect),
+        ("newer_host", "", check_newer_host),
     ):
         if name not in results:
             continue
         try:
-            if "capabilities" in manifest and not manifest["capabilities"].get(trait):
+            if trait and "capabilities" in manifest and not manifest["capabilities"].get(trait):
                 results[name] = dict(_NOT_ADVERTISED)
             else:
                 results[name] = check(
@@ -930,16 +1339,22 @@ def run_conformance(
                     height=height,
                     connect_timeout_s=connect_timeout_s,
                     log_dir=out_dir / f"logs_{name}" if out_dir is not None else None,
+                    faults=faults,
                 )
         except Exception as exc:
             results[name] = {"passed": False, "detail": str(exc)}
+    if "messages" in results:
+        results["messages"] = {
+            "passed": not faults,
+            "detail": "; ".join(faults[:5]) or "all messages fit the JSON Schemas",
+        }
 
     return _finalize_report(manifest_path, width, height, results, out_dir)
 
 
 def _load_manifest(path: Path, adapter_id: str) -> dict[str, Any]:
     """Load an adapter.json, or the entry ``adapter_id`` of a list such as adapters.json."""
-    entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(entries, list):
         manifest = load_adapter_manifest(path)
         if adapter_id and manifest["id"] != adapter_id:
@@ -951,6 +1366,19 @@ def _load_manifest(path: Path, adapter_id: str) -> dict[str, Any]:
     return entries[ids.index(adapter_id)]
 
 
+def _unknown_here(manifest: dict[str, Any]) -> str:
+    """Note what version 1.0 does not know in a manifest. The host ignores it, so it may be a typing error."""
+    new = schema_problems(manifest, "adapter", documented_only=True)
+    caps = manifest["capabilities"]
+    for where, values, known in (
+        ("platforms", manifest["platforms"], SUPPORTED_PLATFORMS),
+        ("capabilities.oblique_clip", caps.get("oblique_clip", []), VALID_OBLIQUE_CLIP_MODES),
+        ("capabilities.transports", caps["transports"], KNOWN_TRANSPORTS),
+    ):
+        new += [f"$.{where}: {value!r}" for value in values if value not in known]
+    return f". Unknown to version 1.0 and ignored (a typing error?): {'; '.join(new)}" if new else ""
+
+
 def _run_first_process(
     manifest: dict[str, Any],
     cmd: list[str],
@@ -960,6 +1388,7 @@ def _run_first_process(
     out_dir: Path | None,
     log_dir: Path | None,
     results: dict[str, dict[str, Any]],
+    faults: list[str],
 ) -> bool:
     """Run the checks that share one process and fill in ``results``. False if the handshake failed."""
     supervisor = ProcessSupervisor(log_dir=log_dir)
@@ -971,10 +1400,10 @@ def _run_first_process(
     try:
         token = secrets.token_hex(12)
         proc, channel = _launch_adapter(
-            supervisor, manifest, cmd, token, width, height, connect_timeout_s, out_dir
+            supervisor, manifest, cmd, token, width, height, connect_timeout_s, out_dir, "", faults
         )
 
-        # Check 2: handshake_and_auth
+        # handshake_and_auth
         hello, _ = channel.recv_frame(timeout_s=5.0)
         if hello.get("type") != "hello":
             raise AssertionError(f"Expected hello message, got {hello.get('type')!r}")
@@ -989,7 +1418,8 @@ def _run_first_process(
         hello_caps = hello.get("capabilities")
         if not isinstance(hello_caps, dict):
             raise AssertionError("hello.capabilities must be an object")
-        _verify_capabilities_match(manifest_caps, hello_caps)
+        expected_caps, gpu_note = _without_missing_gpu(manifest_caps, hello_caps)
+        _verify_capabilities_match(expected_caps, hello_caps)
 
         ack = negotiate_hello(
             hello,
@@ -1010,6 +1440,7 @@ def _run_first_process(
             "detail": (
                 f"protocol={ack['protocol_version']} transport={ack['selected_transport']} "
                 f"depth_plane={ack['selected_features'].get('depth_plane')} token_env_only=True"
+                f"{gpu_note}"
             ),
         }
     except Exception as exc:
@@ -1020,7 +1451,7 @@ def _run_first_process(
         return False
 
     try:
-        # Check 3: heartbeat
+        # heartbeat
         try:
             channel.send_frame(
                 {
@@ -1037,91 +1468,11 @@ def _run_first_process(
         except Exception as exc:
             results["heartbeat"] = {"passed": False, "detail": str(exc)}
 
-        # Check 4: axis_markers (+X red right, +Y green up, -Z blue forward, +yaw turns right, +pitch looks up)
-        try:
-            msg0, planes0 = _request_frame(
-                channel, 1, x=0.0, y=1.6, z=4.3, yaw=0.0, pitch=0.0, sim_time_s=0.0
-            )
-            if msg0.get("status") != "ok":
-                raise AssertionError(f"Neutral frame returned status {msg0.get('status')!r}")
-            img0 = _extract_rgb_frame(msg0, planes0, width, height, origin)
-            if out_dir is not None:
-                _write_rgb_png(out_dir / "axis_neutral.png", img0)
-
-            red0, green0, blue0 = _color_masks(img0)
-            cols = np.arange(width)
-            rows = np.arange(height)
-            right_red = int(red0[:, cols > width / 2.0].sum())
-            left_red = int(red0[:, cols < width / 2.0].sum())
-            upper_green = int(green0[rows < height / 2.0, :].sum())
-            lower_green = int(green0[rows > height / 2.0, :].sum())
-
-            r0 = int(height * 0.25)
-            r1 = int(height * 0.75)
-            c0 = int(width * 0.30)
-            c1 = int(width * 0.70)
-            center_blue = int(blue0[r0:r1, c0:c1].sum())
-
-            if right_red < 10 or right_red <= left_red * 3:
-                raise AssertionError(
-                    f"+X red right check failed: right_red={right_red}, left_red={left_red}"
-                )
-            if upper_green < 10 or upper_green <= lower_green * 3:
-                raise AssertionError(
-                    f"+Y green up check failed: upper_green={upper_green}, lower_green={lower_green}"
-                )
-            if center_blue < 10:
-                raise AssertionError(f"-Z blue center check failed: center_blue={center_blue}")
-
-            cx0, cy0 = _centroid(blue0[r0:r1, c0:c1])
-            cx0 += c0
-            cy0 += r0
-
-            msg_yaw, planes_yaw = _request_frame(
-                channel, 2, x=0.0, y=1.6, z=4.3, yaw=0.35, pitch=0.0, sim_time_s=0.1
-            )
-            img_yaw = _extract_rgb_frame(msg_yaw, planes_yaw, width, height, origin)
-            if out_dir is not None:
-                _write_rgb_png(out_dir / "axis_yaw_right.png", img_yaw)
-            _, _, blue_yaw = _color_masks(img_yaw)
-            if int(blue_yaw.sum()) < 10:
-                raise AssertionError("Blue marker lost after yaw=+0.35")
-            cx_yaw, _ = _centroid(blue_yaw)
-            if not (cx_yaw < cx0 - 2.0):
-                raise AssertionError(
-                    f"+yaw turn-right sign check failed: blue centroid x {cx0:.1f} -> {cx_yaw:.1f} (expected left shift)"
-                )
-
-            msg_pitch, planes_pitch = _request_frame(
-                channel, 3, x=0.0, y=1.6, z=4.3, yaw=0.0, pitch=0.25, sim_time_s=0.2
-            )
-            img_pitch = _extract_rgb_frame(msg_pitch, planes_pitch, width, height, origin)
-            if out_dir is not None:
-                _write_rgb_png(out_dir / "axis_pitch_up.png", img_pitch)
-            _, _, blue_pitch = _color_masks(img_pitch)
-            if int(blue_pitch.sum()) < 10:
-                raise AssertionError("Blue marker lost after pitch=+0.25")
-            _, cy_pitch = _centroid(blue_pitch)
-            if not (cy_pitch > cy0 + 2.0):
-                raise AssertionError(
-                    f"+pitch look-up sign check failed: blue centroid y {cy0:.1f} -> {cy_pitch:.1f} (expected down shift)"
-                )
-
-            results["axis_markers"] = {
-                "passed": True,
-                "detail": (
-                    f"R(r={right_red}/l={left_red}) G(u={upper_green}/d={lower_green}) "
-                    f"B(c={center_blue}, yaw_dx={cx_yaw - cx0:+.1f}px, pitch_dy={cy_pitch - cy0:+.1f}px)"
-                ),
-            }
-        except Exception as exc:
-            results["axis_markers"] = {"passed": False, "detail": str(exc)}
-
-        # Check 5: skip_render
+        # skip_render
         try:
             skip_msg, skip_planes = _request_frame(
                 channel,
-                4,
+                1,
                 x=0.0,
                 y=1.6,
                 z=4.3,
@@ -1144,9 +1495,9 @@ def _run_first_process(
         except Exception as exc:
             results["skip_render"] = {"passed": False, "detail": str(exc)}
 
-        # Check 6: render_on_request (ADR-022). Only an adapter that reports its engine's own frame count
+        # render_on_request (ADR-022). Only an adapter that reports its engine's own frame count
         # can be checked. CPU use would not do: some engines have to poll for requests.
-        frame_id = 4
+        frame_id = 1
         try:
             drawn: list[Any] = []
             for skip in (False, True, False, False):
@@ -1157,20 +1508,21 @@ def _run_first_process(
                 if not skip:
                     drawn.append((msg.get("telemetry") or {}).get("frames_drawn"))
                 time.sleep(RENDER_CHECK_IDLE_S)
-            if all(n is None for n in drawn):
-                detail = "not checked: the adapter does not report telemetry.frames_drawn"
-            elif drawn != [drawn[0], drawn[0] + 1, drawn[0] + 2]:
+            counted = any(n is not None for n in drawn)
+            if not counted:
+                detail = "not verified: the adapter does not report telemetry.frames_drawn"
+            elif None in drawn or drawn != [drawn[0], drawn[0] + 1, drawn[0] + 2]:
                 raise AssertionError(
                     f"the engine draws frames nobody requested: telemetry.frames_drawn went {drawn} over "
                     "3 rendered requests with a skipped one and pauses between them (expected +1 each)"
                 )
             else:
                 detail = "one engine frame per rendered request, none for skipped ones or in pauses"
-            results["render_on_request"] = {"passed": True, "detail": detail}
+            results["render_on_request"] = {"passed": True, "verified": counted, "detail": detail}
         except Exception as exc:
             results["render_on_request"] = {"passed": False, "detail": str(exc)}
 
-        # Check 7: camera_rotation (yaw and pitch, without marker objects)
+        # camera_rotation (yaw and pitch, without marker objects)
         def _shot(**pose: float) -> np.ndarray:
             nonlocal frame_id
             frame_id += 1
@@ -1182,7 +1534,7 @@ def _run_first_process(
         except Exception as exc:
             results["camera_rotation"] = {"passed": False, "detail": str(exc)}
 
-        # Check 8: memory_growth (rendered and skipped frames, over the adapter's process tree)
+        # memory_growth (rendered and skipped frames, over the adapter's process tree)
         try:
             assert proc is not None
 
@@ -1224,7 +1576,7 @@ def _run_first_process(
         except Exception as exc:
             results["memory_growth"] = {"passed": False, "detail": str(exc)}
 
-        # Check 9: clean_shutdown
+        # clean_shutdown
         try:
             channel.send_frame(
                 {"type": "shutdown", "reason": "conformance_complete"},
@@ -1233,7 +1585,7 @@ def _run_first_process(
             channel.close()
             channel = None
             assert proc is not None
-            rc = proc.wait(timeout=3.0)
+            rc = proc.wait(timeout=SHUTDOWN_TIMEOUT_S)
             if rc != 0:
                 raise AssertionError(f"Adapter exited with non-zero status {rc} after shutdown")
             still_alive = [p.pid for p in supervisor.children if p.poll() is None]
@@ -1243,7 +1595,7 @@ def _run_first_process(
         except subprocess.TimeoutExpired:
             results["clean_shutdown"] = {
                 "passed": False,
-                "detail": "Adapter failed to exit within 3.0s after shutdown",
+                "detail": f"Adapter failed to exit within {SHUTDOWN_TIMEOUT_S:g} s after shutdown",
             }
         except Exception as exc:
             results["clean_shutdown"] = {"passed": False, "detail": str(exc)}
@@ -1342,6 +1694,7 @@ def main() -> int:
         command_vars=dict(item.split("=", 1) for item in args.var),
         checks=checks,
     )
+    allow_any_text()
     _print_table(report)
     # Without --checks an adapter may leave out optional features. A check that is asked for must run.
     missing = report["unverified"] + (report["not_run"] if args.checks else [])

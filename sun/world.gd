@@ -52,6 +52,7 @@ var barcode_w = 0
 var barcode_h = 0
 # Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 const FOREGROUND_PILLAR = "foreground_pillar"
+const AXIS_MARKERS = "axis_markers"
 const EXIT_WALL = "exit_wall"
 const CLEAR_DOORWAY = "clear_doorway"
 var scene_variant = ""
@@ -359,6 +360,10 @@ func _add_scene_variants(env: Environment, ground: Node3D) -> void:
             env.sky.sky_material = sky_material
             env.background_mode = Environment.BG_SKY
             env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED # Keeps the lighting as it is.
+        elif variant == AXIS_MARKERS:
+            box(Vector3(1.2, 1.6, 2.0), Vector3(0.5, 0.5, 0.5), "ff0000", door).material_override = _unlit(Color(1, 0, 0))
+            box(Vector3(0, 2.5, 2.0), Vector3(0.5, 0.5, 0.5), "00ff00", door).material_override = _unlit(Color(0, 1, 0))
+            box(Vector3(0, 1.6, 1.5), Vector3(0.5, 0.7, 0.5), "0000ff", door).material_override = _unlit(Color(0, 0, 1))
         elif variant == CLEAR_DOORWAY:
             _clear_doorway(door.transform, ground)
         else:

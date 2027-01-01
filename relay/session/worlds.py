@@ -51,7 +51,7 @@ class WorldInfo:
 def _goal(raw: Any, label: str) -> WorldGoal | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {"label", "target", "points"}:
+    if not isinstance(raw, dict):
         raise ValueError(f"{label} must be an object with label, target and optional points, got {raw!r}")
     text, target, points = raw.get("label"), raw.get("target"), raw.get("points", [])
     if not isinstance(text, str) or not text.strip():

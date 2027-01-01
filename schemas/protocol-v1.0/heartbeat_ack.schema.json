@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/heartbeat_ack.schema.json",
+  "title": "Relay Heartbeat Ack Message (v1.0)",
+  "description": "Answer to a heartbeat, with the same seq.",
+  "type": "object",
+  "required": [
+    "type",
+    "seq",
+    "monotonic_ms"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "heartbeat_ack"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "monotonic_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The sender's own clock. Informative."
+    }
+  },
+  "additionalProperties": true
+}

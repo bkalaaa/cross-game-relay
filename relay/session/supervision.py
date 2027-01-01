@@ -128,6 +128,20 @@ def _linux_set_pdeathsig() -> None:
         pass
 
 
+class AdapterFailure(RuntimeError):
+    """An adapter's process could not start, ended, or never connected.
+
+    The program itself did nothing wrong, so the message is all that its user needs.
+    """
+
+
+class AdapterStartTimeout(AdapterFailure, TimeoutError):
+    """Not all adapters connected in time."""
+
+
+LOG_EXCERPT_LINES = 15
+
+
 class ProcessSupervisor:
     """Manages child adapter processes with log files and guaranteed cleanup."""
 
@@ -165,7 +179,13 @@ class ProcessSupervisor:
             if sys.platform.startswith("linux"):
                 kwargs["preexec_fn"] = _linux_set_pdeathsig
 
-        proc = subprocess.Popen(cmd, **kwargs)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            raise AdapterFailure(
+                f"Cannot start adapter {adapter_id!r}: {exc.strerror or exc} ({cmd[0]!r}). Is its program "
+                "installed, and its path right?"
+            ) from exc
         self._job.assign(proc)
         self.children.append(proc)
         return proc
@@ -179,6 +199,22 @@ class ProcessSupervisor:
             if rc is not None:
                 return idx, rc
         return None
+
+    def log_excerpt(self, adapter_id: str) -> str:
+        """The last lines that an adapter printed, to append to a message about its end."""
+        if self.log_dir is None:
+            return ". Set an output folder (--out-dir DIR) to see what it prints"
+        path = self.log_dir / f"{adapter_id}.log"
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, fh.tell() - 4000))
+                lines = fh.read().decode("utf-8", errors="replace").splitlines()[-LOG_EXCERPT_LINES:]
+        except OSError:
+            return ""
+        if not lines:
+            return f". It printed nothing ({path})"
+        return f". The end of {path}:\n" + "\n".join(f"  | {line}" for line in lines)
 
     def has_exited(self, index: int) -> bool:
         """True if the child at ``index`` was spawned and its process has ended."""
