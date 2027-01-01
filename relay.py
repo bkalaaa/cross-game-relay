@@ -331,16 +331,19 @@ def play_caption(worlds: dict[str, WorldInfo]) -> str:
 
 
 def _apply_mode_defaults(args: argparse.Namespace) -> None:
-    """Fill in ``--protocol`` and ``--occlusion`` where the user gave no value (ADR-026).
+    """Fill in ``--protocol``, ``--occlusion`` (ADR-026) and ``--compositor`` (ADR-030) if not given.
 
-    Playing uses v0.2 with foreground occlusion. The scripted modes keep v0.1 without it, so their
-    results stay comparable with earlier runs.
+    Playing uses v0.2 with foreground occlusion, and the GPU compositor where it works. The scripted
+    modes keep v0.1, no occlusion and the CPU compositor, so results stay comparable with earlier runs.
+    ``--transport gpu`` always needs the GPU compositor.
     """
     playing = not (args.check or args.bench or args.barcode_sweep)
     if args.protocol is None:
         args.protocol = "v0.2" if playing else "v0.1"
     if args.occlusion is None:
         args.occlusion = playing and args.protocol != "v0.1"
+    if args.compositor is None:
+        args.compositor = "gpu" if args.transport == "gpu" else "auto" if playing else "cpu"
 
 
 def _report_occlusion_off(session: Session) -> None:
@@ -953,7 +956,9 @@ def main() -> None:
         "--compositor",
         choices=["auto", "gpu", "cpu"],
         default=None,
-        help="Compositor backend (default: gpu when --transport gpu, else cpu for deterministic --check)",
+        help="What puts the picture together: gpu, cpu (the reference), or auto, which is gpu and falls back "
+        "to cpu with a message (default: auto to play, cpu for --check, --bench and --barcode-sweep, "
+        "gpu in every mode with --transport gpu)",
     )
     parser.add_argument(
         "--present",
@@ -1036,11 +1041,6 @@ def main() -> None:
     args = parser.parse_args()
     allow_any_text()
     _apply_mode_defaults(args)
-    args.compositor = (
-        args.compositor
-        if args.compositor is not None
-        else ("gpu" if args.transport == "gpu" else "cpu")
-    )
 
     try:
         dump_frame = _parse_dump_frame(args.dump_frame)
@@ -1153,8 +1153,8 @@ def main() -> None:
             check(session, out_dir=out_dir, dump_frame=dump_frame)
         else:
             play(session, dump_frame=dump_frame)
-    except (ProtocolError, AdapterFailure) as exc:
-        # An adapter's fault, not one of this program: its author needs the message, not a traceback.
+    except (ProtocolError, AdapterFailure, PresentError) as exc:
+        # An adapter or the window failed, not this program: the message helps, a traceback does not.
         failure = f"[relay] Session ended: {exc}\n"
     finally:
         session.close()

@@ -359,7 +359,8 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
    - **Frames in flight:** at most one unfinished frame may remain when `present()` returns. Every GPU wait MUST have a limit.
    - **Teardown:** the host MUST drain the presenter (bounded) before deleting imported textures or semaphores, and the window MUST outlive the session.
    - **Context:** every entry into the compositor or presenter MUST make the window's context current; creating or releasing any other OpenGL context changes it.
-   - **Fallback:** if no OpenGL window can be created, `--present auto` MUST fall back to the CPU display path with a message, and `--present gpu` MUST fail. If the window opens but the shader compositor fails in it, `--compositor auto` MUST fall back to the CPU compositor and display path with one message; `--compositor gpu` and `--present gpu` MUST fail.
+   - **Fallback:** if no OpenGL window can be created, `--present auto` MUST fall back to the CPU display path with a message, and `--present gpu` MUST fail. If the window opens but the shader compositor fails in it, `--compositor auto` MUST fall back to the CPU compositor and display path with one message; `--compositor gpu` and `--present gpu` MUST fail. Without a window of its own, `--compositor auto` MUST also name the reason when it uses the CPU compositor.
+   - **Defaults *(ADR-030)*:** Playing with `relay.py` uses `--compositor auto`. `--check`, `--bench` and `--barcode-sweep` MUST keep `cpu` unless asked, so results stay comparable. `--transport gpu` means `gpu` in every mode, and an explicit `--compositor` always wins. `run-local-windows.ps1` MUST follow the same rule for `-Play`. `Session(compositor=...)` stays `cpu` by default.
 
 #### Ring Slot State Transition Table
 

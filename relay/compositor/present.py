@@ -163,7 +163,6 @@ class GlWindowPresenter:
         vsync: bool = True,
         render_label: Callable[[str], Any] | None = None,
     ) -> None:
-        import moderngl
         import pygame as pg
 
         self._pg = pg
@@ -179,6 +178,8 @@ class GlWindowPresenter:
         self.context: Any = None
         self._ctx: Any = None
         try:
+            import moderngl
+
             pg.display.init()
             for attr, value in (
                 (pg.GL_CONTEXT_MAJOR_VERSION, 3),

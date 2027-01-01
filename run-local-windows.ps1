@@ -14,7 +14,10 @@
 
 .EXAMPLE
   .\run-local-windows.ps1 -Play
-  Sets up the environment (if needed) and launches the interactive playable Relay window.
+  Sets up the environment (if needed) and launches the interactive playable Relay window. The picture is put
+  together on the GPU, or on the CPU if that does not work there (-Compositor auto, the default with -Play).
+  -Compositor cpu always uses the slower CPU reference. -Bench uses that one unless -Compositor or -Transport
+  is given.
 
 .EXAMPLE
   .\run-local-windows.ps1 -Play -Transport gpu
@@ -140,12 +143,13 @@ if (-not $SkipSetup) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# Shared GPU textures need protocol v0.2 and the GPU compositor.
+# Shared GPU textures need protocol v0.2 and the GPU compositor. Playing uses that one where it works (ADR-030).
 $PathArgs = @()
-if ($Transport -ne "cpu") {
-    if (-not $PSBoundParameters.ContainsKey("Compositor")) { $Compositor = "gpu" }
-    $PathArgs += @("--protocol", "v0.2")
+if (-not $PSBoundParameters.ContainsKey("Compositor")) {
+    if ($Play -and $Transport -ne "gpu") { $Compositor = "auto" }
+    elseif ($Transport -ne "cpu") { $Compositor = "gpu" }
 }
+if ($Transport -ne "cpu") { $PathArgs += @("--protocol", "v0.2") }
 $PathArgs += @("--transport", $Transport, "--compositor", $Compositor, "--present", $Present)
 
 if ($NoOcclusion) { $PathArgs += "--no-occlusion" }

@@ -6,7 +6,7 @@ A reusable portal runtime connecting separately running game engines. Walk up to
 
 - **Sol** (`sun/`) runs in **Godot 4**
 - **Lune** (`moon.py`) runs in **Panda3D**
-- **Relay Host** (`relay.py`) owns player locomotion, portal traversal, input, and CPU RGB compositing
+- **Relay Host** (`relay.py`) owns player locomotion, portal traversal, input, and compositing (on the GPU, with a CPU reference)
 
 ## Quick Start
 
@@ -48,11 +48,13 @@ bash environments/linux/run-tests.sh
 
 ### Display path
 
-`--present auto` (default) shows the picture straight from the GPU when the GPU compositor is used, and otherwise uses the CPU display path. `--present gpu` fails instead of falling back; `--present cpu` always uses the CPU path. With `--compositor auto`, Relay also switches to the CPU compositor and display path, with a message, if the GPU compositor fails in the window.
+When you play, Relay puts the picture together on the GPU and shows it straight from there. If that does not work on your computer, it uses the CPU instead and says why. You need no option for this (`--compositor auto` and `--present auto` are the defaults).
 
-```bash
-python relay.py --protocol v0.2 --transport auto --compositor gpu
-```
+- `--compositor cpu` always uses the CPU. That is the slower reference that the GPU picture is checked against. `--compositor gpu` fails instead of falling back to it.
+- `--present cpu` shows the picture through the CPU display path. `--present gpu` fails instead of falling back to it.
+- `--transport gpu` also shares the worlds' pictures on the GPU, and needs the GPU compositor.
+
+`--check`, `--bench` and `--barcode-sweep` still use the CPU compositor unless you give `--compositor` or `--transport gpu`, so their results stay comparable with earlier runs.
 
 ### Controls
 
@@ -108,10 +110,10 @@ A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` 
 After that you can walk between it and Sol, or Lune with `pair_lune_vespera.json`:
 
 ```powershell
-.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json --compositor gpu
+.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json
 ```
 
-`--compositor gpu` matters: without it the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` on an RTX 3060 Ti). [`adapters/unity/README.md`](adapters/unity/README.md) has the details.
+[`adapters/unity/README.md`](adapters/unity/README.md) has the details.
 
 ### A doorway in a side wall (optional)
 

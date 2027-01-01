@@ -23,10 +23,10 @@ You need Unity **6000.7** ("Unity 6.7 LTS", the version this is written for) wit
 To play:
 
 ```powershell
-.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json --compositor gpu
+.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json
 ```
 
-or with `pair_lune_vespera.json`. Add `--transport gpu` for shared textures (**not tried on hardware yet**; Sol needs `-BuildGdext`). Without `--compositor gpu` the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
+or with `pair_lune_vespera.json`. Add `--transport gpu` for shared textures (**not tried on hardware yet**; Sol needs `-BuildGdext`). Relay puts the picture together on the GPU. If it says that it uses the CPU compositor instead, expect about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
 
 You can also open this folder in the Editor and press Play: without a host, a slowly turning camera shows the scene.
 

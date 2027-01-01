@@ -496,6 +496,24 @@ class PowerShellTests(unittest.TestCase):
             )
             self.assertEqual(out.strip(), "", name)
 
+    def test_local_script_plays_with_the_gpu_compositor_where_it_works(self) -> None:
+        source = (_ROOT / "run-local-windows.ps1").read_text(encoding="utf-8")
+        default = re.search(r"\[string\]\$Compositor = \"\w+\"", source).group(0)
+        block = re.search(r"^\$PathArgs = @\(\).*?^\$PathArgs \+= @\([^\n]*\)", source, re.MULTILINE | re.DOTALL).group(0)
+        cases = {
+            "-Play": "auto", "-Play -Transport auto": "auto", "-Play -Transport gpu": "gpu",
+            "-Play -Compositor cpu": "cpu", "-Play -Transport gpu -Compositor auto": "auto",
+            "-Bench": "cpu", "-Bench -Transport auto": "gpu", "-Bench -Transport gpu": "gpu", "-Bench -Compositor gpu": "gpu",
+        }
+        out = self._run(
+            f"function Get-PathArgs {{ param([switch]$Play, [switch]$Bench, {default}, [string]$Transport = 'cpu',"
+            f" [string]$Present = 'auto')\n{block}\n\"$PathArgs\" }}\n" + "\n".join(f"Get-PathArgs {c}" for c in cases)
+        )
+        for (case, compositor), line in zip(cases.items(), out.splitlines(), strict=True):
+            with self.subTest(case=case):
+                self.assertIn(f"--compositor {compositor} ", line)
+                self.assertEqual("--protocol v0.2" in line, "-Transport" in case)
+
     @staticmethod
     def _function(name: str) -> str:
         source = (_UNITY / "build_win64.ps1").read_text(encoding="utf-8")
