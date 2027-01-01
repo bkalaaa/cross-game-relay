@@ -1,0 +1,27 @@
+{
+  "$schema": "../../schemas/protocol-v1.0/adapter.schema.json",
+  "id": "vespera",
+  "title": "VESPERA   /   UNITY",
+  "name": "Vespera",
+  "platforms": ["windows"],
+  "command": {
+    "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode", "-logFile", "-"]
+  },
+  "capabilities": {
+    "transports": ["cpu_rgb8_tcp"],
+    "sync_kinds": [],
+    "depth_plane": true,
+    "depth_formats": ["R32_SFLOAT"],
+    "oblique_clip": ["matrix"],
+    "origin": "bottom_left",
+    "colorspace": "srgb_encoded_unorm",
+    "control_mode": "host_locomotion",
+    "platforms": ["windows"]
+  },
+  "theme": {"base": [46, 36, 62], "line": [84, 66, 104], "light": [255, 157, 77], "trim": [255, 195, 122]},
+  "goal": {"label": "SHARDS", "target": 3, "points": [[0, 6.5], [-1.8, 8.3], [1.8, 8.3]]},
+  "conformance": {
+    "checks": ["all"],
+    "requires_file": {"windows": "{adapter_dir}/build/win64/Vespera.exe"}
+  }
+}

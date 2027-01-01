@@ -10,7 +10,7 @@ Relay separates its testing environments into **Windows** and **Linux** so cross
 | **Systematic Portal Verification** | `tests/test_portal_verification_unit.py` + `tests/verify_portals_live.py` | Active (unit + live `Xvfb`) | Active (unit) | Uploads `linux-portal-verification` (`portal_verification_sheet.png` + `verification_report.json`) |
 | **Godot 4.8** | `Sol` (`sun/`) | Active (`Xvfb` + Mesa `llvmpipe`) | Active (Windows binary) | Runs on both OSes |
 | **Panda3D 1.10** | `Lune` (`moon.py`) | Active (offscreen GL) | Active (offscreen GL) | Runs on both OSes |
-| **Unity** | `Vespera` (`adapters/unity/`) | Ready (Linux runner) | Ready (Windows runner) | Auto-activates when `adapters/unity/` + `UNITY_LICENSE` exist |
+| **Unity 6000.7** | `Vespera` (`adapters/unity/`) | Its C# without Unity | Its C# without Unity | Built, not run in Unity yet. The player is built and checked locally, on Windows |
 | **Every adapter with a manifest** | `tools/check_adapters.py` | Active (template, mock, Node.js test adapter, `Sol`, `Lune`) | Active (template, mock, Node.js test adapter) | Found by manifest; the reference worlds are left out on Windows CI, which has no OpenGL |
 | **Win32 / DXGI / D3D12** | `tests/windows/` | Excluded (Windows-only) | Active (`windows-only-engines`) | Runs only on Windows |
 | **Moddable PC Game / Windows-Only Engines** | Phase 5 (`adapters/windows_game/`) | Excluded (Windows-only) | Ready (`windows-only-engines`) | Runs only on Windows |
@@ -72,10 +72,15 @@ Or run the underlying PowerShell scripts directly:
 
 ---
 
-## Enabling Unity on Both Windows and Linux CI (Phase 4)
+## Unity
 
-Both `.github/workflows/test-linux.yml` and `.github/workflows/test-windows.yml` include a dedicated Unity test job that automatically activates once:
-1. The Unity adapter project exists at `adapters/unity/ProjectSettings/ProjectVersion.txt`, and
-2. Repository secrets `UNITY_LICENSE` (or `UNITY_EMAIL`, `UNITY_PASSWORD`, and `UNITY_SERIAL`) are configured in GitHub Settings → Secrets and variables → Actions.
+CI has no Unity and needs none. `tools/check_adapters.py` skips the player ("runs on windows only" on Linux, "not built" on Windows), and `tests/test_phase4a_unity.py` runs the adapter's C# under plain .NET with a software renderer in Unity's place, on both systems. Its round trips with Sol and Lune run on Linux only.
 
-Until then, the Unity jobs report a clean skipped status so pushes and PRs stay green while you build Phases 1–3.
+The player is built and checked on a Windows PC with an Editor; see [`adapters/unity/README.md`](../adapters/unity/README.md):
+
+```powershell
+.\run-local-windows.bat -BuildUnity
+.\run-local-windows.bat -VerifyUnity
+```
+
+Both workflows still have an optional job for Unity's own test runner. It starts only if the repository has the secret `UNITY_LICENSE`. Do not add that secret yet: the project has no tests for that runner, so the job would fail.

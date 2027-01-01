@@ -1,0 +1,15 @@
+# The built player.
+/build/
+# What the Unity Editor makes if it opens this folder itself.
+/Library/
+/Temp/
+/Logs/
+/obj/
+/UserSettings/
+/*.csproj
+/*.sln
+/*.slnx
+/Packages/packages-lock.json
+/ProjectSettings/*
+!/ProjectSettings/ProjectVersion.txt
+/Assets/Relay/Generated.unity*

@@ -45,6 +45,14 @@
   .\run-local-windows.ps1 -VerifyPhase3
   Runs the Phase 3 verification runner: occlusion, exit clipping, walks and the 90-degree doorway
   (tools\verify_phase3_win32.py). Frame times are taken at 640x360 and 1920x1080 unless -Resolutions is given.
+.EXAMPLE
+  .\run-local-windows.ps1 -BuildUnity
+  Builds the Unity world Vespera with an installed Unity Editor (adapters\unity\build_win64.ps1). The Editor is
+  found by itself; -UnityEditor "D:\...\Unity.exe" or the environment variable UNITY_EDITOR names another one.
+.EXAMPLE
+  .\run-local-windows.ps1 -VerifyUnity
+  Checks the built Vespera: conformance, round trips with Sol and Lune, and frame times (tools\verify_unity_win32.py).
+  The reports go to %TEMP%\relay-unity unless -OutDir is given.
 #>
 param(
     [string]$GodotPath = "",
@@ -54,6 +62,9 @@ param(
     [switch]$BuildGdext,
     [switch]$VerifyPhase2B,
     [switch]$VerifyPhase3,
+    [switch]$BuildUnity,
+    [string]$UnityEditor = "",
+    [switch]$VerifyUnity,
     [string]$Resolutions = "640x360,1280x720,1920x1080",
     [ValidateSet("auto", "gpu", "cpu")]
     [string]$Compositor = "cpu",
@@ -219,6 +230,24 @@ if ($VerifyPhase3) {
     $VerifyResolutions = if ($PSBoundParameters.ContainsKey("Resolutions")) { $Resolutions } else { "640x360,1920x1080" }
     Write-Host "[windows-local] Running Phase 3 verification (resolutions=$VerifyResolutions, out=$VerifyOutDir)..." -ForegroundColor Green
     & $PythonExe (Join-Path $RootDir "tools\verify_phase3_win32.py") --godot $GodotExe --resolutions $VerifyResolutions --out-dir $VerifyOutDir
+    exit $LASTEXITCODE
+}
+
+if ($BuildUnity) {
+    Write-Host "[windows-local] Building the Unity world Vespera..." -ForegroundColor Green
+    & (Join-Path $RootDir "adapters\unity\build_win64.ps1") -UnityEditor $UnityEditor
+    # With -VerifyUnity too, go on to the checks.
+    if ($LASTEXITCODE -ne 0 -or -not $VerifyUnity) { exit $LASTEXITCODE }
+}
+
+if ($VerifyUnity) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
+    $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-unity" }
+    $VerifyResolutions = if ($PSBoundParameters.ContainsKey("Resolutions")) { $Resolutions } else { "640x360,1920x1080" }
+    Write-Host "[windows-local] Checking the Unity world Vespera (resolutions=$VerifyResolutions, out=$VerifyOutDir)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "tools\verify_unity_win32.py") --godot $GodotExe --resolutions $VerifyResolutions --out-dir $VerifyOutDir
     exit $LASTEXITCODE
 }
 

@@ -224,6 +224,16 @@ jobs:
       - name: Run Phase 4A adapter discovery tests
         run: python -m unittest tests/test_phase4a_discovery.py -v
 
+      # Its C# under plain .NET, with a software renderer instead of Unity. No Unity is needed or used.
+      - name: Run Phase 4A Unity adapter tests without Unity (round trips with Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
+            python -m unittest tests/test_phase4a_unity.py -v
+
       # Finds every adapter by its manifest and runs those for Linux. New adapters need no change here.
       - name: Require verified conformance of every Linux adapter [SW Mesa llvmpipe]
         env:
@@ -341,7 +351,7 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Unity Linux environment slot is ready. It will auto-run once adapters/unity/ exists and UNITY_LICENSE secret is configured."
+            echo "Skipped: this job starts only with the secret UNITY_LICENSE, and the project has no tests for Unity's own test runner yet. The Linux test job runs the adapter's C# without Unity."
           fi
 
       - name: Run Unity tests on Linux

@@ -526,7 +526,7 @@ It cannot test the GPU transport beyond a failed import, or a connection that th
 
 ## 13. Notes for left-handed D3D engines with their own main loop
 
-Unity is the next engine planned. Nothing here has been tried with it yet; these are the places where such an engine needs care.
+These are the places where such an engine needs care. [`adapters/unity/`](../adapters/unity/README.md) follows them, but has not run in Unity yet.
 
 - **Threads.** The socket, the simulation and the rendering usually live in three threads. Receive in one, hand the request to the main thread, and send the answer only after the render thread has submitted its work (section 9). One lock around every send.
 - **One frame per request.** The engine's main loop runs on its own. Block it until a request is there, or switch automatic rendering off and draw the camera yourself. V-sync and frame-rate limits must be off.

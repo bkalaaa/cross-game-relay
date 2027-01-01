@@ -220,26 +220,26 @@ Every new engine or game adapter (Unity, Unreal, moddable PC games, community ad
 {
   "id": "vespera",
   "title": "VESPERA   /   UNITY",
-  "platforms": ["windows", "linux"],
+  "platforms": ["windows"],
   "command": {
-    "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode"],
-    "linux": ["{adapter_dir}/build/linux/Vespera.x86_64", "-batchmode"]
+    "windows": ["{adapter_dir}/build/win64/Vespera.exe", "-batchmode", "-logFile", "-"]
   },
   "capabilities": {
-    "transports": ["gpu_win32_nt", "gpu_linux_dmabuf", "cpu_rgb8_tcp"],
-    "sync_kinds": ["d3d12_fence", "binary_semaphore_pair"],
+    "transports": ["cpu_rgb8_tcp"],
+    "sync_kinds": [],
     "depth_plane": true,
     "depth_formats": ["R32_SFLOAT"],
     "oblique_clip": ["matrix"],
-    "origin": "top_left",
+    "origin": "bottom_left",
     "colorspace": "srgb_encoded_unorm",
     "control_mode": "host_locomotion",
-    "platforms": ["windows", "linux"]
+    "platforms": ["windows"]
   }
 }
 ```
 
 - **Required top-level fields:** `id` (unique string matching `hello.adapter_id`), `title` (HUD display string), `platforms` (at least one of `["windows", "linux"]`; unknown names are ignored), `command` (map containing command arrays for every OS listed in `platforms`; MUST NOT pass auth tokens in `argv` for `v0.2+`), and `capabilities` (composable trait object whose `platforms` MUST match top-level `platforms`).
+- **The Unity adapter *(ADR-028)*:** `adapters/unity/Assets/Relay/Core` MUST NOT use `UnityEngine`: `tests/test_phase4a_unity.py` runs it without Unity on both CI systems. A change to a colour, matrix or depth formula in a shader MUST also be made in `tests/unity_headless/SoftwareRenderer.cs`. Results of that renderer MUST NOT be reported as results of Unity. The player MUST check colours and depth with `SelfTest` before it connects, and `AsyncGPUReadback` MUST be given the `GraphicsFormat` of the target, never a `TextureFormat`. `-VerifyUnity` MUST refuse a player whose `build/build.json` does not match the sources.
 - **Optional `conformance` field *(ADR-025)*:** `checks`, `platforms` (where CI can run it), `requires_file` (per platform; while it is missing the adapter counts as not built) and `requires_program` (must be on the `PATH`). Read by `tools/check_adapters.py` only, never at run time.
 - **Discovery *(ADR-025)*:** A graph names a world by `adapter_id` (default `world_id`). The manifest is looked up in `adapters/*/adapter.json` next to the graph file, then in the host's folder, then in an `adapters.json` of either. `manifest_path` overrides that. Two drop-in adapters with one `id` in the same place MUST be refused. `{name}` placeholders other than `{python}`, `{adapter_dir}` and `{root}` come from `--var`.
 - **Optional GPU launch fields:** `gpu_args` (per-platform map of extra CLI args inserted before `"--"` when present, else appended, for `v0.2+` sessions with `--transport gpu|auto`) and `gpu_requires_file` (per-platform map of prerequisite file paths, relative to repo root or using `{root}`/`{adapter_dir}`; when missing on disk, `gpu_args` are skipped cleanly). Both can use the placeholders of `command`. Allows adapters to select GPU rendering backends without host-side engine branches (`INV-02`).

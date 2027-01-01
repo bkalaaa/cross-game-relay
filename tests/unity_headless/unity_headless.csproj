@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Unity adapter's engine-independent C# with a small software renderer instead of Unity. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- The version of the installed SDK, so that nothing has to be downloaded. -->
+    <TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <RootNamespace>Relay</RootNamespace>
+    <AssemblyName>unity_headless</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <UseAppHost>false</UseAppHost>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="../../adapters/unity/Assets/Relay/Core/*.cs" />
+  </ItemGroup>
+</Project>

@@ -96,6 +96,17 @@ python relay.py --config configs/pair_sol_lune.json
 
 A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` is Lune, and a new game has the `id` from its `adapter.json`. Relay finds them in `adapters/<name>/` next to the graph file or in this repository, so a new game needs a folder there and no other change. If its command has a placeholder such as `{game}`, give the value with `--var game=PATH`. [`docs/protocol-v1.0.md`](docs/protocol-v1.0.md) describes everything that an adapter sends and receives.
 
+### A Unity world (optional, Windows)
+
+`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor and has **not been run in Unity yet**:
+
+```powershell
+.\run-local-windows.bat -BuildUnity
+.\run-local-windows.bat -VerifyUnity
+```
+
+After that, `--config configs/pair_sol_vespera.json` and `configs/pair_lune_vespera.json` join it to Sol and to Lune. [`adapters/unity/README.md`](adapters/unity/README.md) has the details.
+
 ### A doorway in a side wall (optional)
 
 ```bash
