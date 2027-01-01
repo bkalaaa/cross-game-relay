@@ -60,6 +60,7 @@ _CHECK_NAMES = (
     "heartbeat",
     "axis_markers",
     "skip_render",
+    "render_on_request",
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
@@ -101,6 +102,8 @@ CLIP_MIN_HUE = 25
 # reject a plane that lies about 2 cm too far beyond the doorway or, for a wall without back faces, about
 # 12 cm too far behind it. Smaller errors pass.
 CLIP_BEHIND_WALL_Z, CLIP_BEFORE_WALL_Z = -0.87, -0.73
+
+RENDER_CHECK_IDLE_S = 0.25  # long enough for a free-running engine to draw several frames
 
 # A per-frame leak grows in every window. Everything else has a window that does not: a one-off
 # allocation (cache, pool) shows up in only one, and a garbage-collected heap (JVM, .NET, Unity) stops
@@ -213,6 +216,7 @@ def _request_frame(
     skip_render: bool = False,
     request_depth: bool = False,
     clip_plane: list[float] | None = None,
+    telemetry: bool = False,
     timeout_s: float = 10.0,
 ) -> tuple[dict[str, Any], list[bytes]]:
     channel.send_frame(
@@ -223,6 +227,7 @@ def _request_frame(
             "dt_s": dt_s,
             "active": active,
             "skip_render": skip_render,
+            **({"telemetry": True} if telemetry else {}),
             "camera": {
                 "x": x,
                 "y": y,
@@ -944,10 +949,35 @@ def _run_first_process(
         except Exception as exc:
             results["skip_render"] = {"passed": False, "detail": str(exc)}
 
-        # Check 6: memory_growth (rendered and skipped frames, over the adapter's process tree)
+        # Check 6: render_on_request (ADR-022). Only an adapter that reports its engine's own frame count
+        # can be checked. CPU use would not do: some engines have to poll for requests.
+        frame_id = 4
+        try:
+            drawn: list[Any] = []
+            for skip in (False, True, False, False):
+                frame_id += 1
+                msg, _ = _request_frame(
+                    channel, frame_id, sim_time_s=frame_id / 60.0, skip_render=skip, telemetry=True
+                )
+                if not skip:
+                    drawn.append((msg.get("telemetry") or {}).get("frames_drawn"))
+                time.sleep(RENDER_CHECK_IDLE_S)
+            if all(n is None for n in drawn):
+                detail = "not checked: the adapter does not report telemetry.frames_drawn"
+            elif drawn != [drawn[0], drawn[0] + 1, drawn[0] + 2]:
+                raise AssertionError(
+                    f"the engine draws frames nobody requested: telemetry.frames_drawn went {drawn} over "
+                    "3 rendered requests with a skipped one and pauses between them (expected +1 each)"
+                )
+            else:
+                detail = "one engine frame per rendered request, none for skipped ones or in pauses"
+            results["render_on_request"] = {"passed": True, "detail": detail}
+        except Exception as exc:
+            results["render_on_request"] = {"passed": False, "detail": str(exc)}
+
+        # Check 7: memory_growth (rendered and skipped frames, over the adapter's process tree)
         try:
             assert proc is not None
-            frame_id = 4
 
             def _private_mb_after(frames: int) -> float:
                 nonlocal frame_id
@@ -987,7 +1017,7 @@ def _run_first_process(
         except Exception as exc:
             results["memory_growth"] = {"passed": False, "detail": str(exc)}
 
-        # Check 7: clean_shutdown
+        # Check 8: clean_shutdown
         try:
             channel.send_frame(
                 {"type": "shutdown", "reason": "conformance_complete"},

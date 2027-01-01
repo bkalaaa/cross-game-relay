@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -441,6 +442,31 @@ class LiveWorldOcclusionTests(_SilhouetteMixin):
                     self.assertAlmostEqual(depth.max(), 200.0, places=3)
             self.assertNotIn("rejected", err.getvalue())
             self.assertNotIn("not checked", err.getvalue())
+
+    def test_depth_pass_is_warmed_up_before_the_first_request(self) -> None:
+        """Also if hello_ack comes after the startup frame, when the render loop is already off (ADR-022)."""
+        adapters = json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8"))
+        negotiate = session_module.negotiate_hello
+
+        def slow(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.7)
+            return negotiate(*args, **kwargs)
+
+        # Engine frames before the first answer: the startup frame, then the warm-up if depth is on.
+        for request_depth, before in ((True, 2), (False, 1)):
+            with (
+                self.subTest(request_depth=request_depth),
+                mock.patch.object(session_module, "negotiate_hello", slow),
+                running(
+                    adapters, _find_godot(), width=160, height=90, request_depth=request_depth, telemetry=True
+                ) as (session, _, _),
+            ):
+                time.sleep(1.0)
+                drawn = []
+                for i in range(3):
+                    session.frame(session.new_player("moon", z=3.0), i / 60)
+                    drawn.append(session.last_metrics["adapter_telemetry"]["sun"]["frames_drawn"])
+                self.assertEqual(drawn, [before + 1, before + 2, before + 3])
 
     def test_depth_conformance_of_both_worlds(self) -> None:
         for manifest in json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8")):

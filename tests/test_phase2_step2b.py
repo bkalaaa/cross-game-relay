@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import ctypes
+import io
 import json
 import os
 import re
@@ -29,7 +31,17 @@ from relay.transport.d3d12_ring import DEVICE_REMOVED_FENCE_VALUE, D3D12SharedRi
 from relay.transport.framing import FrameChannel, encode_frame
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
-from tests.verifier_stubs import StubVerifySession, fake_process_metrics, grows_by, load_root_cli
+from tests.verifier_stubs import (
+    StubPresenter,
+    StubVerifySession,
+    assert_runner_guards_the_console,
+    fake_process_metrics,
+    follows,
+    grows_by,
+    load_root_cli,
+    stub_label,
+    stub_play,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -209,7 +221,7 @@ class GdextStaticContractTests(unittest.TestCase):
         for token in (
             "SubViewport.new()",
             "scene_viewport.size = Vector2i(target_width, target_height)",
-            "SubViewport.UPDATE_ALWAYS",
+            "SubViewport.UPDATE_ONCE",
             "scene_viewport.add_child(camera)",
             "root.disable_3d = true",
             "preview.texture = scene_viewport.get_texture()",
@@ -218,7 +230,7 @@ class GdextStaticContractTests(unittest.TestCase):
             "scene_viewport.get_texture().get_image()",
         ):
             self.assertIn(token, gd, f"Missing SubViewport contract token: {token!r}")
-        for token in ("root.get_texture()", "window_set_size", "root.size ="):
+        for token in ("root.get_texture()", "window_set_size", "root.size =", "UPDATE_ALWAYS"):
             self.assertNotIn(token, gd)
         # The source state the copy relies on is documented for both D3D12 barrier models.
         design = (ROOT / "docs" / "SYSTEM_DESIGN_AGENTS.md").read_text(encoding="utf-8")
@@ -569,6 +581,58 @@ class _OverrunningFenceRing(_FakeFenceRing):
         return self.completed
 
 
+class _CoarseMonotonicClock:
+    """The ``time`` module of Windows before Python 3.13: monotonic() ticks in 15.6 ms steps."""
+
+    TICK_S = 0.015625
+
+    def __init__(self, start: float) -> None:
+        self.now = start
+
+    def perf_counter(self) -> float:
+        self.now += 2e-6
+        return self.now
+
+    def monotonic(self) -> float:
+        return int(self.perf_counter() / self.TICK_S) * self.TICK_S
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds + 0.0005 if seconds else 2e-5
+
+
+class ProducerFenceClockTests(unittest.TestCase):
+    BUDGET_S = 0.5
+
+    def _await(self, start: float, fence: Any) -> tuple[str, float]:
+        """The real session and ring polls; ``fence(elapsed)`` is the fence's value."""
+        clock = _CoarseMonotonicClock(start)
+        ring = _FakeFenceRing()
+        ring.fence_completed_value = lambda: fence(clock.now - start)
+        host = SimpleNamespace(_gpu_surfaces={0: {"d3d_ring": ring}}, _producer_gone=lambda _side: False)
+        with (
+            mock.patch("relay.session.session.time", clock),
+            mock.patch("relay.transport.d3d12_ring.time", clock),
+        ):
+            why = Session._await_producer_fence(host, 0, 1, clock.monotonic() + self.BUDGET_S)
+        return why, clock.now - start
+
+    def test_a_coarse_monotonic_clock_does_not_seal_a_late_but_healthy_peer(self) -> None:
+        for i in range(50):  # every position within a clock tick
+            start = 100.0 + i * _CoarseMonotonicClock.TICK_S / 50
+            with self.subTest(start=start):
+                why, elapsed = self._await(start, lambda t: int(t >= 0.12))
+                self.assertEqual(why, "")
+                self.assertAlmostEqual(elapsed, 0.12, delta=0.005)
+
+                why, elapsed = self._await(start, lambda _t: 0)
+                self.assertEqual(why, "timeout")
+                self.assertAlmostEqual(elapsed, self.BUDGET_S, delta=0.02)
+
+                why, elapsed = self._await(start, lambda t: DEVICE_REMOVED_FENCE_VALUE if t >= 0.12 else 0)
+                self.assertIn("GPU device removed?", why)
+                self.assertLess(elapsed, 0.13)
+
+
 class FrameWatchdogSemanticsTests(_PeerHarness):
     """A peer is sealed for what it did not deliver, never because the host was late to look."""
 
@@ -890,6 +954,7 @@ class VerifierGateHonestyTests(unittest.TestCase):
         raise_at_frame: int | None = None,
         frames_before_death: int = 0,
         session_hook: Any = None,
+        knobs: dict[str, Any] | None = None,
         **process_metrics: Any,
     ) -> dict[str, dict[str, Any]]:
         from tools import verify_phase2_step2b_win32 as verify_mod
@@ -908,6 +973,8 @@ class VerifierGateHonestyTests(unittest.TestCase):
         _Sess.raise_at_frame = raise_at_frame
         _Sess.checks_per_frame = checks_per_frame
         _Sess.frames_before_death = frames_before_death
+        for knob, value in (knobs or {}).items():
+            setattr(_Sess, knob, value)
         self.stub = _Sess
         relay_mod = SimpleNamespace(
             Session=_Sess,
@@ -916,6 +983,9 @@ class VerifierGateHonestyTests(unittest.TestCase):
             BENCH_COLUMNS=self.cli.BENCH_COLUMNS,
             run_barcode_sweep=self.cli.run_barcode_sweep,
             check=lambda sess, out_dir: [sess.frame(Player(), 0.0) for _ in range(8)],
+            play=stub_play,
+            open_presenter=StubPresenter.open,
+            label_font=lambda _size: stub_label,
         )
         args = SimpleNamespace(
             godot="godot",
@@ -940,6 +1010,13 @@ class VerifierGateHonestyTests(unittest.TestCase):
                     relay_mod, args, 640, 360, out, "software"
                 ),
                 "handle_soak": lambda: verify_mod._run_gate_handle_soak(
+                    relay_mod, args, 640, 360, out
+                ),
+                "present": lambda: verify_mod._run_gate_present(relay_mod, args, 640, 360, out),
+                "present_barcode": lambda: verify_mod._run_gate_present_barcode(
+                    relay_mod, args, 640, 360, out
+                ),
+                "present_kill": lambda: verify_mod._run_gate_present_kill(
                     relay_mod, args, 640, 360, out
                 ),
                 "playable": lambda: verify_mod._run_gate_playable(relay_mod, args, 640, 360, out),
@@ -1109,21 +1186,23 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertIn("INVALID: moon process had exited (pid 4200)", soak["summary"])
 
     def test_benchmark_compares_like_for_like_with_the_cpu_transport(self) -> None:
-        sessions: list[tuple[str, str, bool]] = []
+        sessions: list[tuple[str, str, bool, bool]] = []
 
         def _record(sess: Any, kwargs: dict[str, Any]) -> None:
-            if kwargs.get("telemetry"):
+            if "bench" in Path(kwargs["out_dir"]).parts:
                 forced = os.environ.get("RELAY_FORCE_CPU") == "1"
-                sessions.append((f"{sess.width}x{sess.height}", kwargs["transport"], forced))
+                presented = kwargs.get("presenter") is not None
+                sessions.append((f"{sess.width}x{sess.height}", kwargs["transport"], presented, forced))
 
         bench = self._run_all_gates(session_hook=_record)["benchmark"]
         self.assertTrue(bench["passed"], bench)
         # Adapters are forced to the CPU only for the reference, on every resolution.
         self.assertEqual(
-            sessions[1:],  # the soak is the only other gate with telemetry
+            sessions,
             [
-                (res, transport, transport == "cpu")
+                (res, transport, presented, transport == "cpu")
                 for res in ("640x360", "1920x1080")
+                for presented in (True, False)
                 for transport in ("gpu", "cpu")
             ],
         )
@@ -1131,17 +1210,24 @@ class VerifierGateHonestyTests(unittest.TestCase):
         for res, m in per_res.items():
             self.assertEqual((m["gpu"]["frames"], m["cpu"]["frames"]), (6, 3))
             self.assertAlmostEqual(m["speedup_vs_cpu"], m["cpu"]["e2e_p50_ms"] / m["gpu"]["e2e_p50_ms"])
+            for run in ("gpu", "cpu"):
+                self.assertEqual(m[run]["ends_at"], "presented")
+                self.assertEqual(m[f"{run}_composited"]["ends_at"], "composited")
+                self.assertEqual(m[f"{run}_composited"]["frames"], m[run]["frames"])
             for transport in ("gpu", "cpu"):
                 self.assertLessEqual(
                     m[transport]["e2e_p50_ms"], m[transport]["e2e_p95_ms"], (res, transport)
                 )
                 self.assertLessEqual(m[transport]["e2e_p95_ms"], m[transport]["e2e_p99_ms"])
         # The Phase 1 and Step 2A baselines exist at 640x360 only.
-        self.assertIn("speedup_vs_phase1", per_res["640x360"])
+        # Phase 1 included the display and Step 2A did not: each is compared with its equivalent.
+        base = per_res["640x360"]
+        self.assertAlmostEqual(base["speedup_vs_phase1"], 38.707 / base["gpu"]["e2e_p50_ms"])
+        self.assertAlmostEqual(base["speedup_vs_step2a"], 6.436 / base["gpu_composited"]["e2e_p50_ms"])
         self.assertNotIn("speedup_vs_phase1", per_res["1920x1080"])
         self.assertNotIn("speedup_vs_step2a", per_res["1920x1080"])
         self.assertEqual(bench["summary"].count("vs Phase 1"), 1)
-        self.assertEqual(bench["summary"].count("vs CPU transport"), 2)
+        self.assertEqual(bench["summary"].count("vs CPU transport"), 4)
 
     def test_benchmark_keeps_other_results_when_one_run_fails(self) -> None:
         from tools import verify_phase2_step2b_win32 as verify_mod
@@ -1149,7 +1235,8 @@ class VerifierGateHonestyTests(unittest.TestCase):
         for failing in (("1920x1080", "gpu"), ("640x360", "cpu")):
 
             def _break(sess: Any, kwargs: dict[str, Any], failing: Any = failing) -> None:
-                if (f"{sess.width}x{sess.height}", kwargs["transport"]) == failing and kwargs.get("telemetry"):
+                run = (f"{sess.width}x{sess.height}", kwargs["transport"])
+                if run == failing and kwargs.get("presenter") and "bench" in Path(kwargs["out_dir"]).parts:
                     sess.launch = mock.Mock(side_effect=RuntimeError("device lost"))
 
             bench = self._run_all_gates(session_hook=_break)["benchmark"]
@@ -1162,9 +1249,11 @@ class VerifierGateHonestyTests(unittest.TestCase):
             self.assertEqual(measured, expected)
             self.assertNotIn("speedup_vs_cpu", bench["metrics"]["resolutions"][failing[0]])
             text = verify_mod._render_markdown_report(
-                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": [bench]}
+                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": [bench],
+                 "git": {"commit": "abc123", "dirty": False}}
             )
-            self.assertIn(f"| {failing[0]} | {failing[1]} | no result |", text)
+            self.assertIn(f"| {failing[0]} | {failing[1]} | presented | no result |", text)
+            self.assertNotIn("| composited | no result |", text)
 
     def test_parity_covers_both_sides_of_a_crossing(self) -> None:
         from tools._verify_common import parity_poses
@@ -1249,15 +1338,97 @@ class VerifierGateHonestyTests(unittest.TestCase):
             if len(open_window) == 3:
                 raise AssertionError("wrong scores")
 
-        relay_mod = SimpleNamespace(Session=StubVerifySession, Player=Player, check=_check)
+        relay_mod = SimpleNamespace(
+            Session=StubVerifySession, Player=Player, check=_check, play=stub_play,
+            open_presenter=StubPresenter.open,
+        )
         args = SimpleNamespace(godot="godot", watchdog_timeout_ms=100.0)
         with mock.patch.dict(os.environ, {"SDL_VIDEODRIVER": "dummy"}), tempfile.TemporaryDirectory() as tmp:
-            verify_mod._run_gate_playable(relay_mod, args, 64, 36, Path(tmp))
+            gate = verify_mod._run_gate_playable(relay_mod, args, 64, 36, Path(tmp))
+            self.assertTrue(gate["passed"], gate)
+            self.assertIn("presented play: 120 frames, readbacks=0", gate["summary"])
+            self.assertTrue(StubPresenter.opened[-1].closed)
             self.assertEqual(open_window, [True, True])
             self.assertFalse(pg.display.get_init())
             with self.assertRaisesRegex(AssertionError, "wrong scores"):
                 verify_mod._run_gate_playable(relay_mod, args, 64, 36, Path(tmp))
             self.assertFalse(pg.display.get_init())
+
+    def test_presented_gates_fail_on_a_readback_a_missing_frame_or_a_wrong_picture(self) -> None:
+        presented = {"handle_soak", "present", "present_barcode", "present_kill", "playable", "benchmark"}
+        for knobs, failing, reason in (
+            ({"readbacks_per_present": 1}, presented, "CPU readbacks in presented frames"),
+            ({"window_error": 3}, {"present", "present_kill"}, "differs from the surface output by up to"),
+            ({"drop_present_at": 52}, presented - {"present_barcode"}, "presented "),
+            # The barcode sweep ends before frame 52; the soak and the benchmark are still warming up.
+            ({"drop_present_at": 14}, {"present_barcode"}, "presented 5 of 6 frames"),
+        ):
+            with self.subTest(**knobs):
+                results = self._run_all_gates(knobs=knobs)
+                failed = {gid for gid, r in results.items() if not r["passed"]}
+                if knobs.get("drop_present_at") == 14:
+                    failed &= {"present_barcode"}
+                self.assertEqual(failed, failing)
+                for gid in failing:
+                    self.assertIn(reason, results[gid]["summary"])
+
+    def test_presented_barcode_gate_needs_one_good_result_per_peer_and_frame(self) -> None:
+        for fault, reason in (
+            ("tearing", "1 tearing"), ("stale", "1 stale"), ("missed", "1 missed"),
+            ("absent", "1 of 12 checks without any result"), ("twice", "twice"),
+            ("wrong_source", "1 wrong source"),
+        ):
+            with self.subTest(fault=fault):
+                results = self._run_all_gates(knobs={"barcode_fault": fault})
+                self.assertEqual([g for g, r in results.items() if not r["passed"]], ["present_barcode"])
+                self.assertIn(reason, results["present_barcode"]["summary"])
+                self.assertIn("FAILED", results["present_barcode"]["summary"])
+
+    def test_benchmark_fails_and_says_so_when_vsync_may_cap_it(self) -> None:
+        from tools._verify_common import benchmark_markdown
+
+        for interval, reason, cell in (
+            (1, "CAPPED by vsync", "| 1 (capped) |"), (None, "may be capped", "| unknown (may be capped) |"),
+        ):
+            with self.subTest(interval=interval), mock.patch.object(StubPresenter, "swap_interval", interval):
+                gate = self._run_all_gates()["benchmark"]
+                self.assertFalse(gate["passed"], gate)
+                self.assertIn(reason, gate["summary"])
+                self.assertIn(cell, "\n".join(benchmark_markdown([gate])))
+        text = "\n".join(benchmark_markdown([self._run_all_gates()["benchmark"]]))
+        self.assertIn("| presented | 0 | 6 |", text)
+        self.assertNotIn("capped) |", text)
+
+    def test_presented_gates_fail_without_a_gpu_window(self) -> None:
+        from relay.compositor.present import PresentError
+
+        with mock.patch.object(StubPresenter, "open", side_effect=PresentError("no OpenGL 3.3 window")):
+            results = self._run_all_gates()
+        for gid in ("handle_soak", "present", "present_barcode", "present_kill", "playable", "benchmark"):
+            self.assertFalse(results[gid]["passed"], gid)
+            self.assertIn("no OpenGL 3.3 window", results[gid]["summary"])
+
+    def test_git_state_names_the_commit_and_uncommitted_changes(self) -> None:
+        from tools._verify_common import git_label, git_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(git_label(git_state(Path(tmp))), "unknown (tree state unknown)")
+
+            def _git(*args: str) -> str:
+                user = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+                cmd = ["git", *user, "-c", "commit.gpgsign=false", *args]
+                return subprocess.run(cmd, cwd=tmp, check=True, capture_output=True, text=True).stdout
+
+            _git("init", "-q")
+            tracked = Path(tmp) / "a.txt"
+            tracked.write_text("1")
+            _git("add", "a.txt")
+            _git("commit", "-q", "-m", "x")
+            commit = _git("rev-parse", "HEAD").strip()
+            (Path(tmp) / "untracked.txt").write_text("1")
+            self.assertEqual(git_state(Path(tmp)), {"commit": commit, "dirty": False})
+            tracked.write_text("2")
+            self.assertEqual(git_state(Path(tmp)), {"commit": commit, "dirty": True})
 
     def test_kill_gate_fails_on_a_stale_frame_after_the_kill(self) -> None:
         def _stale(sess: Any, _kwargs: dict[str, Any]) -> None:
@@ -1273,16 +1444,22 @@ class VerifierGateHonestyTests(unittest.TestCase):
 
         gates = list(self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0).values())
         text = verify_mod._render_markdown_report(
-            {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates}
+            {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates,
+             "git": {"commit": "abc123", "dirty": False}}
         )
+        self.assertIn("- **Commit:** `abc123 (clean tree)`", text)
         self.assertIn("### Resource growth: 4-frame handle, memory and VRAM leak soak", text)
         self.assertIn(
             "| sun | 3100 | +0 (120->120) | +0.0 MB (200.0->200.0) | +0.0 MB (50.0->50.0) |", text
         )
         self.assertIn("| moon | 3200 | +0 (120->120) | +0.0 MB (200.0->200.0) | not measured |", text)
-        self.assertIn("| 4 | 200.0 / 50.0 | 200.0 / 50.0 | 200.0 / - |", text)
+        self.assertIn("| 4 | 120 / 200.0 / 50.0 | 120 / 200.0 / 50.0 | 120 / 200.0 / - |", text)
         for res in ("640x360", "1920x1080"):
-            self.assertRegex(text, rf"\| {res} \| gpu \| 6 \|.*x \|\n\| {res} \| cpu \| 3 \|")
+            for ends_at in (r"presented \| 0", r"composited \| -"):
+                self.assertRegex(
+                    text,
+                    rf"\| {res} \| gpu \| {ends_at} \| 6 \|.*x \|\n\| {res} \| cpu \| {ends_at} \| 3 \|",
+                )
 
     def test_soak_and_benchmark_report_frame_times(self) -> None:
         results = self._run_all_gates()
@@ -1290,8 +1467,11 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertRegex(results["handle_soak"]["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
         per_res = results["benchmark"]["metrics"]["resolutions"]
         for m in per_res.values():
-            self.assertEqual({t: ft["frames"] for t, ft in m["frame_timings"].items()}, {"gpu": 6, "cpu": 3})
-        self.assertEqual(results["benchmark"]["summary"].count("frames>100ms="), 4)
+            self.assertEqual(
+                {t: ft["frames"] for t, ft in m["frame_timings"].items()},
+                {"gpu": 6, "cpu": 3, "gpu_composited": 6, "cpu_composited": 3},
+            )
+        self.assertEqual(results["benchmark"]["summary"].count("frames>100ms="), 8)
 
     def test_session_crash_keeps_what_was_measured_so_far(self) -> None:
         results = self._run_all_gates(raise_at_frame=53)  # third measured frame
@@ -1302,13 +1482,16 @@ class VerifierGateHonestyTests(unittest.TestCase):
         self.assertEqual(soak["frame_timing"]["frames"], 2)
         self.assertEqual([r["frame"] for r in soak["resources"]["samples"]], [0, 1, 2])
         for m in results["benchmark"]["metrics"]["resolutions"].values():
-            self.assertEqual({t: ft["frames"] for t, ft in m["frame_timings"].items()}, {"gpu": 2, "cpu": 2})
+            self.assertEqual({ft["frames"] for ft in m["frame_timings"].values()}, {2})
+            self.assertEqual(len(m["frame_timings"]), 4)
 
     def test_markdown_report_names_the_slowest_frames(self) -> None:
         from tools import verify_phase2_step2b_win32 as verify_mod
 
-        soak_and_bench = [r"4-frame handle, memory.*"] + [
-            f"benchmark {res} {t}" for res in ("640x360", "1920x1080") for t in ("gpu", "cpu")
+        soak_and_bench = [r"4-frame handle, memory.*", r"6-frame dual-GPU barcode sweep in a presented.*"] + [
+            f"benchmark {res} {t}"
+            for res in ("640x360", "1920x1080")
+            for t in ("gpu", "cpu", "gpu composited", "cpu composited")
         ]
         for raise_at_frame, titles in (
             (None, soak_and_bench),
@@ -1316,7 +1499,8 @@ class VerifierGateHonestyTests(unittest.TestCase):
         ):
             gates = list(self._run_all_gates(raise_at_frame=raise_at_frame).values())
             text = verify_mod._render_markdown_report(
-                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates}
+                {"provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates,
+             "git": {"commit": "abc123", "dirty": False}}
             )
             self.assertEqual(text.count("### Slowest frames: "), len(titles), text)
             for title in titles:
@@ -1328,19 +1512,28 @@ class VerifierGateHonestyTests(unittest.TestCase):
         timings = FrameTimings()
         last_metrics = {
             "frame_id": 4559,
+            "release_wait_ms": 1.4,
             "dispatch_ms": 0.1,
             "host_wait_first_ms": 1.0,
             "host_wait_second_ms": 899.0,
             "straggler_id": "moon",
             "fence_wait_ms": {"moon": 0.5},
             "adapter_telemetry": {"sun": {"render_ms": 0.9}, "moon": {"render_ms": 898.0}},
+            "composite_ms": 0.2,
+            "readback_ms": 0.3,
+            "surf_ms": 0.1,
+            "scale_ms": 0.4,
+            "present_ms": 0.5,
+            "gpu_wait_ms": 2.0,
         }
-        timings.add(SimpleNamespace(last_metrics=last_metrics), 900.0)
+        timings.add(SimpleNamespace(last_metrics=last_metrics), 910.0)
         lines = slowest_frames_markdown(
             [{"id": "x", "name": "Soak", "metrics": {"frame_timing": timings.metrics()}}]
         )
         self.assertIn(
-            "| 4559 | 900.0 | moon | 1.0 / 899.0 | moon=0.5 | sun=0.9, moon=898.0 |", lines
+            "| 4559 | 910.0 | moon | 1.0 / 899.0 | moon=0.5 | sun=0.9, moon=898.0 "
+            "| 1.4 | 0.1 | 0.2 | 0.4 | 0.4 | 0.5 / 2.0 | 5.0 |",  # 5.0 ms are in no reported stage
+            lines,
         )
 
     def test_frame_timings_name_the_slowest_frames_and_straggler(self) -> None:
@@ -1370,12 +1563,20 @@ class VerifierGateHonestyTests(unittest.TestCase):
             {
                 "frame_id": 6,
                 "e2e_ms": 900.0,
+                "release_wait_ms": None,
                 "dispatch_ms": 0.1,
                 "host_wait_first_ms": 1.0,
                 "host_wait_second_ms": 899.0,
                 "straggler_id": "moon",
                 "fence_wait_ms": {"moon": 0.5},
                 "render_ms": {"moon": 898.0},
+                # These metrics have no host stages: reported as missing, not as 0.
+                **dict.fromkeys(
+                    (
+                        "composite_ms", "readback_ms", "surf_ms", "scale_ms", "present_ms",
+                        "gpu_wait_ms", "rest_ms",
+                    )
+                ),
             },
         )
         self.assertEqual(timings.summary(), "max=900.0 ms, frames>100ms=3")
@@ -1389,6 +1590,243 @@ class VerifierGateHonestyTests(unittest.TestCase):
         barcode = self._run_all_gates(checks_per_frame=1)["barcode"]
         self.assertFalse(barcode["passed"], barcode)
         self.assertIn("checked=6/12", barcode["summary"])
+
+
+# Host handles after every 1,000 frames of the Step 2A soak on the RTX 3060 Ti, commit 04e5a01.
+ARCHIVED_HOST_HANDLES = [717, 717, 717, 714, 714, 714, 714, 735, 734, 734, 734]
+ARCHIVED_SUN_HANDLES = [523] * 9 + [517, 519]
+ARCHIVED_MOON_HANDLES = [2694] * 5 + [2682] * 4 + [2680] * 2
+
+
+class SoakConfirmationTests(unittest.TestCase):
+    """A second block of frames tells one settled handle step from a leak (ADR-018)."""
+
+    def _soak(
+        self,
+        host: list[int],
+        *,
+        sun: list[int] | None = None,
+        moon: list[int] | None = None,
+        frames: int = 10,
+        knobs: dict[str, Any] | None = None,
+        **process_metrics: Any,
+    ) -> dict[str, Any]:
+        from tools import _verify_common as common
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        series = {os.getpid(): host, 3100: sun, 3200: moon}
+        reads = {pid: follows(values) for pid, values in series.items() if values}
+        presenter = StubPresenter()
+        session = type("_Sess", (StubVerifySession,), dict(knobs or {}))(presenter=presenter)
+        with fake_process_metrics(
+            verify_mod,
+            handle_count=lambda pid: reads[pid]() if pid in reads else 120,
+            **process_metrics,
+        ):
+            return common.run_gate(
+                {"id": "handle_soak", "name": "Soak"},
+                lambda: common.run_soak(session, Player, spec_id="handle_soak", name="Soak", frames=frames),
+            )
+
+    def _assert(self, soak: dict[str, Any], *, passed: bool, frames: int) -> None:
+        self.assertEqual(soak["passed"], passed, soak["summary"])
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], frames)
+
+    def test_archived_step_passes_only_after_a_flat_second_block(self) -> None:
+        settled = ARCHIVED_HOST_HANDLES + [734] * 10
+        soak = self._soak(
+            settled,
+            sun=ARCHIVED_SUN_HANDLES + [519] * 10,
+            moon=ARCHIVED_MOON_HANDLES + [2680] * 10,
+            frames=10000,
+        )
+        self._assert(soak, passed=True, frames=20000)
+        self.assertEqual(soak["metrics"]["presented_frames"], 20000)
+        self.assertIn("host: handles +17 (717->734), peak +18", soak["summary"])
+        self.assertIn(
+            "host: one step of +21 handles between frames 6000 and 7000, flat over the next 10000 frames "
+            "(at most +0)",
+            soak["summary"],
+        )
+        # The falling counts of the adapters are no growth.
+        self.assertEqual(soak["summary"].count("step of"), 1)
+
+        # The archived run alone, without that block, is a failure.
+        from tools import _verify_common as common
+
+        cut = self._soak(ARCHIVED_HOST_HANDLES + [734] * 10, knobs={"raise_at_frame": 50 + 11})
+        self._assert(cut, passed=False, frames=10)
+        self.assertIn("FAILED: host handles grew by 18 (max 16)", cut["summary"])
+        self.assertEqual(common.MAX_HANDLE_DELTA, 16)
+
+    def test_leaks_and_recurring_steps_still_fail(self) -> None:
+        for title, host in {
+            "steady slow leak": [700 + 2 * i for i in range(21)],
+            "recurring step": [700] * 7 + [721] * 10 + [742] * 4,
+            "recurring spike": [700] * 4 + [730] + [700] * 10 + [730] + [700] * 5,
+            "larger drift after the step": [700] * 7 + [721] * 4 + [721 + 2 * i for i in range(1, 11)],
+        }.items():
+            with self.subTest(title):
+                soak = self._soak(host)
+                self._assert(soak, passed=False, frames=20)
+                self.assertRegex(
+                    soak["summary"],
+                    r"FAILED: host handles grew by \d+ \(max 16\) in the confirmation block \(frames 10 to 20\)",
+                )
+                self.assertIn("rising again over the next 10 frames", soak["summary"])
+
+    def test_every_process_is_held_to_the_limit_in_the_second_block(self) -> None:
+        soak = self._soak([700] * 7 + [721] * 14, sun=[500] * 15 + [520] * 6)
+        self._assert(soak, passed=False, frames=20)
+        self.assertIn("FAILED: sun handles grew by 20 (max 16) in the confirmation block", soak["summary"])
+
+    def test_a_spike_that_returns_is_not_missed(self) -> None:
+        soak = self._soak([700] * 4 + [730] + [700] * 16)
+        self._assert(soak, passed=True, frames=20)
+        self.assertIn("host: handles +0 (700->700), peak +30", soak["summary"])
+        self.assertIn(
+            "host: one step of +30 handles between frames 3 and 4, 30 of them gone again by frame 10, "
+            "flat over the next 10 frames (at most +0)",
+            soak["summary"],
+        )
+
+    def test_small_rises_that_stop_are_not_called_one_step(self) -> None:
+        soak = self._soak([700 + 2 * i for i in range(11)] + [720] * 10)
+        self._assert(soak, passed=True, frames=20)
+        self.assertIn("host: +20 handles in 10 rises between frames 0 and 10, flat over", soak["summary"])
+
+    def test_a_normal_run_has_no_second_block(self) -> None:
+        for host in ([700] * 11, [700] * 5 + [716] * 6, [700, 600] + [610] * 9):
+            soak = self._soak(host)
+            self._assert(soak, passed=True, frames=10)
+            self.assertNotIn("rises", soak["summary"])
+            self.assertNotIn("step of", soak["summary"])
+
+    def test_other_failures_get_no_second_block(self) -> None:
+        step = [700] * 7 + [721] * 14
+        exited = [500] * 9 + [0] * 12
+        growing = {"private_mb": (lambda read: lambda p: read() if p == 3200 else 200.0)(grows_by(10.0))}
+        for reason, soak in {
+            "private memory grew by 100.0 MB": self._soak(step, **growing),
+            "VRAM not measured": self._soak(step, vram_mb=lambda p: None if p == 3200 else 50.0),
+            "sun process had exited": self._soak(step, sun=exited),
+            "10 CPU readbacks": self._soak(step, knobs={"readbacks_per_present": 1}),
+            "moon=SEALED_FALLBACK": self._soak(step, knobs={"seal_at_frame": 55, "seal_side": 1}),
+        }.items():
+            with self.subTest(reason):
+                self._assert(soak, passed=False, frames=10)
+                self.assertIn(reason, soak["summary"])
+                self.assertIn("host handles grew by 21 (max 16)", soak["summary"])
+
+    def test_other_limits_hold_over_both_blocks(self) -> None:
+        step = [700] * 7 + [721] * 14
+        # 4 MB per sample: 40 MB in each block, but 80 MB since the very first sample.
+        read = grows_by(4.0)
+        soak = self._soak(step, private_mb=lambda p: read() if p == 3200 else 200.0)
+        self._assert(soak, passed=False, frames=20)
+        self.assertIn("moon private memory grew by 80.0 MB", soak["summary"])
+        for reason, soak in {
+            "sun process had exited": self._soak(step, sun=[500] * 15 + [0] * 6),
+            "moon=SEALED_FALLBACK": self._soak(step, knobs={"seal_at_frame": 65, "seal_side": 1}),
+        }.items():
+            self._assert(soak, passed=False, frames=20)
+            self.assertIn(reason, soak["summary"])
+
+    def test_report_shows_every_handle_count_and_the_types_around_a_rise(self) -> None:
+        from tools import _verify_common as common
+
+        def _types(pid: int) -> dict[str, int]:
+            if pid == 3200:
+                raise common.CounterUnavailable("no such query")
+            host_reads.append(pid)
+            return {"Event": 100 + len(host_reads), "File": 7}
+
+        host_reads: list[int] = []
+        soak = self._soak([700] * 7 + [721] * 14, handle_types=_types)
+        self._assert(soak, passed=True, frames=20)
+        samples = soak["metrics"]["resources"]["samples"]
+        self.assertEqual([s["frame"] for s in samples], list(range(21)))
+        self.assertEqual(
+            {name: [s["frame"] for s in samples if "handle_types" in s["processes"][name]]
+             for name in ("host", "sun", "moon")},
+            {"host": [0, 7, 10, 20], "sun": [0, 10, 20], "moon": [0, 10, 20]},
+        )
+        text = "\n".join(common.soak_markdown([soak]))
+        self.assertIn("- host: one step of +21 handles between frames 6 and 7, flat over", text)
+        self.assertIn("| 6 | 700 / 200.0 / 50.0 | 120 / 200.0 / 50.0 | 120 / 200.0 / 50.0 |", text)
+        self.assertIn("| 7 | 721 / 200.0 / 50.0 |", text)
+        self.assertRegex(text, r"- host, change from frame 0 to 20: Event \+\d+\n  - frame 0: Event \d+, File 7\n")
+        self.assertIn("- moon: not available (CounterUnavailable: no such query)", text)
+
+    def test_soak_reports_the_frames_the_engine_drew(self) -> None:
+        soak = self._soak([700] * 11)
+        self.assertEqual(soak["metrics"]["engine_frames_drawn"], {"sun": 10})
+        self.assertIn("sun drew 10 frames for 10 requests", soak["summary"])
+
+
+class QuickEditTests(unittest.TestCase):
+    """The console guard of the hardware runners, against a fake console on every OS."""
+
+    class _Console:
+        def __init__(self, mode: int | None, handle: int | None = 44) -> None:
+            self.mode, self.handle = mode, handle
+            self.set_modes: list[int] = []
+            self.closed: list[int | None] = []
+
+        def CreateFileW(self, name: str, *_args: Any) -> int | None:
+            assert name == "CONIN$"
+            return self.handle
+
+        def GetConsoleMode(self, _handle: int, mode: Any) -> int:
+            if self.mode is None:
+                return 0
+            mode._obj.value = self.mode
+            return 1
+
+        def SetConsoleMode(self, _handle: int, mode: int) -> int:
+            self.set_modes.append(mode)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            self.closed.append(handle)
+            return 1
+
+    def test_quick_edit_is_off_inside_and_restored_after_any_exit(self) -> None:
+        from tools._verify_common import quick_edit_off
+
+        for error in (None, RuntimeError, KeyboardInterrupt):
+            console = self._Console(0x1F7)
+            with self.subTest(error=error), contextlib.suppress(RuntimeError, KeyboardInterrupt):
+                with quick_edit_off(console) as changed:
+                    self.assertTrue(changed)
+                    self.assertEqual(console.set_modes, [0x1B7])
+                    if error is not None:
+                        raise error
+            self.assertEqual(console.set_modes, [0x1B7, 0x1F7])
+            self.assertEqual(console.closed, [44])
+
+    def test_console_is_left_alone_when_there_is_nothing_to_restore(self) -> None:
+        from tools._verify_common import quick_edit_off
+
+        for title, console in {
+            "no console": self._Console(None, handle=ctypes.c_void_p(-1).value),
+            "not a console": self._Console(None),
+            "already off": self._Console(0x1B7),
+            "state unknown": self._Console(0x007),
+        }.items():
+            printed = io.StringIO()
+            with self.subTest(title), contextlib.redirect_stdout(printed), quick_edit_off(console) as changed:
+                self.assertFalse(changed)
+            self.assertEqual("press Esc" in printed.getvalue(), title == "state unknown", title)
+            self.assertEqual(console.set_modes, [])
+        with quick_edit_off():  # the real one: a test run may or may not have a console
+            pass
+
+    def test_runner_restores_the_console_after_ctrl_c(self) -> None:
+        from tools import verify_phase2_step2b_win32 as verify_mod
+
+        with mock.patch.object(verify_mod, "_default_gdext_dll", lambda: Path(__file__)):
+            assert_runner_guards_the_console(self, verify_mod, [])
 
 
 class ProcessMetricsTests(unittest.TestCase):
@@ -1488,12 +1926,76 @@ class ProcessMetricsTests(unittest.TestCase):
         self.assertEqual(pm.pdh_instance_values(r"\X(*)\Y", pdh=pdh), [("pid_7_a", 5 << 33)])
         self.assertEqual(set(formats), {0x400 | 0x1000})  # PDH_FMT_LARGE | PDH_FMT_NOSCALE
 
+    def test_handle_types_of_a_real_process(self) -> None:
+        from tools._process_metrics import CounterUnavailable, process_handle_types
+
+        kind = "pipe" if sys.platform != "win32" else "File"
+        try:
+            before = process_handle_types(os.getpid())
+        except CounterUnavailable as exc:
+            self.skipTest(str(exc))
+        pipes = [os.pipe() for _ in range(5)]
+        try:
+            after = process_handle_types(os.getpid())
+        finally:
+            for fd in (fd for pair in pipes for fd in pair):
+                os.close(fd)
+        self.assertEqual(after.get(kind, 0) - before.get(kind, 0), 10, (before, after))
+
+    def test_win32_handle_table_is_counted_by_type_name(self) -> None:
+        from tools import _process_metrics as pm
+
+        names = [(2, "Event"), (5, "File"), (9, "Mutant")]
+        table = [2] * 3000 + [5] * 7 + [77]
+        keep = []
+
+        def _types(_handle: Any, _cls: int, buffer: Any, _size: int, _needed: Any) -> int:
+            ctypes.c_uint32.from_buffer(buffer).value = len(names)
+            offset = 8
+            for index, name in names:
+                info = pm._ObjectTypeInformation.from_buffer(buffer, offset)
+                keep.append(ctypes.create_string_buffer(name.encode("utf-16-le")))
+                info.TypeIndex = index
+                info.TypeName.Length = 2 * len(name)
+                info.TypeName.MaximumLength = 2 * len(name) + 2
+                info.TypeName.Buffer = ctypes.addressof(keep[-1])
+                offset += ctypes.sizeof(info) + info.TypeName.MaximumLength
+                offset += -offset % 8
+            return 0
+
+        def _handles(_handle: Any, _cls: int, buffer: Any, size: int, needed: Any) -> int:
+            needed._obj.value = 16 + 40 * len(table)
+            if size < needed._obj.value:
+                return pm._STATUS_INFO_LENGTH_MISMATCH
+            ctypes.c_size_t.from_buffer(buffer).value = len(table)
+            for i, index in enumerate(table):
+                pm._ProcessHandleEntry.from_buffer(buffer, 16 + 40 * i).ObjectTypeIndex = index
+            return 0
+
+        ntdll = SimpleNamespace(NtQueryObject=_types, NtQueryInformationProcess=_handles)
+        opened = mock.MagicMock()
+        with (
+            mock.patch.object(pm.sys, "platform", "win32"),
+            mock.patch.object(pm, "_load_ntdll", lambda: ntdll),
+            mock.patch.object(pm, "_load_kernel32"),
+            mock.patch.object(pm, "_OpenedProcess", opened),
+        ):
+            self.assertEqual(pm.process_handle_types(1), {"Event": 3000, "File": 7, "type 77": 1})
+            self.assertEqual(opened.call_args.args[1:], (1, 0x400))
+            ntdll.NtQueryInformationProcess = lambda *_a: 0xC0000003
+            with self.assertRaisesRegex(pm.CounterUnavailable, "0xC0000003"):
+                pm.process_handle_types(1)
+
     def test_win32_structures_match_the_x64_abi(self) -> None:
         from tools import _process_metrics as pm
 
         self.assertEqual(ctypes.sizeof(pm._ProcessMemoryCountersEx), 80)
         self.assertEqual(pm._ProcessMemoryCountersEx.PrivateUsage.offset, 72)
         self.assertEqual(ctypes.sizeof(pm._ProcessEntry32W), 568)
+        self.assertEqual(ctypes.sizeof(pm._ObjectTypeInformation), 104)
+        self.assertEqual(pm._ObjectTypeInformation.TypeIndex.offset, 90)
+        self.assertEqual(ctypes.sizeof(pm._ProcessHandleEntry), 40)
+        self.assertEqual(pm._ProcessHandleEntry.ObjectTypeIndex.offset, 28)
         self.assertEqual(ctypes.sizeof(pm._PdhCounterValueItemW), 24)
         self.assertEqual(pm._PdhCounterValueItemW.FmtValue.offset, 8)
         self.assertEqual(pm._PdhCounterValue.value.offset, 8)
@@ -1550,7 +2052,10 @@ class Step2BRunnerAndComplianceTests(unittest.TestCase):
         self.assertEqual(plan["resolutions"], ["640x360", "1280x720", "1920x1080"])
         self.assertEqual(
             [g["id"] for g in plan["gates"]],
-            ["parity", "barcode", "handle_soak", "watchdog_kill", "playable", "benchmark"],
+            [
+                "parity", "barcode", "handle_soak", "watchdog_kill", "present", "present_barcode",
+                "present_kill", "playable", "benchmark",
+            ],
         )
 
     def test_verify_step2b_requires_both_adapters_and_tracks_all_pids(self) -> None:
@@ -1564,7 +2069,9 @@ class Step2BRunnerAndComplianceTests(unittest.TestCase):
 
         _StubSession.terminated_pids = terminated_pids
 
-        stub_relay = SimpleNamespace(Session=_StubSession, Player=Player)
+        stub_relay = SimpleNamespace(
+            Session=_StubSession, Player=Player, open_presenter=StubPresenter.open
+        )
         args = SimpleNamespace(
             godot="godot",
             soak_frames=4,

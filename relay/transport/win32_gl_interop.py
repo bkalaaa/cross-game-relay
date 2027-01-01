@@ -333,6 +333,17 @@ class Win32GLApi:
         return int(self._glGetError())
 
 
+def clear_gl_errors(get_error: Callable[[], int], limit: int = 16) -> list[int]:
+    """Read and return pending GL errors, so that later ones can be told apart from them.
+
+    Bounded, because without a current context some drivers report an error on every call.
+    """
+    errors: list[int] = []
+    while len(errors) < limit and (err := int(get_error())):
+        errors.append(err)
+    return errors
+
+
 class Win32GLSharedRing:
     """OpenGL importer/synchronizer for a host-allocated D3D12 shared texture ring."""
 
@@ -408,6 +419,10 @@ class Win32GLSharedRing:
 
         unclosed_handles: list[int] = list(slot_handles) + [fence_handle]
         try:
+            earlier = clear_gl_errors(self._gl.glGetError)
+            if earlier:
+                codes = ", ".join(f"0x{err:04X}" for err in earlier)
+                print(f"[relay] OpenGL errors from before the import: {codes}", file=sys.stderr)
             for entry, handle in zip(ordered_slots, slot_handles):
                 mem = int(self._gl.glCreateMemoryObjectsEXT(1)[0])
                 self.memory_objects.append(mem)
@@ -545,6 +560,7 @@ class Win32GLSharedRing:
 
 
 __all__ = [
+    "clear_gl_errors",
     "GL_HANDLE_TYPE_OPAQUE_WIN32_EXT",
     "GL_HANDLE_TYPE_D3D12_RESOURCE_EXT",
     "GL_HANDLE_TYPE_D3D12_FENCE_EXT",

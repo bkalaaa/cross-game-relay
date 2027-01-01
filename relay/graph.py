@@ -420,6 +420,8 @@ def load_portal_graph(path: Path) -> PortalGraph:
         if "world_id" not in entry:
             raise ValueError(f"worlds[{idx}] missing required field 'world_id'")
         world_id = entry["world_id"]
+        if not isinstance(world_id, str):
+            raise ValueError(f"worlds[{idx}].world_id must be a string, got {world_id!r}")
         if world_id in worlds:
             raise ValueError(f"Duplicate world_id {world_id!r} in {graph_path}")
         worlds[world_id] = WorldNode(

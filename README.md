@@ -24,6 +24,9 @@ cd universal-cross-game-portal-runtime
 # Or launch the playable interactive demo directly
 .\run-local-windows.bat -Play
 
+# Play with shared GPU textures and direct GPU present (run -BuildGdext once first)
+.\run-local-windows.bat -Play -Transport gpu
+
 # Or use an existing local Godot 4 binary
 .\run-local-windows.bat -GodotPath "C:\Tools\Godot.exe"
 ```
@@ -41,6 +44,14 @@ py -3.12 -m venv .venv
 ```bash
 bash environments/linux/setup.sh
 bash environments/linux/run-tests.sh
+```
+
+### Display path
+
+`--present auto` (default) shows the picture straight from the GPU when the GPU compositor is used, and otherwise uses the CPU display path. `--present gpu` fails instead of falling back; `--present cpu` always uses the CPU path. With `--compositor auto`, Relay also switches to the CPU compositor and display path, with a message, if the GPU compositor fails in the window.
+
+```bash
+python relay.py --protocol v0.2 --transport auto --compositor gpu
 ```
 
 ### Controls

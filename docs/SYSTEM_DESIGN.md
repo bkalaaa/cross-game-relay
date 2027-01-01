@@ -3,7 +3,7 @@
 > **Alignment:** 100% aligned with [`ROADMAP.md`](../ROADMAP.md) (**rev v1.2**) and anchored to [`docs/handoff-v0.1.md`](handoff-v0.1.md).  
 > **Companion Docs:** [`ROADMAP.md`](../ROADMAP.md) (phased plan, ADRs, exit criteria) · [`docs/SYSTEM_DESIGN_AGENTS.md`](SYSTEM_DESIGN_AGENTS.md) (agent & implementation contracts)  
 > **Target Platform:** **Windows (`RTX 3060 Ti` priority)**; **Linux** supported for cross-platform engines and PR-blocking CI.  
-> **W1.6 Decision Status:** Phase 1 baseline completed on `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` ([`docs/phase1-decision-memo.md`](phase1-decision-memo.md)). Locked Phase 2 order: (1) GPU shader compositor first (`W2.3`) to remove the `32.089 ms` (`82.9%`) CPU compositing bottleneck, (2) `skip_render` when `aperture_px == 0` (`hidden` vs `fullscreen = 0.95x`), (3) zero-copy GPU interop Step 2A `moon` (`GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32`; all 6 Windows GL interop extensions confirmed present → `shm_staging` contingency formally NOT needed) → Step 2B `sun` (Godot 4.8 `forward_plus`). Both steps passed all 5 gates of the runner of commit `dce8c2f` on `[HW: RTX 3060 Ti]`. Phase 2 stays active until the memory, VRAM, `gpu` vs `cpu` and playable-build gates added by ADR-018 have run on hardware too.
+> **W1.6 Decision Status:** Phase 1 baseline completed on `[HW: NVIDIA GeForce RTX 3060 Ti, Driver 595.71, 640x360]` ([`docs/phase1-decision-memo.md`](phase1-decision-memo.md)). Locked Phase 2 order: (1) GPU shader compositor first (`W2.3`) to remove the `32.089 ms` (`82.9%`) CPU compositing bottleneck, (2) `skip_render` when `aperture_px == 0` (`hidden` vs `fullscreen = 0.95x`), (3) zero-copy GPU interop Step 2A `moon` (`GL_EXT_memory_object_win32` + `GL_EXT_semaphore_win32`; all 6 Windows GL interop extensions confirmed present → `shm_staging` contingency formally NOT needed) → Step 2B `sun` (Godot 4.8 `forward_plus`). On commit `04e5a01`, Step 2B passed all 9 gates on `[HW: RTX 3060 Ti]`, direct GPU present (ADR-021) included; Step 2A failed its handle gate. Phase 2 stays active until Step 2A passes and Sol's drawing on request (ADR-022) has run there. Phase 3 is worked on alongside; the merged code has not run on `[HW]`.
 
 ---
 
@@ -28,7 +28,7 @@ flowchart LR
         COORD["relay/session/: Supervision, Handshake, Session & Handoff FSM"]
         PORTAL["relay/portal/: Geometry, Depth Linearization & Oblique Clip"]
         CTRL["relay/transport/: Framing v0.2/v1.0, CPU TCP, Win32/Linux GPU & Trait Registry"]
-        COMP["relay/compositor/: CPU RGB Oracle, GPU Compositor (FLIP_DISCARD / VK 1.3) & Trait Registry"]
+        COMP["relay/compositor/: CPU RGB Oracle, GPU Compositor (OpenGL), Direct GPU Present & Trait Registry"]
         COORD --> PORTAL
         COORD --> CTRL
         COORD --> COMP
@@ -118,7 +118,7 @@ sequenceDiagram
     alt All Visible Adapters Commit Within frame_timeout_ms & Fence Ready
         Host->>Comp: Bounded host-side fence readiness check (no unbounded GPU wait!)
         Comp->>Comp: Acquire layout/queue + GPU wait F_write + Fullscreen Compositor Pass (Mask, Depth Occlusion, UV Flip, Facade, Trim)
-        Comp->>Comp: Signal release_fence=F_read (or read_done[N]) + DXGI FLIP_DISCARD Present
+        Comp->>Comp: Signal release_fence=F_read (or read_done[N]) + Scale, HUD & Window Swap, max 1 frame queued
         par Immediate Post-Submit Non-Stalling Release
             Host->>A: slot_release(surface_id, slot=N, release_fence_value=F_read)
         and
@@ -163,9 +163,10 @@ stateDiagram-v2
 - **Submit-before-commit:** Producers MUST call `vkQueueSubmit`, `ExecuteCommandLists + Signal`, or `glSignalSemaphoreEXT + glFlush` *before* writing `frame_commit` / `frame_resp` to the control socket.
 - **Explicit layout & queue-family handoff:** Vulkan producers and consumers execute `VK_QUEUE_FAMILY_EXTERNAL` release/acquire barriers matching `handoff_layout` (`GENERAL` or `SHADER_READ_ONLY_OPTIMAL`) and OpenGL `srcLayouts`/`dstLayouts`.
 - **Non-stalling release:** `slot_release` is sent right after compositor command submission; the producer waits GPU-side on `F_read` (or `read_done[N]`), avoiding CPU stalls on the host.
-- **Producer copy contract (ADR-016):** Source and slot share one DXGI typeless family (Godot D3D12 targets are `R8G8B8A8_TYPELESS`) and the exact session resolution. Sol renders into a `SubViewport` independent of the OS window; the root viewport samples it each frame so it ends in the `SHADER_RESOURCE` layout (enhanced barriers) or the `PIXEL_SHADER_RESOURCE` state (legacy). The producer copy uses the same barrier model as Godot.
+- **Producer copy contract (ADR-016):** Source and slot share one DXGI typeless family (Godot D3D12 targets are `R8G8B8A8_TYPELESS`) and the exact session resolution. Sol renders into a `SubViewport` independent of the OS window; the root viewport samples it in each rendered frame so it ends in the `SHADER_RESOURCE` layout (enhanced barriers) or the `PIXEL_SHADER_RESOURCE` state (legacy). The producer copy uses the same barrier model as Godot.
 - **Frame watchdog (ADR-017):** `frame_timeout_ms` (`2,000 ms`) is one budget for a peer's reply and fence. After it ends, the host reads the socket and samples the fence once more, so a peer that delivered is never sealed because the host was late. Dead producers are detected by EOF or process exit, not by the timeout.
-- **Housekeeping (ADR-018):** The host drives every frame, so an adapter runs its engine's own between-frames clean-up once per request, skipped frames included. The soak gate checks memory, VRAM and handles of every process; its memory limit suits the current adapters and must be revisited for engines with a garbage-collected heap.
+- **Housekeeping (ADR-018):** The host drives every frame, so an adapter runs its engine's own between-frames clean-up once per request, skipped frames included. The soak gate checks memory, VRAM and handles of every process. If only the handle limit is exceeded, a second block of frames tells one settled step from a leak. Its memory limit suits the current adapters and must be revisited for engines with a garbage-collected heap.
+- **Render on request (ADR-022):** An adapter draws one engine frame per rendered request and none in between, so no world takes GPU time that nobody asked for. Sol switches Godot's render loop on for each request.
 - **Sealed peers:** A quarantined peer's exit is expected and never ends the session. GPU hardware gates are valid only while both peers stay `ACTIVE`.
 
 ---
@@ -322,7 +323,7 @@ Windows (`RTX 3060 Ti`) is the authoritative performance and GPU interop target;
 flowchart TB
     subgraph WIN["Windows Target Platform — Authoritative [HW: RTX 3060 Ti]"]
         direction TB
-        W_HOST["Relay Host: Native GPU Compositor (Vulkan 1.3 / D3D12, DXGI FLIP_DISCARD) + Win32 RawInput Window"]
+        W_HOST["Relay Host: OpenGL GPU Compositor + OpenGL Window (Direct Present, ADR-021)"]
         W_SUP["Supervision: Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) + File Logs"]
         W_IPC["Control & Handle Transfer: Loopback TCP (127.0.0.1) + DuplicateHandle (No DUPLICATE_CLOSE_SOURCE) + CloseHandle"]
         W_SYNC["GPU Sync: d3d12_fence / timeline_fence (GL_HANDLE_TYPE_D3D12_FENCE_EXT for Panda3D)"]
@@ -382,7 +383,7 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 | `relay.py` facade + `relay/session/` (`supervision.py`, `handshake.py`, `session.py`, `worlds.py`) | P0 → P5 | Thin CLI/import facade, process supervision, `hello`/`hello_ack` negotiation, session loop, `--transport cpu` oracle | `test_geometry.py`, `relay.py --check`, zero game-name / `engine_type` grep lint (P4A) |
 | `relay/transport/` (`framing.py`, `cpu_tcp.py`, `gpu_win32.py`, `gpu_linux.py`, `registry.py`) | P2 | `uint32_le` framing, CPU TCP inline plane reader, Win32 NT & Linux `SCM_RIGHTS` backends, trait-based transport selection | Framing fuzz suite, `ERR_ADAPTER_MISMATCH` fallback, zero engine-name branches |
 | `analyze_bench.py`, `validate_bench.py` | P1, P2 | Deterministic `--bench` (`hidden`/`partial`/`fullscreen`, `--uncapped`), CSV schema validation, p50/p95/p99 analysis | `bench_frames.csv`, `env_*.json`, mandatory `renderer_kind` tag |
-| `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, native GPU fullscreen compositor (Vulkan 1.3 / D3D12, DXGI `FLIP_DISCARD`), bounded fence watchdog, trait-based compositor selection | Same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
+| `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `present.py`, `barcode_probe.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, OpenGL GPU compositor, direct GPU present through an OpenGL window (ADR-021), trait-based compositor selection | Presented picture equals the surface output, 0 readbacks, same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
 | `relay/portal/` (`transforms.py`, `geometry.py`, `theme.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
 | `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`) | Framing fuzz suite, JSON Schema validation, `--protocol v0.1` shim |
 | `sdk/adapter_template/`, `tools/relay_conformance.py` | P4A | ~150-line developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator | Clean-dir conformance pass, `adapter.json` trait match, LH-basis mock in Linux CI |

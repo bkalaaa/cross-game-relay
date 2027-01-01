@@ -209,6 +209,7 @@ def main() -> int:
     sim_ticks = 0
     requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
     variants = [name for name in requested if name in (FOREGROUND_PILLAR, EXIT_WALL)]
+    frames_drawn = 0
     try:
         _send_frame(
             sock,
@@ -299,6 +300,7 @@ def main() -> int:
                     # Read it from every request: without the field nothing may be clipped.
                     clip_plane=msg.get("oblique_clip_plane"),
                 )
+                frames_drawn += 1  # in an engine: its own frame counter, not the number of requests
                 t1 = time.perf_counter_ns()
 
                 inline_meta = [{"plane": "color", "format": "RGB8", "byte_len": len(color_bytes)}]
@@ -322,6 +324,7 @@ def main() -> int:
                             "readback_us": 0,
                             "convert_us": 0,
                             "ipc_send_us": 0,
+                            "frames_drawn": frames_drawn,
                         },
                         **(
                             {"projection": {"near_m": near_m, "far_m": far_m}} if include_depth else {}

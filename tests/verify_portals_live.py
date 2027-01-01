@@ -5,7 +5,8 @@ Executes three sequential live sessions against Godot (Sol) and Panda3D (Lune):
     facade/trim & hidden portal, and forward/backward crossing (INV-06).
   - Session B (v0.1, gpu compositor): 6-pose live GPU vs CPU parity (INV-05).
   - Session C (v0.2, cpu compositor, skip_hidden_render=True): argv hygiene,
-    negotiated handshake, 50% byte reduction when hidden, and post-resume sim tick.
+    negotiated handshake, 50% byte reduction when hidden, post-resume sim tick, and one
+    engine frame per rendered request (ADR-022).
 
 Outputs strictly inside --out-dir (INV-09):
   - portal_verification_sheet.png (3x4 labeled visual contact sheet)
@@ -909,6 +910,41 @@ def run_v02_check(
     return result, img_f3
 
 
+def run_render_on_request_check(session: Session, *, pause_s: float = 0.5) -> dict[str, Any]:
+    """Adapters that report ``frames_drawn`` draw one frame per rendered request and no other (ADR-022).
+
+    The session must skip hidden worlds. The pauses give a free-running engine time to draw.
+    """
+    session.telemetry = True
+    front, away = {"yaw": 0.0}, {"yaw": math.pi}
+    plan = [(0, front), (0, away), (0, away), (1, away), (1, away), (0, front), (1, front), (0, front)]
+    drawn: dict[str, int] = {}  # at the last rendered request
+    owed: dict[str, int] = {}  # requests rendered since the first one
+    failures: list[str] = []
+    for i, (side, view) in enumerate(plan):
+        session.frame(Player(x=0.0, z=4.3, side=side, **view), 3.0 + i / 60.0)
+        visible = int(session.last_metrics["aperture_px"]) > 0
+        if visible != (view is front):
+            failures.append(f"frame {i}: the doorway is {'visible' if visible else 'hidden'}")
+        for other, cfg in enumerate(session.adapters):
+            aid = str(cfg["id"])
+            count = session.last_metrics["adapter_telemetry"].get(aid, {}).get("frames_drawn")
+            if count is None or (other != side and not visible):
+                continue
+            if aid in drawn and count != drawn[aid] + 1:
+                failures.append(f"{aid} drew {count - drawn[aid]} frames for the request of frame {i}")
+            owed[aid] = owed.get(aid, -1) + 1
+            drawn[aid] = count
+        time.sleep(pause_s if i % 3 == 0 else 0.0)
+    if not drawn:
+        failures.append("no adapter reports telemetry.frames_drawn, so nothing was checked")
+    return {
+        "status": "FAIL" if failures else "PASS",
+        "checked_requests": owed,
+        "failures": failures,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Helpers for metadata, provenance, and live orchestration
 # ---------------------------------------------------------------------------
@@ -1420,6 +1456,8 @@ def run_suite(args: argparse.Namespace) -> int:
                     frames_dir=frames_dir,
                 )
                 _record_test_result(tests, "T7_v02_skip_render", res_t7["status"], res_t7)
+                res_t9 = run_render_on_request_check(session_c)
+                _record_test_result(tests, "T9_render_on_request", res_t9["status"], res_t9)
                 sd = res_t7["frame3_resumed"]["sim_delta_vs_f1"]
                 tiles.append(
                     {

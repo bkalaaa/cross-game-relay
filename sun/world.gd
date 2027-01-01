@@ -11,6 +11,7 @@ var serial = 0
 var req_telemetry = false
 var t_req_start_us = 0
 var last_ipc_send_us = 0
+var frames_drawn = 0
 var target_width = 640
 var target_height = 360
 var cli_port = 0
@@ -298,7 +299,7 @@ func _create_scene_viewport() -> void:
         scene_viewport.set(prop, root.get(prop))
     scene_viewport.use_hdr_2d = false # The wire contract is sRGB-encoded RGBA8 (LDR).
     scene_viewport.size = Vector2i(target_width, target_height)
-    scene_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
     root.add_child(scene_viewport)
     scene_viewport.add_child(camera)
     # 3D nodes live in root's World3D, which the SubViewport shares; do not render it twice.
@@ -438,6 +439,23 @@ func _read_depth_r32f() -> PackedByteArray:
         return PackedByteArray()
     return im.get_data()
 
+func _request_frame() -> void:
+    # The main loop draws at the end of this iteration, once it has applied the new transforms and
+    # canvas changes. force_draw() here would come before that and show the previous tick.
+    ready_to_render = false
+    RenderingServer.frame_post_draw.connect(reply, CONNECT_ONE_SHOT)
+    scene_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+    RenderingServer.render_loop_enabled = true
+
+func _on_frame_drawn() -> void:
+    # Draw only on request (ADR-022): other frames would compete for the GPU with the host and the
+    # other worlds. The exceptions come before the first request: the first frame, which fills the
+    # window at startup, and the warm-up of the depth pass.
+    if not RenderingServer.render_loop_enabled:
+        return # Forward+ also draws to free resources: no output, and the scene is not rendered.
+    RenderingServer.render_loop_enabled = false
+    frames_drawn += 1
+
 func _initialize():
     var positional = _parse_user_args()
     if OS.has_environment("RELAY_AUTH_TOKEN") and OS.get_environment("RELAY_AUTH_TOKEN") != "":
@@ -460,6 +478,8 @@ func _initialize():
     camera.fov = 60
     camera.near = 0.025
     _create_scene_viewport()
+    # Connected before any reply, so that it runs first.
+    RenderingServer.frame_post_draw.connect(_on_frame_drawn)
     var light = DirectionalLight3D.new()
     light.rotation_degrees = Vector3(-55, -35, 0)
     light.light_energy = 1.45
@@ -806,6 +826,9 @@ func hello_v02():
         # so that the first crossing into this world does not wait for its shaders.
         if bool(ack.get("selected_features", {}).get("depth_plane", false)):
             _request_depth_pass()
+            # The loop is off once the startup frame is drawn; without it the pass would wait for the
+            # first request. This frame comes before any request, like the startup frame (ADR-022).
+            RenderingServer.render_loop_enabled = true
     selected_transport = str(ack.get("selected_transport", "cpu_rgb8_tcp"))
     if selected_transport != "gpu_win32_nt":
         gpu_active = false
@@ -893,8 +916,7 @@ func _process(_dt):
             req_depth = bool(msg.get("request_depth", false))
             if req_depth:
                 _request_depth_pass()
-            ready_to_render = false
-            RenderingServer.frame_post_draw.connect(reply, CONNECT_ONE_SHOT)
+            _request_frame()
             return false
         return false
 
@@ -916,8 +938,7 @@ func _process(_dt):
     req_debug_barcode = false
     req_surface_slot = -1
     _tick_scene(float(req.x), 1.6, float(req.z), float(req.yaw), float(req.t), bool(req.active), float(req.get("pitch", 0.0)))
-    ready_to_render=false
-    RenderingServer.frame_post_draw.connect(reply,CONNECT_ONE_SHOT)
+    _request_frame()
     return false
 
 func reply():
@@ -1030,7 +1051,8 @@ func reply():
                 "render_us": int(t_render_us),
                 "readback_us": int(Time.get_ticks_usec() - t_depth_start_us) if req_depth else 0,
                 "convert_us": int(t_copy_us),
-                "ipc_send_us": int(last_ipc_send_us)
+                "ipc_send_us": int(last_ipc_send_us),
+                "frames_drawn": int(frames_drawn)
             }
         # GPU submit + Queue::Signal(shared_fence, write_fence) executed strictly above.
         var t_gpu_send_start_us = Time.get_ticks_usec()
@@ -1074,7 +1096,8 @@ func reply():
                 "render_us": int(t_render_us),
                 "readback_us": int(t_readback_us),
                 "convert_us": int(t_convert_us),
-                "ipc_send_us": int(last_ipc_send_us)
+                "ipc_send_us": int(last_ipc_send_us),
+                "frames_drawn": int(frames_drawn)
             }
         var t_send_start_us = Time.get_ticks_usec()
         var ok_v02 = _send_v02(resp, data)

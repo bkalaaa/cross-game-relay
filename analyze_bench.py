@@ -29,6 +29,7 @@ _ENV_FIELDS = {
 }
 ADAPTER_STAGES = ("render_ms", "readback_ms", "convert_ms", "ipc_send_ms")
 STAGES = (
+    "release_wait_ms",
     "dispatch_ms",
     # Here the tables list ADAPTER_STAGES of each world.
     "host_wait_first_ms",
@@ -138,6 +139,8 @@ def _stage_table_md(rows: list[dict[str, Any]], stages: tuple[str, ...]) -> list
         "| :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for stage in stages:
+        if stage not in rows[0]:
+            continue
         s = _stats([r[stage] for r in rows])
         lines.append(
             f"| `{stage}` | {_fmt_ms(s['p50'])} | {_fmt_ms(s['p95'])} | "
@@ -185,7 +188,8 @@ def analyze_csv(csv_path: Path) -> str:
                 "notes": (raw.get("notes") or "").strip(),
             }
             for stage in stages:
-                parsed[stage] = float(raw[stage])
+                if stage in raw or stage != "release_wait_ms":  # older files lack it
+                    parsed[stage] = float(raw[stage])
             rows.append(parsed)
 
     if not rows:

@@ -16,6 +16,8 @@ from relay import bench_columns
 
 VALID_RENDERER_KINDS = {"hardware", "software", "mixed"}
 REQUIRED_SEGMENTS = ("hidden", "partial", "fullscreen")
+# Added after the first reports were written; older files stay valid without it.
+OPTIONAL_COLUMNS = {"release_wait_ms"}
 _RES_RE = re.compile(r"^[1-9]\d*x[1-9]\d*$")
 
 
@@ -65,7 +67,7 @@ def validate_csv(csv_path: Path) -> tuple[list[str], dict[str, Any]]:
                 violations.append(f"Expected the timing columns of 2 worlds, found {worlds}")
             columns = bench_columns(worlds)
             timing_columns = [col for col in columns if col.endswith("_ms")]
-            missing = [col for col in columns if col not in fieldnames]
+            missing = [col for col in columns if col not in fieldnames and col not in OPTIONAL_COLUMNS]
             if missing:
                 violations.append(f"Missing required column(s): {', '.join(missing)}")
             if len(fieldnames) != len(set(fieldnames)):
@@ -184,6 +186,8 @@ def validate_csv(csv_path: Path) -> tuple[list[str], dict[str, Any]]:
                             fullscreen_fracs.append(aperture_frac)
 
                 for col in timing_columns:
+                    if col not in fieldnames:
+                        continue
                     try:
                         _parse_nonneg_finite_float(row.get(col))
                     except ValueError as exc:

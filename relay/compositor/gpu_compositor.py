@@ -239,7 +239,12 @@ def _resolve_fbo_read_procs() -> tuple[Any, Any, Any, Any]:
 class GpuShaderCompositor:
     """OpenGL 3.3 fullscreen-shader compositor replicating geometry.py on the GPU."""
 
-    def __init__(self, width: int = W, height: int = H) -> None:
+    def __init__(self, width: int = W, height: int = H, context: Any = None) -> None:
+        """Use an own standalone context, or the window's ``context`` to present from the GPU.
+
+        In a window's context the composited picture stays on the GPU: ``composite*`` return None and
+        ``read_output`` reads it back on demand.
+        """
         import moderngl
 
         self._moderngl = moderngl
@@ -251,6 +256,8 @@ class GpuShaderCompositor:
         self.themes: dict[str, PortalTheme] = {}
         self.last_stats: dict[str, Any] = {}
         self._closed = False
+        self._keep_on_gpu = context is not None
+        self.readbacks = 0  # Every GPU to CPU copy made by this compositor.
         self._external_gl_procs: tuple[Any, Any, Any] | None = None
         self._fbo_read_procs: tuple[Any, Any, Any, Any] | None = None
 
@@ -265,8 +272,10 @@ class GpuShaderCompositor:
         self._fbo: Any = None
 
         try:
-            ctx = moderngl.create_standalone_context(require=330)
+            ctx = context if context is not None else moderngl.create_standalone_context(require=330)
             self._ctx = ctx
+            if self._keep_on_gpu:
+                ctx.__enter__()  # Unlike a new context, the window's may not be current here.
             self._prog = ctx.program(vertex_shader=_VERT_SHADER, fragment_shader=_FRAG_SHADER)
             self._vao = ctx.vertex_array(self._prog, [])
 
@@ -354,7 +363,7 @@ class GpuShaderCompositor:
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
-    ) -> np.ndarray:
+    ) -> np.ndarray | None:
         """Run the fullscreen GPU portal shader and return an (H, W, 3) uint8 array."""
         if self._closed:
             raise RuntimeError("GpuShaderCompositor is closed")
@@ -402,8 +411,8 @@ class GpuShaderCompositor:
             self._ctx.viewport = (0, 0, self.width, self.height)
             self._vao.render(self._moderngl.TRIANGLES, vertices=3)
 
-            out = np.empty((self.height, self.width, 3), dtype=np.uint8)
-            self._fbo.read_into(out, components=3, alignment=1)
+            t_submitted = time.perf_counter_ns()
+            out = None if self._keep_on_gpu else self._copy_output()
         t_after_gpu = time.perf_counter_ns()
 
         aperture_px = self._count_visible(p, depth_arr, portal_z_arr, depth_epsilon_m)
@@ -413,6 +422,8 @@ class GpuShaderCompositor:
             "mask_ms": 0.0,
             "copy_blend_ms": 0.0,
             "facade_trim_ms": (t_after_gpu - t0) / 1e6,
+            "composite_ms": (t_submitted - t0) / 1e6,
+            "readback_ms": (t_after_gpu - t_submitted) / 1e6 if out is not None else 0.0,
         }
         return out
 
@@ -425,7 +436,7 @@ class GpuShaderCompositor:
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
-    ) -> np.ndarray:
+    ) -> np.ndarray | None:
         """Composite external GL texture IDs and/or CPU-uploaded RGB8 arrays (mixed transport)."""
         if self._closed:
             raise RuntimeError("GpuShaderCompositor is closed")
@@ -514,8 +525,8 @@ class GpuShaderCompositor:
                 self._ctx.viewport = (0, 0, self.width, self.height)
                 self._vao.render(self._moderngl.TRIANGLES, vertices=3)
 
-                out = np.empty((self.height, self.width, 3), dtype=np.uint8)
-                self._fbo.read_into(out, components=3, alignment=1)
+                t_submitted = time.perf_counter_ns()
+                out = None if self._keep_on_gpu else self._copy_output()
             finally:
                 if bound_external_units:
                     assert gl_active_texture is not None
@@ -532,7 +543,28 @@ class GpuShaderCompositor:
             "mask_ms": 0.0,
             "copy_blend_ms": 0.0,
             "facade_trim_ms": (t_after_gpu - t0) / 1e6,
+            "composite_ms": (t_submitted - t0) / 1e6,
+            "readback_ms": (t_after_gpu - t_submitted) / 1e6 if out is not None else 0.0,
         }
+        return out
+
+    @property
+    def output_texture(self) -> Any:
+        """The composited RGBA8 picture; its row 0 is the top row."""
+        return self._out_tex
+
+    def read_output(self) -> np.ndarray:
+        """Copy the last composited picture to the CPU. This waits until the GPU has drawn it."""
+        if self._closed:
+            raise RuntimeError("GpuShaderCompositor is closed")
+        with self._ctx:
+            return self._copy_output()
+
+    def _copy_output(self) -> np.ndarray:
+        """``read_output`` for a caller that already made the context current."""
+        out = np.empty((self.height, self.width, 3), dtype=np.uint8)
+        self._fbo.read_into(out, components=3, alignment=1)
+        self.readbacks += 1
         return out
 
     def read_fbo_rgb(self, fbo_id: int) -> np.ndarray:
@@ -565,6 +597,7 @@ class GpuShaderCompositor:
             finally:
                 gl_pixel_store_i(_GL_PACK_ALIGNMENT, prev_align.value)
                 gl_bind_framebuffer(_GL_READ_FRAMEBUFFER, prev_read.value)
+        self.readbacks += 1
         return out
 
     def composite_with_stats(
@@ -575,7 +608,7 @@ class GpuShaderCompositor:
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
         depth_epsilon_m: float = 0.005,
-    ) -> tuple[np.ndarray, dict[str, Any]]:
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Composite on the GPU and return (image, stage_stats)."""
         out = self.composite(
             images,
@@ -594,7 +627,7 @@ class GpuShaderCompositor:
         return pg.image.frombuffer(out.tobytes(), (self.width, self.height), "RGB")
 
     def close(self) -> None:
-        """Release all GL objects and the standalone OpenGL context."""
+        """Release all GL objects and the standalone context (a window's context stays open)."""
         if self._closed:
             return
         self._closed = True

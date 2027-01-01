@@ -153,6 +153,11 @@ class PortalGraphValidationTests(unittest.TestCase):
             bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Duplicate world_id"):
                 load_portal_graph(bad_file)
+            for bad_id in (["a"], {"a": 1}, 3):
+                bad_payload = dict(payload, worlds=[{"world_id": bad_id}])
+                bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "world_id must be a string"):
+                    load_portal_graph(bad_file)
 
 
 class DepthOneVisibilityTests(unittest.TestCase):
