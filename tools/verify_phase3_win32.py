@@ -221,7 +221,7 @@ class Runner:
                 _require_shared_depth(session, gate, kwargs)
             yield session
             if kwargs["transport"] == "gpu":
-                _require_shared_depth(session, gate, kwargs)
+                _require_shared_depth(session, gate, kwargs, used=True)
             if kwargs["protocol"] != "v0.1":
                 require_peers_active(session, gate)
         finally:
@@ -240,7 +240,7 @@ class Runner:
                 _require_shared_depth(session, gate, kwargs)
             yield session
             if self.args.transport == "gpu":  # Or was it lost on the way?
-                _require_shared_depth(session, gate, kwargs)
+                _require_shared_depth(session, gate, kwargs, used=True)
 
     def _pictures(self, spec: dict[str, Any], layout: str, check: Callable[..., Any]) -> dict[str, Any]:
         wrong: dict[str, Any] = {}
@@ -404,8 +404,12 @@ class Runner:
         return getattr(self, spec["id"])(spec)
 
 
-def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, Any]) -> None:
-    """Fail if a world that should share its depth on the GPU fell back to the inline plane."""
+def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, Any], *, used: bool = False) -> None:
+    """Fail if a world that should share its depth on the GPU fell back to the inline plane.
+
+    With ``used``, after the frames of a gate: also if a world left a request for depth unanswered, or if no
+    frame had shared depth at all.
+    """
     if not session_args.get("request_depth") or not session_args.get("shared_depth", True):
         return
     missing = sorted(set(session.world_ids) - set(session.shared_depth_worlds))
@@ -415,6 +419,13 @@ def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, 
             "'no shared depth plane' above says why. After an update of sun/gdext, rebuild the Godot "
             "extension with .\\run-local-windows.bat -BuildGdext"
         )
+    if not used:
+        return
+    silent = sorted({world for (world, how), frames in session.depth_answers.items() if how == "none" and frames})
+    if silent:
+        raise RuntimeError(f"[{gate_name}] {', '.join(silent)} did not send the depth it was asked for")
+    if not any(frames for (_world, how), frames in session.depth_answers.items() if how == "shared"):
+        raise RuntimeError(f"[{gate_name}] No frame had shared depth, so this gate showed nothing about it")
 
 
 def _time_crossing(session: Any, world_id: str) -> dict[str, Any]:

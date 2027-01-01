@@ -365,6 +365,11 @@ class GateTests(unittest.TestCase):
                         continue
                     with self.assertRaisesRegex(RuntimeError, "No shared depth plane in sun.*-BuildGdext"):
                         runner.run(_spec(gate_id) | {"frames": 6})
+                with (
+                    mock.patch.object(_Session, "silent_depth", {"moon"}),
+                    self.assertRaisesRegex(RuntimeError, "moon did not send the depth"),
+                ):
+                    runner.run(_spec(gate_id) | {"frames": 6})
 
     def test_shared_depth_gate_restarts_at_every_size(self) -> None:
         sizes = []

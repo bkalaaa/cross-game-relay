@@ -102,7 +102,7 @@ A violation ends the session: length or plane sizes out of bounds with `1003`, a
 
 ### `hello` (adapter to host)
 
-MUST be the first message, complete within 5 s of the connection. The host serves one new connection at a time, so send it at once.
+MUST be the first message, complete within 5 s of the connection. The host serves one new connection at a time, so send it at once. For the same reason the answer can take a while if another world is still being set up: wait for `hello_ack` for up to 60 s, as long as the connection is open.
 
 ```json
 {
@@ -361,7 +361,7 @@ Handles are hexadecimal text, `0x00001A2C`, and already valid in the process `he
 
 ### `surface_ack` (adapter to host)
 
-`{"type": "surface_ack", "surface_id": "…", "ok": true}`, within 5 s. If the import failed: `"ok": false` and `error`, a text. The session then goes on with inline pixels, unless the user insisted on the GPU. Clean up what you opened and stay connected.
+`{"type": "surface_ack", "surface_id": "…", "ok": true}`, within 15 s. If the import failed: `"ok": false` and `error`, a text. The session then goes on with inline pixels, unless the user insisted on the GPU. Clean up what you opened and stay connected.
 
 ### Order of work in a frame
 
@@ -458,9 +458,9 @@ If you send one, the host ends the session with it, or, in a GPU session, closes
 
 | What | Time | If it runs out |
 | :--- | ---: | :--- |
-| start of the process to an accepted `hello`, all worlds | 25 s | the host gives up |
+| start of the process to an accepted `hello`, all worlds | 25 s, plus the time in which other worlds import their textures | the host gives up |
 | connection to a complete `hello` | 5 s | `4001`, connection closed |
-| `surface_init` to `surface_ack` | 5 s | inline pixels instead, or the host gives up; for the depth ring: inline depth |
+| `surface_init` to `surface_ack` | 15 s | inline pixels instead, or the host gives up; for the depth ring: inline depth |
 | `frame_req` to a complete `frame_resp`, inline | 10 s | `4002`, session ends |
 | the same, and the fence, on the GPU | 2 s | the host gives up this world and closes its doorway; the other world goes on |
 | `shutdown` to the end of the process | 1 s | the process is terminated |

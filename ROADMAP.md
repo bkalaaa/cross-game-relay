@@ -197,7 +197,7 @@ Preserve v0.1 defaults; enable only when `--bench` or `--telemetry` is passed:
 | `frame_id` | int | — | Host `Session.serial` |
 | `is_warmup` | int | 0/1 | `1` during first 60 discarded frames |
 | `side` | int | 0/1 | Active world index |
-| `aperture_px` | int | px | Exact count of `True` pixels in `mask(p)[0]` |
+| `aperture_px` | int | px | Count of `True` pixels in `mask(p)[0]`. In a presented frame with the GPU compositor and depth, it can still be the doorway without the objects in front of it (`aperture_exact` is `False`, ADR-027) |
 | `aperture_frac` | float | 0..1 | `aperture_px / (W * H)` |
 | `release_wait_ms` | float | ms | Host wait, before the requests, for the GPU to execute its last release signal (ADR-021); `0` without GPU peers. Missing in files from before ADR-021 |
 | `dispatch_ms` | float | ms | Host time to serialize & send JSON requests to both adapters |

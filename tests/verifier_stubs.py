@@ -157,6 +157,7 @@ class StubVerifySession:
     seal_side = 0
     raise_at_frame: int | None = None  # frame() raises instead, as after an adapter crash
     checks_per_frame = 2
+    silent_depth: set[str] = set()  # Worlds that agreed to share depth and then sent none.
     no_shared_depth: set[str] = set()  # Worlds whose adapter falls back to inline depth.
     terminated_pids: list[int] = []
     frames_after_kill = 0
@@ -193,6 +194,8 @@ class StubVerifySession:
         self.depth_worlds: set[str] = set()
         offered = self.world_ids if request_depth and shared_depth and transport != "cpu" else []
         self.shared_depth_worlds: set[str] = set(offered) - type(self).no_shared_depth
+        self.depth_answers: dict[tuple[str, str], int] = {(w, "shared"): 1 for w in self.shared_depth_worlds}
+        self.depth_answers.update({(w, "none"): 1 for w in type(self).silent_depth})
         self.negotiated = {
             side: {
                 "selected_transport": (

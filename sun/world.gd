@@ -918,7 +918,8 @@ func hello_v02():
         ack = _try_pop_v02_frame()
         if ack != null:
             break
-        if Time.get_ticks_msec() - t_ack_start > 5000:
+        # Long, because the host may be waiting for another world's GPU import first.
+        if Time.get_ticks_msec() - t_ack_start > 60000:
             quit(1)
             return
         await process_frame

@@ -14,7 +14,7 @@ import selectors
 import socket
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -78,8 +78,9 @@ from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Time for an adapter to import a ring. An engine may still be building shaders then.
-_SURFACE_ACK_TIMEOUT_S = 5.0
+# Time for an adapter to import a ring. An engine may still be building its shaders then, which takes long on a
+# machine that has no shader cache yet.
+_SURFACE_ACK_TIMEOUT_S = 15.0
 # Longest the host polls one fence before re-checking that its producer is still alive.
 _FENCE_POLL_SLICE_MS = 50.0
 # After the frame budget, how long a reply that is already part-way through the socket may take to finish.
@@ -246,6 +247,8 @@ class Session:
         # Worlds that can still deliver depth, and how many depth planes each has delivered.
         self.depth_worlds: set[str] = set()
         self.depth_frames_rx: WorldMap[int] = self._world_map()
+        # How each world answered the requests for depth: (world_id, "shared" | "inline" | "none") -> frames.
+        self.depth_answers: Counter[tuple[str, str]] = Counter()
         # Worlds with a shared depth plane. Without one (or after removing a world from this set) the same
         # depth comes inline. The worlds whose depth of the last frame is in their slot of that plane.
         self.shared_depth_worlds: set[str] = set()
@@ -940,6 +943,7 @@ class Session:
                             continue
 
                         side = adapter_id
+                        offered_at = time.monotonic()
                         if gpu_surface_pending is not None and child_surface_init is not None:
                             surface_id = gpu_surface_pending["surface_id"]
                             try:
@@ -993,6 +997,8 @@ class Session:
                                         channel.close()
                                         raise
 
+                        # The adapters that are still to come must not pay for this one's imports.
+                        deadline += time.monotonic() - offered_at
                         connected_ids.add(adapter_id)
                         self.channels[side] = channel
                         self.negotiated[side] = ack
@@ -1873,7 +1879,11 @@ class Session:
             # The shader treats the background like this function does, without a pass over the array here.
             if not isinstance(self.compositor, GpuShaderCompositor):
                 z_local_m = depth_without_background(z_local_m, z_far_m)
-        elif not depth_is_shared and p.world_id in self.depth_worlds and p.world_id not in self._quarantined_sides:
+        asked = p.world_id in self.depth_worlds and p.world_id not in self._quarantined_sides
+        if asked:
+            how = "shared" if depth_is_shared else "none" if z_local_m is None else "inline"
+            self.depth_answers[p.world_id, how] += 1
+        if asked and how == "none":
             self._warn_depth(p.world_id, "advertises depth but sent none when asked")
         if gpu_ready_slots and isinstance(self.compositor, GpuShaderCompositor):
             ext_tex_ids: dict[str, int] = {}
