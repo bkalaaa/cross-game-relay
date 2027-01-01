@@ -53,6 +53,7 @@ var barcode_h = 0
 # Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 const FOREGROUND_PILLAR = "foreground_pillar"
 const EXIT_WALL = "exit_wall"
+const CLEAR_DOORWAY = "clear_doorway"
 var scene_variant = ""
 # RenderingServer call that gives a camera its own projection matrix. Camera3D has no such property.
 const SET_PROJECTIONS = "camera_set_xr_projections"
@@ -123,14 +124,14 @@ const MIRRORED_VIEWPORT_PROPS = [
     "positional_shadow_atlas_quad_2", "positional_shadow_atlas_quad_3"
 ]
 
-func box(pos, size, tint):
+func box(pos, size, tint, parent: Node = root):
     var obj = MeshInstance3D.new()
     obj.mesh = BoxMesh.new()
     obj.mesh.size = size
     var mat = StandardMaterial3D.new()
     mat.albedo_color = Color(tint)
     obj.material_override = mat
-    root.add_child(obj)
+    parent.add_child(obj)
     obj.position = pos
     return obj
 
@@ -170,7 +171,7 @@ func _write_metadata():
         "engine": "godot",
         "engine_version": "%d.%d.%d" % [ver.major, ver.minor, ver.patch],
         "os": OS.get_name(),
-        "rendering_method": ProjectSettings.get_setting("rendering/renderer/rendering_method", "unknown"),
+        "rendering_method": RenderingServer.get_current_rendering_method(),
         "video_adapter_name": adapter_name,
         "video_adapter_vendor": adapter_vendor,
         "video_adapter_api_version": api_version,
@@ -277,7 +278,9 @@ func _stamp_barcode_rgb8(data: PackedByteArray, width: int, height: int, frame_i
                 data[bot_off + px + 2] = val
     return data
 
-func _tick_scene(cx: float, cy: float, cz: float, cyaw: float, t_sim: float, is_active: bool, cpitch: float = 0.0) -> void:
+func _tick_scene(cx: float, cy: float, cz: float, cyaw: float, t_sim: float, is_active: bool, cpitch: float = 0.0, fov_v_deg: float = 60.0) -> void:
+    if camera.fov != fov_v_deg:
+        camera.fov = fov_v_deg
     camera.position = Vector3(cx, cy, cz)
     camera.rotation = Vector3(cpitch, -cyaw, 0.0)
     for i in range(spinning.size()):
@@ -322,15 +325,31 @@ func _unlit(tint: Color) -> StandardMaterial3D:
     mat.albedo_color = tint
     return mat
 
-func _add_scene_variants(env: Environment) -> void:
+func _clear_doorway(door: Transform3D, ground: Node3D) -> void:
+    # Makes room around a doorway that does not stand at the edge of this scene: floor on both sides of
+    # it, and none of the scene's own objects behind it.
+    for obj in root.get_children():
+        if obj is MeshInstance3D and obj != ground and obj not in gems and (door.affine_inverse() * obj.position).z < -0.01:
+            obj.visible = false # Not freed: the world still animates some of them.
+    ground.mesh.size.z = 60
+    ground.position.z = 0
+
+func _add_scene_variants(env: Environment, ground: Node3D) -> void:
+    # The objects of the variants are described from the doorway, whose pose the host sends.
+    var door = Node3D.new()
+    if OS.has_environment("RELAY_SCENE_DOORWAY"):
+        var pose = JSON.parse_string(OS.get_environment("RELAY_SCENE_DOORWAY"))
+        door.position = Vector3(pose[0], pose[1], pose[2])
+        door.rotation.y = -pose[3]
+    root.add_child(door)
     var has = []
     for variant in OS.get_environment("RELAY_SCENE_VARIANT").split("+", false):
         if variant == FOREGROUND_PILLAR:
-            box(Vector3(0.7, 1.3, 2.0), Vector3(0.4, 2.6, 0.4), "2f9e8f")
+            box(Vector3(0.7, 1.3, 2.0), Vector3(0.4, 2.6, 0.4), "2f9e8f", door)
         elif variant == EXIT_WALL:
-            box(Vector3(0, 1.8, -0.8), Vector3(6, 3.6, 0.1), "ff00ff").material_override = _unlit(Color.MAGENTA)
-            box(Vector3(-0.9, 1.0, 0.06), Vector3(1, 1, 0.1), "ffff00").material_override = _unlit(Color.YELLOW)
-            box(Vector3(0, 16, 35), Vector3(12, 10, 1), "00ffff").material_override = _unlit(Color.CYAN)
+            box(Vector3(0, 1.8, -0.8), Vector3(6, 3.6, 0.1), "ff00ff", door).material_override = _unlit(Color.MAGENTA)
+            box(Vector3(-0.9, 1.0, 0.06), Vector3(1, 1, 0.1), "ffff00", door).material_override = _unlit(Color.YELLOW)
+            box(Vector3(0, 16, 35), Vector3(12, 10, 1), "00ffff", door).material_override = _unlit(Color.CYAN)
             # A real sky, which the engine draws apart from the scene's objects. It stays black if the
             # material gets its shader after it was assigned to the sky.
             var sky_material = ShaderMaterial.new()
@@ -340,6 +359,8 @@ func _add_scene_variants(env: Environment) -> void:
             env.sky.sky_material = sky_material
             env.background_mode = Environment.BG_SKY
             env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED # Keeps the lighting as it is.
+        elif variant == CLEAR_DOORWAY:
+            _clear_doorway(door.transform, ground)
         else:
             continue
         has.append(variant)
@@ -491,7 +512,7 @@ func _initialize():
     env.ambient_light_color = Color("ffd8d2")
     env.ambient_light_energy = 0.59
     camera.environment = env
-    box(Vector3(0,-0.15,15),Vector3(60,0.28,30),"c45743")
+    var ground = box(Vector3(0,-0.15,15),Vector3(60,0.28,30),"c45743")
     for x in range(-3,4):
         for z in range(12):
             box(Vector3(x,0,z+0.5),Vector3(.974,.02,.974),"ffe2ab" if abs(x)<2 else "e29768")
@@ -511,7 +532,7 @@ func _initialize():
         var gem=box(Vector3(x,1,7+abs(x)),Vector3.ONE*.48,"00f6d8")
         gems.append(gem)
     if v02_mode:
-        _add_scene_variants(env)
+        _add_scene_variants(env, ground)
         call_deferred("hello_v02")
     else:
         call_deferred("hello", positional[1])
@@ -890,7 +911,7 @@ func _process(_dt):
             var t_sim = float(msg.get("sim_time_s", 0.0))
             var is_active = bool(msg.get("active", false))
             var skip_render = bool(msg.get("skip_render", false))
-            _tick_scene(cx, cy, cz, cyaw, t_sim, is_active, cpitch)
+            _tick_scene(cx, cy, cz, cyaw, t_sim, is_active, cpitch, float(cam.get("fov_v_deg", 60.0)))
             if skip_render:
                 req_surface_slot = -1
                 if barcode_layer != null:

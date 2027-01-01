@@ -6,6 +6,10 @@ Simulates an engine using the Unity basis row from docs/SYSTEM_DESIGN_AGENTS.md 
   pitch_lh = -pitch
   forward  = +Z in LH space
 
+The orientation comes from camera.rot_quat, converted with the same row:
+  q_lh = (-qx, -qy, qz, qw)
+Without that optional field the yaw and pitch above are used.
+
 Verifies mathematically and visually that an LH third engine passes the exact
 same Relay conformance suite and pairwise session with zero host edits.
 """
@@ -35,7 +39,7 @@ FAR_M = 200.0
 FOREGROUND_PILLAR = "foreground_pillar"
 EXIT_WALL = "exit_wall"
 SKY_COLOR = np.array([0, 0, 255], dtype=np.uint8)
-FOV_Y_RAD = math.pi / 3.0
+FOV_V_DEG = 60.0  # Used if a request has no camera.fov_v_deg.
 
 
 def _send_frame(
@@ -84,6 +88,11 @@ def _recv_frame(sock: socket.socket) -> tuple[dict[str, Any], list[bytes]] | Non
     return msg, planes
 
 
+def _doorway_pose() -> tuple[float, float, float, float]:
+    """Where the objects of the scene variants stand: the doorway's (x, y, z, yaw)."""
+    return tuple(json.loads(os.environ.get("RELAY_SCENE_DOORWAY") or "[0, 0, 0, 0]"))
+
+
 def relay_pose_to_lh(camera: dict[str, Any]) -> tuple[np.ndarray, float, float]:
     """Convert Relay RH Y-up -Z-forward camera pose to LH Y-up +Z-forward pose."""
     pos_lh = np.array(
@@ -105,6 +114,15 @@ def _lh_camera_basis(yaw_lh: float, pitch_lh: float) -> tuple[np.ndarray, np.nda
     # Algebraic cross product: (+Z) x (+X) == (+Y).
     up_lh = np.cross(forward_lh, right_lh).astype(np.float32)
     return right_lh, up_lh, forward_lh
+
+
+def _lh_basis_from_quaternion(rot_quat: list[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert Relay's camera quaternion to LH space and return the rotated axes (right, up, forward)."""
+    x, y, z, w = -rot_quat[0], -rot_quat[1], rot_quat[2], rot_quat[3]
+    right = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)]
+    up = [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)]
+    forward = [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)]
+    return tuple(np.array(axis, dtype=np.float32) for axis in (right, up, forward))
 
 
 def _ray_aabb_hit(
@@ -133,14 +151,18 @@ def render_scene_lh(
     far_m: float = FAR_M,
     variants: list[str] | None = None,
     clip_plane: list[float] | None = None,
+    doorway: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> tuple[bytes, bytes | None]:
     """Render asymmetric RGB axis markers authored directly in LH world coordinates."""
-    focal = (height / 2.0) / math.tan(FOV_Y_RAD / 2.0)
+    focal = (height / 2.0) / math.tan(math.radians(float(camera.get("fov_v_deg", FOV_V_DEG))) / 2.0)
     u = ((np.arange(width, dtype=np.float32) + 0.5) - width / 2.0) / focal
     v = ((height / 2.0) - (np.arange(height, dtype=np.float32) + 0.5)) / focal
 
     origin_lh, yaw_lh, pitch_lh = relay_pose_to_lh(camera)
-    right_lh, up_lh, forward_lh = _lh_camera_basis(yaw_lh, pitch_lh)
+    if "rot_quat" in camera:
+        right_lh, up_lh, forward_lh = _lh_basis_from_quaternion(camera["rot_quat"])
+    else:
+        right_lh, up_lh, forward_lh = _lh_camera_basis(yaw_lh, pitch_lh)
     dirs_lh = (
         forward_lh[None, None, :]
         + u[None, :, None] * right_lh[None, None, :]
@@ -166,12 +188,14 @@ def render_scene_lh(
         # Subtle animated liveness marker in LH space
         (np.array([anim_x, anim_y, -2.8], np.float32), np.array([0.14, 0.14, 0.14], np.float32), np.array([205, 175, 75], np.uint8)),
     ]
+    # The objects of the variants are described from the doorway.
+    variant_boxes = []
     if FOREGROUND_PILLAR in variants:
-        boxes_lh.append(
+        variant_boxes.append(
             (np.array([0.7, 1.3, -2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
         )
     if EXIT_WALL in variants:
-        boxes_lh += [
+        variant_boxes += [
             # A wall behind the doorway, which exit clipping must remove.
             (np.array([0.0, 1.8, 0.8], np.float32), np.array([3.0, 1.8, 0.05], np.float32), np.array([255, 0, 255], np.uint8)),
             # A marker just in front of the doorway, which must stay.
@@ -186,8 +210,17 @@ def render_scene_lh(
         nx, ny, nz_lh, d = clip_plane[0], clip_plane[1], -clip_plane[2], clip_plane[3]
         slope = nx * u[None, :] + ny * v[:, None] + nz_lh
 
-    for center_lh, half_lh, color in boxes_lh:
-        t_hit = _ray_aabb_hit(origin_lh, dirs_lh, center_lh - half_lh, center_lh + half_lh)
+    placed = [(origin_lh, dirs_lh, *box) for box in boxes_lh]
+    if variant_boxes:
+        door_x, door_y, door_z, door_yaw = doorway
+        c, s = math.cos(door_yaw), math.sin(door_yaw)
+        # Rows are the doorway's axes in LH space: +x along it, +y up, and +z away from the room.
+        to_door = np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]], dtype=np.float32)
+        from_door = to_door @ (origin_lh - np.array([door_x, door_y, -door_z], dtype=np.float32))
+        placed += [(from_door, dirs_lh @ to_door.T, *box) for box in variant_boxes]
+
+    for ray_origin, ray_dirs, center_lh, half_lh, color in placed:
+        t_hit = _ray_aabb_hit(ray_origin, ray_dirs, center_lh - half_lh, center_lh + half_lh)
         t_hit[(t_hit < near_m) | (t_hit > far_m)] = np.inf
         if clip_plane is not None:
             t_hit[np.where(np.isfinite(t_hit), t_hit, 0.0) * slope + d < 0.0] = np.inf
@@ -224,6 +257,7 @@ def main() -> int:
     sim_ticks = 0
     requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
     variants = [name for name in requested if name in (FOREGROUND_PILLAR, EXIT_WALL)]
+    doorway = _doorway_pose()
     try:
         _send_frame(
             sock,
@@ -313,6 +347,7 @@ def main() -> int:
                     variants=variants,
                     # Read it from every request: without the field nothing may be clipped.
                     clip_plane=msg.get("oblique_clip_plane"),
+                    doorway=doorway,
                 )
                 t1 = time.perf_counter_ns()
 

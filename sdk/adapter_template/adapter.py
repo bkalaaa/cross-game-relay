@@ -29,7 +29,7 @@ FAR_M = 200.0
 FOREGROUND_PILLAR = "foreground_pillar"
 EXIT_WALL = "exit_wall"
 SKY_COLOR = np.array([0, 0, 255], dtype=np.uint8)
-FOV_Y_RAD = math.pi / 3.0  # 60 degrees vertical FOV
+FOV_V_DEG = 60.0  # Used if a request has no camera.fov_v_deg.
 
 
 def _send_frame(
@@ -78,6 +78,11 @@ def _recv_frame(sock: socket.socket) -> tuple[dict[str, Any], list[bytes]] | Non
     return msg, planes
 
 
+def _doorway_pose() -> tuple[float, float, float, float]:
+    """Where the objects of the scene variants stand: the doorway's (x, y, z, yaw)."""
+    return tuple(json.loads(os.environ.get("RELAY_SCENE_DOORWAY") or "[0, 0, 0, 0]"))
+
+
 def _rh_camera_basis(yaw: float, pitch: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Relay canonical RH Y-up -Z-forward basis (+yaw right, +pitch up)."""
     cy, sy = math.cos(yaw), math.sin(yaw)
@@ -115,9 +120,10 @@ def render_scene(
     far_m: float = FAR_M,
     variants: list[str] | None = None,
     clip_plane: list[float] | None = None,
+    doorway: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> tuple[bytes, bytes | None]:
     """Render deterministic RGB axis markers (+X red, +Y green, -Z blue) in RH space."""
-    focal = (height / 2.0) / math.tan(FOV_Y_RAD / 2.0)
+    focal = (height / 2.0) / math.tan(math.radians(float(camera.get("fov_v_deg", FOV_V_DEG))) / 2.0)
     u = ((np.arange(width, dtype=np.float32) + 0.5) - width / 2.0) / focal
     v = ((height / 2.0) - (np.arange(height, dtype=np.float32) + 0.5)) / focal
 
@@ -150,12 +156,14 @@ def render_scene(
         # Subtle animated liveness marker (muted amber, avoids red/green/blue dominance > 40)
         (np.array([anim_x, anim_y, 2.8], np.float32), np.array([0.14, 0.14, 0.14], np.float32), np.array([210, 175, 70], np.uint8)),
     ]
+    # The objects of the variants are described from the doorway.
+    variant_boxes = []
     if FOREGROUND_PILLAR in variants:
-        boxes.append(
+        variant_boxes.append(
             (np.array([0.7, 1.3, 2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
         )
     if EXIT_WALL in variants:
-        boxes += [
+        variant_boxes += [
             # A wall behind the doorway, which exit clipping must remove.
             (np.array([0.0, 1.8, -0.8], np.float32), np.array([3.0, 1.8, 0.05], np.float32), np.array([255, 0, 255], np.uint8)),
             # A marker just in front of the doorway, which must stay.
@@ -171,8 +179,17 @@ def render_scene(
         nx, ny, nz, d = clip_plane
         slope = nx * u[None, :] + ny * v[:, None] - nz
 
-    for center, half, color in boxes:
-        t_hit = _ray_aabb_hit(origin, dirs, center - half, center + half)
+    placed = [(origin, dirs, *box) for box in boxes]
+    if variant_boxes:
+        door_x, door_y, door_z, door_yaw = doorway
+        c, s = math.cos(door_yaw), math.sin(door_yaw)
+        # Rows are the doorway's axes in world space: +x along it, +y up, +z into the room.
+        to_door = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float32)
+        from_door = to_door @ (origin - np.array([door_x, door_y, door_z], dtype=np.float32))
+        placed += [(from_door, dirs @ to_door.T, *box) for box in variant_boxes]
+
+    for ray_origin, ray_dirs, center, half, color in placed:
+        t_hit = _ray_aabb_hit(ray_origin, ray_dirs, center - half, center + half)
         t_hit[(t_hit < near_m) | (t_hit > far_m)] = np.inf
         if clip_plane is not None:
             t_hit[np.where(np.isfinite(t_hit), t_hit, 0.0) * slope + d < 0.0] = np.inf
@@ -209,6 +226,7 @@ def main() -> int:
     sim_ticks = 0
     requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
     variants = [name for name in requested if name in (FOREGROUND_PILLAR, EXIT_WALL)]
+    doorway = _doorway_pose()
     frames_drawn = 0
     try:
         _send_frame(
@@ -299,6 +317,7 @@ def main() -> int:
                     variants=variants,
                     # Read it from every request: without the field nothing may be clipped.
                     clip_plane=msg.get("oblique_clip_plane"),
+                    doorway=doorway,
                 )
                 frames_drawn += 1  # in an engine: its own frame counter, not the number of requests
                 t1 = time.perf_counter_ns()

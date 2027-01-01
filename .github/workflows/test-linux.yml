@@ -89,7 +89,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase2_gpu_compositor.py -v
 
       - name: Run Phase 2 barcode & GPU transport channel tests [SW Mesa llvmpipe]
@@ -97,7 +97,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase2_barcode.py -v
 
       - name: Run Phase 2 Win32 interop & dump-frame tests [SW Mesa llvmpipe]
@@ -105,7 +105,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase2_win32_interop.py -v
 
       - name: Run Phase 2 Step 2A zero-copy producer & host consumer tests [SW Mesa llvmpipe]
@@ -113,7 +113,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase2_step2a.py -v
 
       - name: Run Phase 2 Step 2B GDExtension, gpu_args & dual-GPU runner tests
@@ -124,7 +124,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase2_present.py -v
 
       - name: Run systematic portal verification unit tests
@@ -135,7 +135,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase3_portal_math.py -v
 
       - name: Run Phase 3 live depth, pitch & clip-plane tests [SW Mesa llvmpipe]
@@ -143,7 +143,7 @@ jobs:
           SDL_AUDIODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase3_live_depth.py -v
 
       - name: Run Phase 3 foreground occlusion tests (Godot + Panda3D) [SW Mesa llvmpipe]
@@ -152,7 +152,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase3_occlusion.py -v
 
       - name: Run Phase 3 exit clipping & skybox tests (Godot + Panda3D) [SW Mesa llvmpipe]
@@ -161,7 +161,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase3_exit_clip.py -v
 
       - name: Run Phase 3 doorway, crossing & world-id tests (Godot + Panda3D) [SW Mesa llvmpipe]
@@ -170,8 +170,35 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python -m unittest tests/test_phase3_doorways.py -v
+
+      - name: Run Phase 3 pitch, camera pose & controls tests [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
+            python -m unittest tests/test_phase3_pitch.py -v
+
+      - name: Run Phase 3 90-degree doorway, walk & picture tests (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
+            python -m unittest tests/test_phase3_side_doorway.py -v
+
+      - name: Run Phase 3 hardware-runner logic tests (Godot + Panda3D) [SW Mesa llvmpipe]
+        env:
+          SDL_AUDIODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export GODOT="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
+            python -m unittest tests/test_phase3_verifier.py -v
 
       - name: Run Phase 4A Protocol v1.0 conformance tests
         run: python -m unittest tests/test_phase4a_conformance.py -v
@@ -185,11 +212,11 @@ jobs:
           for manifest in sdk/adapter_template/adapter.json tests/mock_lh_adapter.json; do
             python tools/relay_conformance.py --manifest "$manifest" --checks all --require-verified
           done
-          # The reference worlds have no RGB axis markers, so only the depth and clip checks run.
+          # The reference worlds have no RGB axis markers, so only the picture checks without markers run.
           for world in sun moon; do
-            xvfb-run -a -s "-screen 0 1280x720x24" \
+            xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
               python tools/relay_conformance.py --manifest adapters.json --id "$world" \
-              --var root="$PWD" --var godot="$GODOT" --checks depth_plane,exit_clip --require-verified
+              --var root="$PWD" --var godot="$GODOT" --checks camera_rotation,depth_plane,exit_clip --require-verified
           done
 
       - name: Run Phase 4B three-world portal graph tests
@@ -204,7 +231,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python tests/verify_portals_live.py --godot "$GODOT_BIN" --out-dir ci-artifacts/linux-portal-verify --require-v02
 
       - name: Run end-to-end Relay check (Godot + Panda3D) [SW Mesa llvmpipe]
@@ -215,7 +242,7 @@ jobs:
           mkdir -p ci-artifacts/linux
           GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
           cd ci-artifacts/linux
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python "$GITHUB_WORKSPACE/relay.py" --godot "$GODOT_BIN" --check
 
       - name: Run live Protocol v0.2 + GPU compositor + skip-hidden-render check (Godot + Panda3D) [SW Mesa llvmpipe]
@@ -224,7 +251,7 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python relay.py --godot "$GODOT_BIN" --protocol v0.2 --compositor gpu --skip-hidden-render --check --out-dir ci-artifacts/linux-v02
 
       - name: Run Phase 1 benchmark smoke, validate & analyze [SW Mesa llvmpipe]
@@ -233,11 +260,11 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           GODOT_BIN="$PWD/.tools/linux/Godot_v${GODOT_VERSION}_linux.x86_64"
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python relay.py --godot "$GODOT_BIN" --bench --smoke --uncapped --width 1280 --height 720 --out-dir ci-artifacts/linux-bench
           python validate_bench.py ci-artifacts/linux-bench/bench_frames.csv
           python analyze_bench.py ci-artifacts/linux-bench/bench_frames.csv
-          xvfb-run -a -s "-screen 0 1280x720x24" \
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             python relay.py --godot "$GODOT_BIN" --bench --smoke --uncapped --protocol v0.2 --compositor gpu --present gpu --out-dir ci-artifacts/linux-bench/presented
           python validate_bench.py ci-artifacts/linux-bench/presented/bench_frames.csv
 

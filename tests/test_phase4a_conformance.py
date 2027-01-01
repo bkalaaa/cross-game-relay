@@ -53,6 +53,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "axis_markers",
     "skip_render",
     "render_on_request",
+    "camera_rotation",
     "memory_growth",
     "clean_shutdown",
     "depth_plane",

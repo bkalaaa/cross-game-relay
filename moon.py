@@ -25,6 +25,7 @@ FAR_M = 200.0
 # Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
 FOREGROUND_PILLAR = "foreground_pillar"
 EXIT_WALL = "exit_wall"
+CLEAR_DOORWAY = "clear_doorway"
 
 REQUIRED_WIN32_GL_INTEROP_EXTS = (
     "GL_EXT_memory_object",
@@ -402,7 +403,16 @@ framebuffer-srgb false""",
     app.disableMouse()
     app.setBackgroundColor(0.045, 0.051, 0.16)
     aspect = W / H
-    app.camLens.setFov(math.degrees(2 * math.atan(aspect * math.tan(math.pi / 6))), 60)
+    fov_v_deg = 0.0
+
+    def _set_fov(vertical_deg: float) -> None:
+        nonlocal fov_v_deg
+        if vertical_deg != fov_v_deg:
+            fov_v_deg = vertical_deg
+            across = 2 * math.atan(aspect * math.tan(math.radians(vertical_deg) / 2))
+            app.camLens.setFov(math.degrees(across), vertical_deg)
+
+    _set_fov(60.0)
     app.camLens.setNearFar(NEAR_M, FAR_M)
 
     def _projection() -> dict[str, float]:
@@ -480,7 +490,7 @@ framebuffer-srgb false""",
         obj.setColor(*(int(color[i : i + 2], 16) / 255 for i in (0, 2, 4)), 1)
         return anchor
 
-    box(0, -0.1, 15, 55, 0.19, 30, "182458")
+    ground = box(0, -0.1, 15, 55, 0.19, 30, "182458")
     for x in range(-6, 7):
         box(x, 0, 14, 0.017, 0.015, 28, "537ee8")
     for z in range(1, 29):
@@ -526,15 +536,37 @@ framebuffer-srgb false""",
         # The box stands between the camera and the doorway, so the exit clip plane would remove it.
         sky.setClipPlaneOff()
 
+    def _clear_doorway() -> None:
+        """Make room around a doorway that does not stand at the edge of this scene.
+
+        There is floor on both sides of it, and none of the scene's own objects stand behind it.
+        """
+        for obj in app.render.findAllMatches("block"):
+            if obj != ground and obj not in gems and obj.getY(door) > 0.01:
+                obj.hide()  # Not removed: the world may still animate it.
+        ground.setSy(2)
+        ground.setY(0)
+
+    # The objects of the variants are described from the doorway, whose pose the host sends.
+    door = app.render.attachNewNode("doorway")
+    door_x, door_y, door_z, door_yaw = json.loads(os.environ.get("RELAY_SCENE_DOORWAY") or "[0, 0, 0, 0]")
+    door.setPosHpr(door_x, -door_z, door_y, -math.degrees(door_yaw), 0, 0)
+
     known_variants: list[str] = []
     for variant in os.environ.get("RELAY_SCENE_VARIANT", "").split("+") if v02_mode else ():
         if variant == FOREGROUND_PILLAR:
-            box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d")
+            box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d").reparentTo(door)
         elif variant == EXIT_WALL:
-            box(0, 1.8, -0.8, 6, 3.6, 0.1, "ff00ff").setLightOff()
-            box(-0.9, 1.0, 0.06, 1, 1, 0.1, "ffff00").setLightOff()
-            box(0, 16, 35, 12, 10, 1, "00ffff").setLightOff()
+            for unlit in (
+                box(0, 1.8, -0.8, 6, 3.6, 0.1, "ff00ff"),
+                box(-0.9, 1.0, 0.06, 1, 1, 0.1, "ffff00"),
+                box(0, 16, 35, 12, 10, 1, "00ffff"),
+            ):
+                unlit.setLightOff()
+                unlit.reparentTo(door)
             _add_sky((0, 0, 1))
+        elif variant == CLEAR_DOORWAY:
+            _clear_doorway()
         else:
             continue
         known_variants.append(variant)
@@ -851,6 +883,7 @@ framebuffer-srgb false""",
                 z = float(cam.get("z", 0.0))
                 yaw = float(cam.get("yaw", 0.0))
                 pitch = float(cam.get("pitch", 0.0))
+                _set_fov(float(cam.get("fov_v_deg", 60.0)))
 
                 score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch, y=y)
 

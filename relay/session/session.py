@@ -37,13 +37,14 @@ from relay.portal.geometry import (
     door_view,
 )
 from relay.portal.oblique import exit_clip_plane
-from relay.portal.transforms import EYE_HEIGHT_M, CameraPose, PortalLink, RoomBounds
+from relay.portal.transforms import EYE_HEIGHT_M, CameraPose, PortalFrame, PortalLink, RoomBounds
 from relay.session.handshake import (
     apply_gpu_args,
     negotiate_hello,
     report_feature,
     report_missing_variants,
     resolve_adapter_command,
+    set_variant_env,
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.session.worlds import WorldInfo, WorldMap
@@ -72,7 +73,8 @@ _REPLY_TRANSFER_GRACE_S = 0.1
 _TRANSFER_POLL_S = 0.005
 _RECV_CHUNK_BYTES = 262144
 
-_FOV_Y_RAD = math.pi / 3
+_FOV_Y_DEG = 60.0
+_FOV_Y_RAD = math.radians(_FOV_Y_DEG)
 
 
 def _load_default_adapters() -> list[dict[str, Any]]:
@@ -335,6 +337,12 @@ class Session:
             f"doorway {self.link.link_id!r} {self.link.world_ids}; create players with Session.new_player()"
         )
 
+    def _doorway_in(self, world_id: str) -> PortalFrame | None:
+        """The doorway's pose in ``world_id``, None without a doorway."""
+        if self.link is None:
+            return None
+        return self.link.endpoints(self.link.leaves_from(world_id))[0]
+
     def _is_bottom_up(self, side: str) -> bool:
         if self.protocol in ("v0.2", "v1.0") and side in self.negotiated:
             origin = self.negotiated[side]["selected_features"].get("origin")
@@ -574,9 +582,7 @@ class Session:
                         env["RELAY_HOST"] = "127.0.0.1"
                         env["RELAY_PORT"] = port
                         env["RELAY_ADAPTER_ID"] = str(config["id"])
-                        env.pop("RELAY_SCENE_VARIANT", None)
-                        if self.scene_variant:
-                            env["RELAY_SCENE_VARIANT"] = self.scene_variant
+                        set_variant_env(env, self.scene_variant, self._doorway_in(str(config["id"])))
                         if self.out_dir is not None:
                             self.out_dir.mkdir(parents=True, exist_ok=True)
                             env["RELAY_META_OUT"] = str(self.out_dir / f"env_{config['id']}.json")
@@ -1635,13 +1641,7 @@ class Session:
                     "dt_s": dt_s,
                     "active": active,
                     "skip_render": skip_this_side,
-                    "camera": {
-                        "x": cam.x,
-                        "y": cam.y,
-                        "z": cam.z,
-                        "yaw": cam.yaw,
-                        "pitch": cam.pitch,
-                    },
+                    "camera": cam.to_wire(_FOV_Y_DEG),
                 }
                 surf_info = self._gpu_surfaces.get(side)
                 slot_idx: int | None = None

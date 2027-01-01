@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from relay.compositor.registry import registered_compositor_transports
 from relay.portal.depth import ProjectionRange
+from relay.portal.transforms import PortalFrame
 from relay.transport.framing import (
     ERR_ADAPTER_MISMATCH,
     ERR_BAD_TOKEN,
@@ -234,6 +235,27 @@ def report_feature(title: str, ids: Sequence[str], having: set[str], without: st
     if lack:
         text += f"; off in {', '.join(lack)} ({without})"
     print(text, file=sys.stderr)
+
+
+def join_variants(*names: str) -> str:
+    """Join scene variants, each "a" or "a+b", without naming one twice."""
+    return "+".join(dict.fromkeys(name for part in names for name in part.split("+") if name))
+
+
+def set_variant_env(
+    env: dict[str, str], scene_variant: str, doorway: PortalFrame | None = None
+) -> None:
+    """Ask an adapter for test variants of its scene, and tell it where the doorway stands.
+
+    The objects of the variants are described from the doorway: see SYSTEM_DESIGN_AGENTS.md Section 5.3.3.
+    Without ``RELAY_SCENE_DOORWAY`` it is at the world's origin and faces +Z.
+    """
+    env.pop("RELAY_SCENE_VARIANT", None)
+    env.pop("RELAY_SCENE_DOORWAY", None)
+    if scene_variant:
+        env["RELAY_SCENE_VARIANT"] = scene_variant
+        if doorway is not None:
+            env["RELAY_SCENE_DOORWAY"] = json.dumps([doorway.x, doorway.y, doorway.z, doorway.yaw])
 
 
 def report_missing_variants(world_id: str, requested: str, hello: dict[str, Any]) -> None:

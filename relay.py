@@ -19,6 +19,7 @@ import pygame as pg
 
 from relay.compositor.present import GlWindowPresenter, Label, PresentError
 from relay.compositor.registry import WindowCompositorError
+from relay.controls import QUIT, RECENTER, PlayerControls
 from relay.portal.depth import DEFAULT_FAR_M, DEFAULT_NEAR_M, ProjectionRange
 from relay.portal.geometry import (
     F,
@@ -33,6 +34,7 @@ from relay.portal.geometry import (
     mask,
 )
 from relay.portal.transforms import PortalLink, RoomBounds
+from relay.session.handshake import join_variants
 from relay.session.session import Session as _CoreSession
 from relay.session.worlds import WorldInfo
 from relay.transport.framing import ProtocolError
@@ -181,6 +183,7 @@ def load_pair(path: Path) -> dict[str, Any]:
         "adapters": [{**graph.world_config(w), "id": w} for w in graph.worlds],
         "link": graph.links[0],
         "bounds": graph.bounds,
+        "scene_variant": graph.scene_variant,
     }
     if graph.projection is not None:
         pair.update(near_m=graph.projection.near_m, far_m=graph.projection.far_m)
@@ -188,9 +191,15 @@ def load_pair(path: Path) -> dict[str, Any]:
 
 
 def _apply_pair(args: argparse.Namespace) -> dict[str, Any]:
-    """Return the ``Session`` arguments from ``--config``; near and far flags override the file's."""
+    """Return the ``Session`` arguments from ``--config``.
+
+    Near and far flags override the file's, and ``--scene-variant`` adds to its variants.
+    """
     config = getattr(args, "config", None)
     pair = load_pair(Path(config)) if config else {}
+    args.scene_variant = join_variants(
+        pair.pop("scene_variant", ""), getattr(args, "scene_variant", "") or ""
+    )
     for name in ("near_m", "far_m"):
         value = pair.pop(name, None)
         if getattr(args, name, None) is None:
@@ -450,40 +459,34 @@ def play(
     clock = pg.time.Clock()
     render_label = label_font(26)
     p = session.new_player()
+    controls = PlayerControls(tilt=session.protocol != "v0.1")
     # Not time.monotonic(): it ticks in 15.6 ms steps on Windows before Python 3.13.
     start = time.perf_counter()
-    while True:
-        dt = min(clock.tick(60) / 1000, 0.08)
-        for e in pg.event.get():
-            if e.type == pg.QUIT or (e.type == pg.KEYDOWN and e.key == pg.K_ESCAPE):
+    try:
+        while True:
+            dt = min(clock.tick(60) / 1000, 0.08)
+            for e in pg.event.get():
+                action = controls.handle(e)
+                if action == QUIT:
+                    return
+                if action == RECENTER:
+                    p = session.new_player()
+            controls.steer(p, pg.key.get_pressed(), dt)
+            p.move(dt)
+            surf = session.frame(p, time.perf_counter() - start)
+            _maybe_dump_frame(session, surf, dump_frame)
+            label = session.worlds[p.world_id].title
+            goal = _goal_label(session)
+            labels = [
+                ((22, 22), f" {label} "),
+                ((22, 605), controls.hint()),
+                *([((940, 22), f" {goal} ")] if goal is not None else []),
+            ]
+            show_frame(session, surf, window, render_label, labels)
+            if frame_limit and session.serial >= frame_limit:
                 return
-            if e.type == pg.KEYDOWN and e.key == pg.K_r:
-                p = session.new_player()
-            if e.type == pg.MOUSEMOTION and e.buttons[0]:
-                p.yaw += e.rel[0] * 0.005
-        keys = pg.key.get_pressed()
-        p.yaw += 2.1 * dt * (keys[pg.K_RIGHT] - keys[pg.K_LEFT])
-        f = keys[pg.K_w] - keys[pg.K_s]
-        r = keys[pg.K_d] - keys[pg.K_a]
-        speed = 3.8 / max(1, math.hypot(f, r))
-        c, s = math.cos(p.yaw), math.sin(p.yaw)
-        p.vx, p.vz = speed * (r * c + f * s), speed * (r * s - f * c)
-        p.move(dt)
-        surf = session.frame(p, time.perf_counter() - start)
-        _maybe_dump_frame(session, surf, dump_frame)
-        label = session.worlds[p.world_id].title
-        goal = _goal_label(session)
-        labels = [
-            ((22, 22), f" {label} "),
-            (
-                (22, 605),
-                " WASD   Move      Arrows / drag   Turn      R   Recenter      Esc   Exit ",
-            ),
-            *([((940, 22), f" {goal} ")] if goal is not None else []),
-        ]
-        show_frame(session, surf, window, render_label, labels)
-        if frame_limit and session.serial >= frame_limit:
-            return
+    finally:
+        controls.capture(False)
 
 
 def check(

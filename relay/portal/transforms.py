@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 import numpy as np
@@ -21,9 +21,24 @@ WALL_GAP_M = 0.015
 _MAX_CONTACTS = 8
 
 
+def rotation_quaternion(yaw: float, pitch: float) -> tuple[float, float, float, float]:
+    """Return the camera-to-world rotation ``R_y(-yaw) @ R_x(pitch)`` as ``(qx, qy, qz, qw)``.
+
+    The one place where Relay turns yaw and pitch into a quaternion. Roll is always 0.
+    """
+    sy, cy = math.sin(yaw / 2), math.cos(yaw / 2)
+    sp, cp = math.sin(pitch / 2), math.cos(pitch / 2)
+    return cy * sp, -sy * cp, sy * sp, cy * cp
+
+
 @dataclass(frozen=True)
 class CameraPose:
-    """Canonical RH Y-up -Z-forward camera pose (yaw right +, pitch up +, roll 0)."""
+    """Canonical RH Y-up -Z-forward camera pose (yaw right +, pitch up +, roll 0) and its motion.
+
+    Yaw and pitch are the only stored orientation: the matrix, the quaternion and the angular velocity
+    follow from them. ``vel`` is in world space, in m/s. The rates are in rad/s with the signs of yaw and
+    pitch.
+    """
 
     x: float
     y: float
@@ -31,6 +46,30 @@ class CameraPose:
     yaw: float
     pitch: float = 0.0
     world_id: str = "world_a"
+    vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    yaw_rate: float = 0.0
+    pitch_rate: float = 0.0
+
+    @property
+    def ang_vel(self) -> tuple[float, float, float]:
+        """Return the angular velocity in world space (rad/s, right-handed)."""
+        return (
+            self.pitch_rate * math.cos(self.yaw), -self.yaw_rate, self.pitch_rate * math.sin(self.yaw)
+        )
+
+    def to_wire(self, fov_v_deg: float) -> dict[str, Any]:
+        """Return the ``camera`` object of a v0.2+ ``frame_req``."""
+        return {
+            "x": self.x,
+            "y": self.y,
+            "z": self.z,
+            "yaw": self.yaw,
+            "pitch": self.pitch,
+            "rot_quat": list(rotation_quaternion(self.yaw, self.pitch)),
+            "vel": list(self.vel),
+            "ang_vel": list(self.ang_vel),
+            "fov_v_deg": fov_v_deg,
+        }
 
     def pos(self) -> np.ndarray:
         """Return world-space position vector [x, y, z]."""
@@ -242,10 +281,15 @@ class PortalLink:
         return self.transform_matrix(reverse=reverse)[:3, :3]
 
     def transform_pose(self, pose: CameraPose, reverse: bool = False) -> CameraPose:
-        """Transform a CameraPose across the doorway, preserving pitch and flipping world_id."""
+        """Transform a pose and its motion across the doorway, preserving pitch and flipping world_id."""
         _, dst = self.endpoints(reverse=reverse)
         transformed = self.transform_matrix(reverse=reverse) @ pose.world_matrix()
-        return CameraPose.from_world_matrix(transformed, world_id=dst.world_id)
+        return replace(
+            CameraPose.from_world_matrix(transformed, world_id=dst.world_id),
+            vel=self.carry_velocity(pose.vel, reverse=reverse),
+            yaw_rate=pose.yaw_rate,
+            pitch_rate=pose.pitch_rate,
+        )
 
     def carry(
         self, x: float, y: float, z: float, yaw: float, reverse: bool = False
@@ -273,6 +317,13 @@ class PortalLink:
         if self.portal_a.yaw == self.portal_b.yaw:
             return np.array([-v[0], v[1], -v[2]])  # Exactly half a turn, down to the sign of a zero.
         return self.rotation_matrix(reverse=reverse) @ v
+
+    def carry_velocity(
+        self, vel: np.ndarray | Sequence[float], reverse: bool = False
+    ) -> tuple[float, float, float]:
+        """``transform_velocity`` as plain numbers."""
+        vx, vy, vz = self.transform_velocity(vel, reverse=reverse)
+        return float(vx), float(vy), float(vz)
 
     def transform_angular_velocity(
         self,
@@ -548,20 +599,26 @@ class PlaneHits(NamedTuple):
 
     @classmethod
     def of(cls, view: DoorView, u: np.ndarray, v: np.ndarray) -> PlaneHits:
+        """Return the hits of the grid of columns ``u`` and rows ``v``."""
+        return cls.along_rows(view, u, v[:, None])
+
+    @classmethod
+    def along_rows(cls, view: DoorView, u: np.ndarray, v: np.ndarray) -> PlaneHits:
+        """Return the hits of the rays ``u``, ``v``, two arrays that broadcast against each other."""
         # Rays are not normalised: their camera-space -z is 1, so the ray parameter is the depth.
         c, s = math.cos(view.yaw), math.sin(view.yaw)
         in_front = view.z > 0.0
         if view.pitch == 0.0:
             forward = c - u * s
             depth = view.z / np.maximum(forward, 1e-9)
-            y = view.y + v[:, None] * depth
+            y = view.y + v * depth
             return cls((forward > 0) & in_front, depth, view.x + depth * (s + u * c), y)
         cp, sp = math.cos(view.pitch), math.sin(view.pitch)
-        level = cp - v[:, None] * sp
+        level = cp - v * sp
         forward = c * level - u * s
         depth = view.z / np.maximum(forward, 1e-9)
         x = view.x + depth * (s * level + u * c)
-        y = view.y + (sp + v[:, None] * cp) * depth
+        y = view.y + (sp + v * cp) * depth
         return cls((forward > 0) & in_front, depth, x, y)
 
     def aperture(self, view: DoorView) -> np.ndarray:
@@ -599,104 +656,53 @@ class PlaneHits(NamedTuple):
 
 
 def count_aperture(view: DoorView, width: int, height: int, focal: float, v_arr: np.ndarray) -> int:
-    """Count exact aperture pixels, in O(height) via linear half-line clipping without pitch."""
+    """Count exactly the pixels of ``PlaneHits.aperture``, in O(height).
+
+    In each row, every edge of the doorway is a linear condition on ``u``, so the pixels inside form one
+    run of columns. Its ends are estimated from those conditions and then tested with the same arithmetic
+    as the masks.
+    """
     if view.z <= 0.0:
         return 0
-    if view.pitch != 0.0:
-        u_arr = (np.arange(width) + 0.5 - width / 2) / focal
-        return int(np.count_nonzero(PlaneHits.of(view, u_arr, np.asarray(v_arr)).aperture(view)))
-
-    half = view.half_width_m
-    above = view.height_m - view.y
+    v = np.asarray(v_arr, dtype=np.float64)
     c, s = math.cos(view.yaw), math.sin(view.yaw)
-    u_min = (0.5 - width / 2) / focal
-    u_max = (width - 0.5 - width / 2) / focal
-    lo = u_min
-    hi = u_max
-
-    def _clip_const(a: float, b: float, strict: bool) -> bool:
-        nonlocal lo, hi
+    cp, sp = math.cos(view.pitch), math.sin(view.pitch)
+    level = cp - v * sp  # Each ray's component along the heading, and below the one upwards.
+    rise = sp + v * cp
+    half, x, z = view.half_width_m, view.x, view.z
+    lo = np.full(v.shape, (0.5 - width / 2) / focal)
+    hi = np.full(v.shape, (width - 0.5 - width / 2) / focal)
+    empty = np.zeros(v.shape, dtype=bool)
+    # a * u + b > 0 for: in front of the camera, left of the right jamb, right of the left jamb, above the
+    # threshold, below the lintel.
+    above = view.height_m - view.y
+    for a, b in (
+        (-s, c * level),
+        (-(half - x) * s - z * c, ((half - x) * c - z * s) * level),
+        (-(x + half) * s + z * c, ((x + half) * c + z * s) * level),
+        (-view.y * s, view.y * c * level + rise * z),
+        (-above * s, above * c * level - rise * z),
+    ):
         if a == 0.0:
-            return (b > 0.0) if strict else (b >= 0.0)
-        bound = -b / a
-        if a > 0.0:
-            if bound > lo:
-                lo = bound
+            empty |= b < 0.0
+        elif a > 0.0:
+            np.maximum(lo, -b / a, out=lo)
         else:
-            if bound < hi:
-                hi = bound
-        return lo <= hi
-
-    # Constraint 1: forward = c - u * s > 0
-    if not _clip_const(-s, c, strict=True):
+            np.minimum(hi, -b / a, out=hi)
+    # The estimate can be off by rounding, so look at the columns around both ends of each run.
+    around = np.arange(-2, 3)
+    last = width - 1
+    first = np.clip(np.ceil(lo * focal + width / 2 - 0.5), 0, last).astype(np.int64)
+    final = np.clip(np.floor(hi * focal + width / 2 - 0.5), 0, last).astype(np.int64)
+    rows = np.flatnonzero(~empty & (first <= final + 2))
+    if rows.size == 0:
         return 0
-    # Constraint 2: hit_x < half  =>  (half - x)*(c - u*s) - z*(s + u*c) > 0
-    if not _clip_const(-(half - view.x) * s - view.z * c, (half - view.x) * c - view.z * s, strict=True):
-        return 0
-    # Constraint 3: hit_x > -half => (x + half)*(c - u*s) + z*(s + u*c) > 0
-    if not _clip_const(-(view.x + half) * s + view.z * c, (view.x + half) * c + view.z * s, strict=True):
-        return 0
-
-    def _is_inside_col(col: int, vr: float) -> bool:
-        if col < 0 or col >= width:
-            return False
-        uc = (col + 0.5 - width / 2) / focal
-        fwd = c - uc * s
-        if fwd <= 0.0:
-            return False
-        dist = view.z / max(fwd, 1e-9)
-        hit_x = view.x + dist * (s + uc * c)
-        if abs(hit_x) >= half:
-            return False
-        hit_y = view.y + vr * dist
-        return 0.0 <= hit_y < view.height_m
-
-    total = 0
-    half_w = width / 2.0
-    eps = 1e-9
-    for vr in v_arr:
-        r_lo = lo
-        r_hi = hi
-        vf = float(vr)
-        # hit_y >= 0   => (-y*s)*u + (y*c + vr*z) >= 0
-        a0, b0 = -view.y * s, view.y * c + vf * view.z
-        if a0 == 0.0:
-            if b0 < 0.0:
-                continue
-        elif a0 > 0.0:
-            bound = -b0 / a0
-            if bound > r_lo:
-                r_lo = bound
-        else:
-            bound = -b0 / a0
-            if bound < r_hi:
-                r_hi = bound
-        # hit_y < height  => (-above*s)*u + (above*c - vr*z) > 0
-        a1, b1 = -above * s, above * c - vf * view.z
-        if a1 == 0.0:
-            if b1 <= 0.0:
-                continue
-        elif a1 > 0.0:
-            bound = -b1 / a1
-            if bound > r_lo:
-                r_lo = bound
-        else:
-            bound = -b1 / a1
-            if bound < r_hi:
-                r_hi = bound
-
-        if r_lo > r_hi + eps:
-            continue
-
-        c_lo = max(0, int(math.floor(r_lo * focal + half_w - 0.5)) - 1)
-        c_hi = min(width - 1, int(math.ceil(r_hi * focal + half_w - 0.5)) + 1)
-        while c_lo <= c_hi and not _is_inside_col(c_lo, vf):
-            c_lo += 1
-        while c_hi >= c_lo and not _is_inside_col(c_hi, vf):
-            c_hi -= 1
-        if c_lo <= c_hi:
-            total += c_hi - c_lo + 1
-    return total
+    cols = np.clip(np.concatenate([first[rows, None] + around, final[rows, None] + around], axis=1), 0, last)
+    u = (cols + 0.5 - width / 2) / focal
+    inside = PlaneHits.along_rows(view, u, v[rows, None]).aperture(view)
+    start = np.where(inside, cols, width).min(axis=1)
+    end = np.where(inside, cols, -1).max(axis=1)
+    return int(np.maximum(0, end - start + 1).sum())
 
 
 class PortalProjector:
@@ -725,7 +731,7 @@ class PortalProjector:
         return PlaneHits.of(view, self.u, self.v)
 
     def count_aperture(self, view: DoorView) -> int:
-        """Count the pixels that look through the doorway, without building the masks if possible."""
+        """Count the pixels that look through the doorway, without building the masks."""
         return count_aperture(view, self.width, self.height, self.focal, self.v)
 
     def plane_depth(self, hits: PlaneHits) -> np.ndarray:

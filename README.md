@@ -57,9 +57,12 @@ python relay.py --protocol v0.2 --transport auto --compositor gpu
 ### Controls
 
 - `W A S D` — Move / strafe
-- `Left / Right Arrow` or `Left Mouse Drag` — Turn
+- `Arrow keys` — Look around. Looking up and down needs `--protocol v0.2` or newer
+- `Left click` — Look around with the mouse; the cursor disappears
 - `R` — Recenter without resetting score
-- `Esc` — Exit
+- `Esc` — Free the mouse. If it is already free: exit
+
+Switching to another window also frees the mouse. You can look up and down by at most 80°, and walking speed does not depend on it.
 
 ### Foreground occlusion (optional)
 
@@ -85,12 +88,22 @@ python relay.py --protocol v0.2 --config tests/pair_template_mock.json
 
 `--config` runs the two worlds and the doorway of a portal graph file instead of `adapters.json`, so any two adapters can be paired without changing Relay. The doorway can have any place, height and turn inside the room that the player walks in. That room reaches from `-3` to `3 m` in `x` and from `0` to `11 m` in `z` unless the file sets `bounds` for the world. [`sdk/adapter_template/README.md`](sdk/adapter_template/README.md) explains the file and how to write an adapter. This example joins two small test scenes.
 
+### A doorway in a side wall (optional)
+
+```bash
+python relay.py --protocol v0.2 --config configs/doorway_90.json
+```
+
+Sol's doorway stands in the right-hand wall and leads to one in Lune that faces another way: walk towards `+X` and you come out towards `+Z`. Add `--occlusion --exit-clip` to use both with it.
+
 ## Tests
 
 ```bash
 python test_geometry.py
 python relay.py --check
 ```
+
+On a Windows PC with an NVIDIA GPU, `.\run-local-windows.bat -VerifyPhase3` checks occlusion, exit clipping, both doorways and frame times on the GPU path in a few minutes. It prints one line per check and writes `report.md` to `%TEMP%\relay-phase3`.
 
 ## Documentation & Agent Guardrails
 

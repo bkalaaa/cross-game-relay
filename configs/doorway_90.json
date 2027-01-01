@@ -1,0 +1,36 @@
+{
+  "scene_variant": "clear_doorway",
+  "worlds": [
+    {
+      "world_id": "sun",
+      "manifest_path": "../adapters.json",
+      "bounds": {"min_x": -3.0, "max_x": 1.999, "min_z": -2.0, "max_z": 11.0}
+    },
+    {
+      "world_id": "moon",
+      "manifest_path": "../adapters.json",
+      "bounds": {"min_x": -3.0, "max_x": 3.0, "min_z": 2.001, "max_z": 11.0}
+    }
+  ],
+  "links": [
+    {
+      "link_id": "side_doorway",
+      "portal_a": {
+        "world_id": "sun",
+        "portal_id": "east_wall",
+        "x": 2.0,
+        "y": 0.0,
+        "z": 1.5,
+        "yaw": 1.5707963267948966
+      },
+      "portal_b": {
+        "world_id": "moon",
+        "portal_id": "north_wall",
+        "x": -1.0,
+        "y": 0.0,
+        "z": 2.0,
+        "yaw": 0.0
+      }
+    }
+  ]
+}

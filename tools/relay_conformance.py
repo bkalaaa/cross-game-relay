@@ -22,8 +22,9 @@ import subprocess
 import sys
 import time
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import numpy as np
 
@@ -39,6 +40,7 @@ from relay.session.handshake import (
     load_adapter_manifest,
     negotiate_hello,
     resolve_adapter_command,
+    set_variant_env,
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import FrameChannel, ProtocolError
@@ -61,6 +63,7 @@ _CHECK_NAMES = (
     "axis_markers",
     "skip_render",
     "render_on_request",
+    "camera_rotation",
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
@@ -102,6 +105,37 @@ CLIP_MIN_HUE = 25
 # reject a plane that lies about 2 cm too far beyond the doorway or, for a wall without back faces, about
 # 12 cm too far behind it. Smaller errors pass.
 CLIP_BEHIND_WALL_Z, CLIP_BEFORE_WALL_Z = -0.87, -0.73
+
+# (x, z, yaw) to look around from, and (yaw offset, pitch) of each look. A picture taken from one spot
+# turns with the camera in a way that follows from the angles alone, so this needs no special scene.
+ROTATION_SPOTS = ((0.0, 4.3, 0.0), (-2.9, 2.0, math.pi / 2), (0.3, 0.3, 2.8))
+ROTATION_LOOKS = ((0.0, 0.3), (0.0, -0.3), (0.3, 0.25), (-0.3, -0.25))
+# Mistakes to tell apart from a right camera: name -> (yaw, pitch) to camera-to-world rotation.
+ROTATION_MISTAKES = {
+    "pitch is ignored": lambda yaw, pitch: _rotation(yaw, 0.0),
+    "pitch has the wrong sign": lambda yaw, pitch: _rotation(yaw, -pitch),
+    "pitch is too large or small": lambda yaw, pitch: _rotation(yaw, 1.2 * pitch),
+    "yaw is ignored": lambda yaw, pitch: _rotation(0.0, pitch),
+    "yaw has the wrong sign": lambda yaw, pitch: _rotation(-yaw, pitch),
+    "yaw and pitch are applied in the wrong order, which tilts the horizon": lambda yaw, pitch: (
+        _rotation(0.0, pitch) @ _rotation(yaw, 0.0)
+    ),
+    "the camera is rolled to the left": lambda yaw, pitch: _rotation(yaw, pitch) @ _roll(0.1),
+    "the camera is rolled to the right": lambda yaw, pitch: _rotation(yaw, pitch) @ _roll(-0.1),
+}
+ROTATION_IGNORED = ("pitch is ignored", "yaw is ignored")
+# Only detail is compared: each picture minus its own average over about a fifth of its height. That takes
+# out most of what a camera adds by itself, such as a vignette, a flashlight or automatic exposure.
+ROTATION_DETAIL_RADIUS = 0.1  # of the height
+# A mistake counts as visible in a pair of pictures if it would change the detail of the second by this much
+# on average (8-bit levels).
+ROTATION_MIN_CONTRAST = 1.0
+# Rest left unexplained by the right rotation, as a share of what the mistake leaves. At most this: right.
+ROTATION_MAX_ERROR_RATIO = 0.6
+# At least this, and the mistake itself explains the picture to this share of the difference between the
+# two: the adapter makes that mistake. Anything in between is not verified.
+ROTATION_MISTAKE_RATIO = 1.8
+ROTATION_MISTAKE_REST = 0.6
 
 RENDER_CHECK_IDLE_S = 0.25  # long enough for a free-running engine to draw several frames
 
@@ -228,13 +262,7 @@ def _request_frame(
             "active": active,
             "skip_render": skip_render,
             **({"telemetry": True} if telemetry else {}),
-            "camera": {
-                "x": x,
-                "y": y,
-                "z": z,
-                "yaw": yaw,
-                "pitch": pitch,
-            },
+            "camera": CameraPose(x, y, z, yaw, pitch).to_wire(60.0),
             **({"request_depth": True} if request_depth else {}),
             **({"oblique_clip_plane": clip_plane} if clip_plane is not None else {}),
         },
@@ -331,9 +359,7 @@ def _launch_adapter(
         env["RELAY_HOST"] = "127.0.0.1"
         env["RELAY_PORT"] = port
         env["RELAY_ADAPTER_ID"] = str(manifest["id"])
-        env.pop("RELAY_SCENE_VARIANT", None)
-        if scene_variant:
-            env["RELAY_SCENE_VARIANT"] = scene_variant
+        set_variant_env(env, scene_variant)
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             env["RELAY_META_OUT"] = str(out_dir / f"env_{manifest['id']}.json")
@@ -505,6 +531,172 @@ def check_depth_plane(
                 f"those within {worst * 1000:.3f} mm, {planes_ok}"
             )
         return {"passed": True, "verified": not unverified, "detail": detail}
+
+
+def _rotation(yaw: float, pitch: float) -> np.ndarray:
+    return CameraPose(0.0, 0.0, 0.0, yaw, pitch).world_matrix()[:3, :3]
+
+
+def _roll(angle: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _smooth(rgb: np.ndarray) -> np.ndarray:
+    """Return the image averaged over 3x3 pixels, which hides the jaggies of differently sampled edges."""
+    pad = np.pad(rgb.astype(np.float32), ((1, 1), (1, 1), (0, 0)), mode="edge")
+    return np.lib.stride_tricks.sliding_window_view(pad, (3, 3), axis=(0, 1)).mean(axis=(-2, -1))
+
+
+def _turned(image: np.ndarray, turn: np.ndarray) -> np.ndarray:
+    """Return ``image`` as seen after the camera turned by ``turn``; NaN where it shows nothing.
+
+    ``turn`` maps directions in the new view to directions in the view of ``image``.
+    """
+    height, width = image.shape[:2]
+    focal = height / 2 / math.tan(math.pi / 6)
+    cols, rows = np.meshgrid(np.arange(width), np.arange(height))
+    rays = np.stack([cols + 0.5 - width / 2, height / 2 - rows - 0.5, np.full(cols.shape, -focal)], axis=-1)
+    x, y, z = np.moveaxis(rays @ turn.T, -1, 0)
+    ahead = np.where(z < -1e-6, -z, np.inf)
+    px = np.where(z < -1e-6, x / ahead * focal + width / 2 - 0.5, -1.0)
+    py = np.where(z < -1e-6, height / 2 - y / ahead * focal - 0.5, -1.0)
+    seen = (px >= 0) & (px <= width - 1) & (py >= 0) & (py <= height - 1)
+    x0 = np.clip(px.astype(np.int64), 0, width - 2)
+    y0 = np.clip(py.astype(np.int64), 0, height - 2)
+    fx, fy = (px - x0)[..., None], (py - y0)[..., None]
+    top = image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx
+    bottom = image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx
+    return np.where(seen[..., None], top * (1 - fy) + bottom * fy, np.nan)
+
+
+def _detail(image: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Return ``image`` minus the average of the ``valid`` pixels around each pixel."""
+    radius = max(3, round(ROTATION_DETAIL_RADIUS * image.shape[0]))
+
+    def box_sum(a: np.ndarray) -> np.ndarray:
+        for axis in (0, 1):
+            total = np.cumsum(a, axis=axis)
+            total = np.concatenate([np.zeros_like(total.take([0], axis)), total], axis)
+            at = np.arange(a.shape[axis])
+            last = np.minimum(at + radius + 1, a.shape[axis])
+            a = total.take(last, axis) - total.take(np.maximum(at - radius, 0), axis)
+        return a
+
+    count = box_sum(valid[..., None].astype(np.float64))
+    return image - box_sum(np.where(valid[..., None], image, 0.0)) / np.maximum(count, 1.0)
+
+
+def _drawn_over(images: list[np.ndarray]) -> np.ndarray:
+    """Pixels that are the same in all ``images``, and their neighbours: a HUD, a view model, a border."""
+    fixed = np.all([(image == images[0]).all(axis=-1) for image in images], axis=0)
+    return np.lib.stride_tricks.sliding_window_view(np.pad(fixed, 1), (3, 3)).any(axis=(-2, -1))
+
+
+@dataclass(frozen=True)
+class RotationVerdict:
+    mistake: str  # The known mistake that explains the pictures, or "".
+    unclear: str  # Why the pictures neither confirm the camera nor show a known mistake, or "".
+    ratio: float  # Largest unexplained rest, as a share of what a known mistake leaves.
+
+
+_LookPair = tuple[np.ndarray, np.ndarray, float, float, float]
+
+
+def _rotation_rests(pairs: list[_LookPair], fixed: np.ndarray) -> dict[str, tuple[float, float]]:
+    """For each mistake that the pictures can show, what the right rotation and the mistake leave unexplained.
+
+    Both are shares: the first of what the mistake leaves, the second of the difference between the two.
+    """
+    right, wrong, differ = (dict.fromkeys(ROTATION_MISTAKES, 0.0) for _ in range(3))
+    for level, turned, yaw, new_yaw, pitch in pairs:
+        level = np.where(fixed[..., None], np.nan, level)
+        expected = _turned(level, _rotation(yaw, 0.0).T @ _rotation(new_yaw, pitch))
+        for name, rotation in ROTATION_MISTAKES.items():
+            mistaken = _turned(level, rotation(yaw, 0.0).T @ rotation(new_yaw, pitch))
+            both = np.isfinite(expected[..., 0]) & np.isfinite(mistaken[..., 0]) & ~fixed
+            if both.mean() < 0.1:
+                continue
+            want, other, got = (_detail(image, both)[both] for image in (expected, mistaken, turned))
+            contrast = float(np.abs(want - other).mean())
+            if contrast < ROTATION_MIN_CONTRAST:
+                continue
+            differ[name] += contrast
+            right[name] += float(np.abs(got - want).mean())
+            wrong[name] += float(np.abs(got - other).mean())
+    return {
+        name: (right[name] / max(wrong[name], 1e-9), wrong[name] / differ[name])
+        for name in differ
+        if differ[name]
+    }
+
+
+def judge_rotation(pairs: list[_LookPair]) -> RotationVerdict:
+    """Judge pictures taken from one spot each: (level picture, turned picture, yaw, turned yaw, pitch)."""
+    images = [image for level, turned, *_ in pairs for image in (level, turned)]
+    fixed = _drawn_over(images)
+    if fixed.all():
+        return RotationVerdict("", "the pictures are all the same: the scene is empty or ignores the camera", 0.0)
+    smooth = [(_smooth(level), _smooth(turned), *angles) for level, turned, *angles in pairs]
+    rests = _rotation_rests(smooth, fixed)
+    worst = max(rests, key=lambda name: rests[name][0], default="")
+    ratio, rest = rests.get(worst, (0.0, 0.0))
+
+    def is_mistake(ratio: float, rest: float) -> bool:
+        return ratio >= ROTATION_MISTAKE_RATIO and rest <= ROTATION_MISTAKE_REST
+
+    if is_mistake(ratio, rest):
+        if worst not in ROTATION_IGNORED:
+            return RotationVerdict(worst, "", ratio)
+        # A vignette over a nearly empty scene stays in place too, like a camera that does not turn. It then
+        # looks as if pitch and yaw were both ignored, unlike an adapter that ignores only its yaw. To prove
+        # an ignored pitch, the mistake must also explain what is left without the part all pictures share.
+        # That would prove nothing about yaw: without it every spot shows the same view.
+        if worst == "yaw is ignored":
+            proven = rests.get("pitch is ignored", (0.0, 0.0))[1] > ROTATION_MISTAKE_REST
+        else:
+            shared = np.median([image for level, turned, *_ in smooth for image in (level, turned)], axis=0)
+            own = [(level - shared, turned - shared, *angles) for level, turned, *angles in smooth]
+            proven = is_mistake(*_rotation_rests(own, fixed).get(worst, (0.0, 1.0)))
+        if proven:
+            return RotationVerdict(worst, "", ratio)
+    if ratio > ROTATION_MAX_ERROR_RATIO:
+        return RotationVerdict(
+            "",
+            "the pictures do not turn like those of a camera on the spot, and no known mistake clearly "
+            f"explains them (closest: {worst}). Something drawn over the picture (HUD, view model), a "
+            "vignette, a light on the camera, automatic exposure, film grain or very fine textures can cause "
+            "that; so can a wrong field of view, a camera that moves as it turns, or a scene that does not "
+            "follow sim_time_s",
+            ratio,
+        )
+    hidden = [name for name in ROTATION_MISTAKES if name not in rests]
+    if hidden:
+        return RotationVerdict("", f"the scene shows too little to tell whether {'; '.join(hidden)}", ratio)
+    return RotationVerdict("", "", ratio)
+
+
+def _check_camera_rotation(shot: Callable[..., np.ndarray]) -> dict[str, Any]:
+    """Look around from a few spots with ``shot(x=, z=, yaw=, pitch=)`` and return the report entry.
+
+    Every picture is compared with the level one taken from the same spot.
+    """
+    pairs = []
+    for x, z, yaw in ROTATION_SPOTS:
+        level = shot(x=x, z=z, yaw=yaw, pitch=0.0)
+        for turn, pitch in ROTATION_LOOKS:
+            pairs.append((level, shot(x=x, z=z, yaw=yaw + turn, pitch=pitch), yaw, yaw + turn, pitch))
+    verdict = judge_rotation(pairs)
+    if verdict.mistake:
+        raise AssertionError(
+            f"the picture moves as if {verdict.mistake}. Relay's camera looks up with +pitch and right with "
+            "+yaw, and its horizon stays level"
+        )
+    detail = f"not verified: {verdict.unclear}" if verdict.unclear else (
+        f"{len(pairs)} looks up, down and around turn as they should; unexplained rest at most "
+        f"{verdict.ratio:.0%} of that of any known mistake"
+    )
+    return {"passed": True, "verified": not verdict.unclear, "detail": detail}
 
 
 def _near_color(rgb: np.ndarray, color: np.ndarray) -> np.ndarray:
@@ -713,6 +905,9 @@ def run_conformance(
         first_ok = _run_first_process(
             manifest, cmd, width, height, connect_timeout_s, out_dir, log_dir, results
         )
+        # It always runs all of its checks. Those nobody asked for must not decide the result.
+        for name in set(results) - set(checks) - {"manifest", "handshake_and_auth"}:
+            del results[name]
         if not first_ok:
             return _finalize_report(manifest_path, width, height, results, out_dir)
 
@@ -975,7 +1170,19 @@ def _run_first_process(
         except Exception as exc:
             results["render_on_request"] = {"passed": False, "detail": str(exc)}
 
-        # Check 7: memory_growth (rendered and skipped frames, over the adapter's process tree)
+        # Check 7: camera_rotation (yaw and pitch, without marker objects)
+        def _shot(**pose: float) -> np.ndarray:
+            nonlocal frame_id
+            frame_id += 1
+            msg, planes = _request_frame(channel, frame_id, sim_time_s=1.0, **pose)
+            return _extract_rgb_frame(msg, planes, width, height, origin)
+
+        try:
+            results["camera_rotation"] = _check_camera_rotation(_shot)
+        except Exception as exc:
+            results["camera_rotation"] = {"passed": False, "detail": str(exc)}
+
+        # Check 8: memory_growth (rendered and skipped frames, over the adapter's process tree)
         try:
             assert proc is not None
 
@@ -1017,7 +1224,7 @@ def _run_first_process(
         except Exception as exc:
             results["memory_growth"] = {"passed": False, "detail": str(exc)}
 
-        # Check 8: clean_shutdown
+        # Check 9: clean_shutdown
         try:
             channel.send_frame(
                 {"type": "shutdown", "reason": "conformance_complete"},

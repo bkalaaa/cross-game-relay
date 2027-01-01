@@ -39,6 +39,8 @@ def make_grid(width: int, height: int) -> tuple[float, np.ndarray, np.ndarray]:
 
 
 SPAWN_DISTANCE_M = 4.3
+# How far a player can look up and down. At 90 degrees the heading would be lost.
+MAX_PITCH_RAD = math.radians(80.0)
 
 
 def default_link(world_a: str = "world_a", world_b: str = "world_b") -> PortalLink:
@@ -74,6 +76,8 @@ class Player:
     bounds: Mapping[str, RoomBounds] | None = None
     world_id: str | None = None
     pitch: float = 0.0  # + looks up
+    yaw_rate: float = 0.0  # rad/s, set by look()
+    pitch_rate: float = 0.0
 
     def __post_init__(self, side: int | str) -> None:
         if self.world_id is None:
@@ -117,7 +121,10 @@ class Player:
     @property
     def camera(self) -> CameraPose:
         """The player's own view."""
-        return CameraPose(self.x, self.y, self.z, self.yaw, self.pitch, self.world_id)
+        return CameraPose(
+            self.x, self.y, self.z, self.yaw, self.pitch, self.world_id,
+            (self.vx, 0.0, self.vz), self.yaw_rate, self.pitch_rate,
+        )
 
     def camera_in(self, world: int | str) -> CameraPose:
         """The view that ``world`` must draw: the player's own, or the same view through the doorway."""
@@ -125,15 +132,29 @@ class Player:
         if world_id == self.world_id:
             return self.camera
         self.link.leaves_from(world_id)
-        x, y, z, yaw = self.link.carry(
-            self.x, self.y, self.z, self.yaw, reverse=self.link.leaves_from(self.world_id)
-        )
-        return CameraPose(x, y, z, yaw, self.pitch, world_id)
+        reverse = self.link.leaves_from(self.world_id)
+        x, y, z, yaw = self.link.carry(self.x, self.y, self.z, self.yaw, reverse=reverse)
+        vel = self.link.carry_velocity((self.vx, 0.0, self.vz), reverse=reverse)
+        return CameraPose(x, y, z, yaw, self.pitch, world_id, vel, self.yaw_rate, self.pitch_rate)
 
     def view(self, side: int | str) -> dict[str, Any]:
         """``camera_in`` as the camera fields of a v0.1 request."""
         cam = self.camera_in(side)
         return dict(x=cam.x, z=cam.z, yaw=cam.yaw, active=cam.world_id == self.world_id)
+
+    def look(self, turn: float, tilt: float, dt: float) -> None:
+        """Turn by ``turn`` (+ right) and ``tilt`` (+ up) radians within ``dt`` seconds."""
+        pitch = max(-MAX_PITCH_RAD, min(MAX_PITCH_RAD, self.pitch + tilt))
+        self.yaw_rate = turn / dt if dt > 0 else 0.0
+        self.pitch_rate = (pitch - self.pitch) / dt if dt > 0 else 0.0
+        self.yaw += turn
+        self.pitch = pitch
+
+    def walk(self, ahead: float, right: float, speed: float) -> None:
+        """Set a level velocity from the heading. Looking up or down does not change the speed."""
+        speed /= max(1.0, math.hypot(ahead, right))
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        self.vx, self.vz = speed * (right * c + ahead * s), speed * (right * s - ahead * c)
 
     def move(self, dt: float) -> None:
         """Walk with the current velocity: through the doorway, along walls, inside the room bounds."""

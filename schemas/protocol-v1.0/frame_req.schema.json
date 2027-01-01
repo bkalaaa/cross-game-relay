@@ -59,6 +59,39 @@
         },
         "pitch": {
           "type": "number"
+        },
+        "rot_quat": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number"
+          },
+          "description": "The same orientation as yaw and pitch, as a unit quaternion (qx, qy, qz, qw) from camera to world space."
+        },
+        "vel": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          },
+          "description": "Linear velocity in world space, in m/s."
+        },
+        "ang_vel": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          },
+          "description": "Angular velocity in world space, in rad/s, right-handed."
+        },
+        "fov_v_deg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 180,
+          "description": "Vertical field of view in degrees; 60 if absent."
         }
       },
       "additionalProperties": true

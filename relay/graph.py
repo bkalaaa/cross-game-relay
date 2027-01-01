@@ -33,10 +33,12 @@ from relay.portal.transforms import (
 )
 from relay.session.handshake import (
     load_adapter_manifest,
+    join_variants,
     negotiate_hello,
     report_feature,
     report_missing_variants,
     resolve_adapter_command,
+    set_variant_env,
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import (
@@ -131,6 +133,7 @@ class PortalGraph:
         links: list[PortalLink],
         *,
         projection: ProjectionRange | None = None,
+        scene_variant: str = "",
         _base_dir: Path | None = None,
     ) -> None:
         if not isinstance(worlds, dict) or not worlds:
@@ -196,6 +199,7 @@ class PortalGraph:
         self._adj: dict[str, list[tuple[PortalLink, bool]]] = adj
         self._projector_cache: dict[tuple[int, int, float], PortalProjector] = {}
         self.projection = projection
+        self.scene_variant = scene_variant
         self._base_dir: Path | None = _base_dir
         self.bounds: dict[str, RoomBounds] = {
             wid: node.bounds for wid, node in validated_worlds.items() if node.bounds is not None
@@ -397,7 +401,8 @@ class PortalGraph:
 def load_portal_graph(path: Path) -> PortalGraph:
     """Load and validate a declarative JSON portal graph manifest (worlds[], links[], projection?).
 
-    The optional ``projection`` object holds ``near_m`` and ``far_m`` for the cameras of all worlds.
+    The optional ``projection`` object holds ``near_m`` and ``far_m`` for the cameras of all worlds. The
+    optional ``scene_variant`` names scene variants ("a+b") that the worlds need with these doorways.
     A world's optional ``bounds`` object holds ``min_x``, ``max_x``, ``min_z`` and ``max_z`` in metres.
     """
     graph_path = Path(path).resolve()
@@ -453,7 +458,16 @@ def load_portal_graph(path: Path) -> PortalGraph:
     projection = ProjectionRange.resolve(
         raw_projection.get("near_m"), raw_projection.get("far_m"), needed=False
     )
-    graph = PortalGraph(worlds, links, projection=projection, _base_dir=graph_path.parent)
+    scene_variant = data.get("scene_variant", "")
+    if not isinstance(scene_variant, str):
+        raise ValueError(f"Portal graph manifest {graph_path} 'scene_variant' must be a string")
+    graph = PortalGraph(
+        worlds,
+        links,
+        projection=projection,
+        scene_variant=scene_variant,
+        _base_dir=graph_path.parent,
+    )
     for link in graph.links:
         if not link.portal_a.fits_player:
             print(
@@ -500,7 +514,7 @@ class MultiWorldSession:
         self.requested_transport = transport
         self.request_depth = bool(request_depth)
         self.exit_clip = bool(exit_clip)
-        self.scene_variant = str(scene_variant)
+        self.scene_variant = join_variants(graph.scene_variant, scene_variant)
         self.projection = graph.projection
         if self.projection is None:
             self.projection = ProjectionRange.resolve(None, None, self.request_depth or self.exit_clip)
@@ -587,9 +601,8 @@ class MultiWorldSession:
                     env["RELAY_HOST"] = "127.0.0.1"
                     env["RELAY_PORT"] = port
                     env["RELAY_ADAPTER_ID"] = world_id
-                    env.pop("RELAY_SCENE_VARIANT", None)
-                    if self.scene_variant:
-                        env["RELAY_SCENE_VARIANT"] = self.scene_variant
+                    # A world can have several doorways here, so the test objects stay at the origin.
+                    set_variant_env(env, self.scene_variant)
                     if self.out_dir is not None:
                         self.out_dir.mkdir(parents=True, exist_ok=True)
                         env["RELAY_META_OUT"] = str(self.out_dir / f"env_{world_id}.json")
@@ -717,16 +730,7 @@ class MultiWorldSession:
             if skip_render:
                 skip_worlds.add(world_id)
             req_cam = entry["camera"]
-            if req_cam is None:
-                cam_dict = {"x": 0.0, "y": 1.6, "z": 0.0, "yaw": 0.0, "pitch": 0.0}
-            else:
-                cam_dict = {
-                    "x": req_cam.x,
-                    "y": req_cam.y,
-                    "z": req_cam.z,
-                    "yaw": req_cam.yaw,
-                    "pitch": req_cam.pitch,
-                }
+            wire_cam = req_cam or CameraPose(0.0, EYE_HEIGHT_M, 0.0, 0.0, world_id=world_id)
             req: dict[str, Any] = {
                 "type": "frame_req",
                 "frame_id": self.serial,
@@ -734,7 +738,7 @@ class MultiWorldSession:
                 "dt_s": dt_s,
                 "active": bool(entry["active"]),
                 "skip_render": skip_render,
-                "camera": cam_dict,
+                "camera": wire_cam.to_wire(self.fov_y_deg),
             }
             # Occlusion only compares the active world's own depth with its doorways.
             if (

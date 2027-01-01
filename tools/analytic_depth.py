@@ -69,8 +69,10 @@ def render_depth(
         dirs = rays[rows, cols] @ to_box.T
         with np.errstate(divide="ignore", invalid="ignore"):
             t0, t1 = (-half - origin) / dirs, (half - origin) / dirs
-        enter = np.minimum(t0, t1).max(axis=-1)
-        leave = np.maximum(t0, t1).min(axis=-1)
+        low, high = np.minimum(t0, t1), np.maximum(t0, t1)
+        # Much faster than max(axis=-1) over an axis of three.
+        enter = np.maximum(np.maximum(low[..., 0], low[..., 1]), low[..., 2])
+        leave = np.minimum(np.minimum(high[..., 0], high[..., 1]), high[..., 2])
         nearer = (enter > 0) & (enter <= leave) & (enter < best[rows, cols])
         best[rows, cols] = np.where(nearer, enter, best[rows, cols])
         index[rows, cols] = np.where(nearer, i, index[rows, cols])
