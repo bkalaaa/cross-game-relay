@@ -135,6 +135,11 @@
       "minLength": 1,
       "description": "GPU sessions: the ring from the request."
     },
+    "depth_surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The depth of this frame is in the same slot of this ring. Only if it was written for this frame."
+    },
     "transport": {
       "type": "string",
       "minLength": 1,

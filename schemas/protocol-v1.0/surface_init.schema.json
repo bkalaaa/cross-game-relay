@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://relay.local/schemas/protocol-v1.0/surface_init.schema.json",
   "title": "Relay Surface Init Message (v1.0)",
-  "description": "Host-to-adapter: one ring of GPU textures that the host owns (SharedSurfaceDesc).",
+  "description": "Host-to-adapter: one ring of GPU textures that the host owns (SharedSurfaceDesc), for colour or for depth.",
   "type": "object",
   "required": [
     "type",
@@ -36,9 +36,15 @@
     "plane": {
       "type": "string",
       "enum": [
-        "color"
+        "color",
+        "depth"
       ],
-      "description": "Depth stays inline in 1.0."
+      "description": "depth only if hello_ack.selected_features.depth_shared is true, and after the colour ring was accepted."
+    },
+    "color_surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "depth only: the colour ring whose slots, size and fence this ring shares."
     },
     "transport": {
       "type": "string",
@@ -69,11 +75,17 @@
     },
     "format": {
       "type": "string",
-      "const": "R8G8B8A8_UNORM"
+      "enum": [
+        "R8G8B8A8_UNORM",
+        "R32_SFLOAT"
+      ]
     },
     "colorspace": {
       "type": "string",
-      "const": "srgb_encoded_unorm"
+      "enum": [
+        "srgb_encoded_unorm",
+        "none"
+      ]
     },
     "origin": {
       "type": "string",
@@ -189,11 +201,6 @@
                 "handle"
               ]
             }
-          },
-          "sync": {
-            "required": [
-              "fence_handle"
-            ]
           }
         }
       },
@@ -208,6 +215,59 @@
                 "fd_index"
               ]
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": {
+            "const": "depth"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "color_surface_id"
+        ],
+        "properties": {
+          "format": {
+            "const": "R32_SFLOAT"
+          },
+          "colorspace": {
+            "const": "none"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "format": {
+            "const": "R8G8B8A8_UNORM"
+          },
+          "colorspace": {
+            "const": "srgb_encoded_unorm"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": {
+            "const": "color"
+          },
+          "transport": {
+            "const": "gpu_win32_nt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "sync": {
+            "required": [
+              "fence_handle"
+            ]
           }
         }
       }

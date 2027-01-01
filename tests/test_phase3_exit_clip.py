@@ -27,13 +27,13 @@ from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import DEFAULT_LINK, HALF, Player, mask
 from relay.portal.oblique import exit_clip_plane, frustum_straddle_distance
 from relay.portal.transforms import CameraPose, PortalFrame, PortalLink
-from relay.session import session as session_module
 from relay.session.handshake import resolve_adapter_command
 from relay.session.session import Session
 from tests.test_phase3_occlusion import (
     _find_godot,
     local_rgb,
     mock_pair,
+    recorded_depth,
     running,
     surface_rgb,
 )
@@ -430,6 +430,13 @@ class ConformanceTests(unittest.TestCase):
             good = run(worlds, "--id", "world_lh", *checks, "--require-verified")
             self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
             self.assertNotIn("axis_markers", good.stdout)
+            # "all" is what a stranger's CI runs, mostly without a GPU. Shared depth must be named to count.
+            everything = run(worlds, "--id", "world_lh", "--checks", "all", "--require-verified")
+            self.assertEqual(everything.returncode, 0, everything.stdout + everything.stderr)
+            self.assertIn("shared_depth", everything.stdout)
+            named = run(worlds, "--id", "world_lh", "--checks", "shared_depth", "--require-verified")
+            self.assertEqual(named.returncode, 1, named.stdout)
+            self.assertIn("verified nothing: shared_depth", named.stdout)
             # A feature that is not advertised may be missing, but not if its check was asked for.
             no_clip = {'"oblique_clip": ["shader_discard"]': '"oblique_clip": []'}
             worlds.write_text(json.dumps(mock_pair(Path(tmp), {1: no_clip})), encoding="utf-8")
@@ -486,13 +493,7 @@ class LiveExitClipTests(unittest.TestCase):
         self.assertGreaterEqual(zones.count(False), 6)
         size = {"width": width, "height": height, "compositor": compositor, "request_depth": True}
         depth: list[np.ndarray] = []
-        keep = session_module.depth_without_background
-
-        def spy(z: np.ndarray, far_m: float) -> np.ndarray:
-            depth.append(np.array(z, np.float64))
-            return keep(z, far_m)
-
-        self.enterContext(mock.patch.object(session_module, "depth_without_background", spy))
+        self.enterContext(recorded_depth(depth))
         with running(adapters, _find_godot(), **size) as (s, _, _):
             normal = []
             for p in views + walk:

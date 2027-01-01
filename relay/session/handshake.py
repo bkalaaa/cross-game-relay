@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from relay.compositor.registry import registered_compositor_transports
+from relay.compositor.registry import GPU_WIN32_TRANSPORT, registered_compositor_transports
 from relay.portal.depth import ProjectionRange
 from relay.portal.transforms import PortalFrame
 from relay.transport.framing import (
@@ -22,6 +22,7 @@ from relay.transport.framing import (
     PROTOCOL_VERSION_V10,
     ProtocolError,
 )
+from relay.transport.ring import DEPTH_FORMAT
 from relay.transport.registry import (
     CPU_TRANSPORT,
     SUPPORTED_PLATFORMS,
@@ -32,7 +33,6 @@ from relay.transport.registry import (
 
 _REQUIRED_MANIFEST_FIELDS = ("id", "title", "platforms", "command", "capabilities")
 VALID_OBLIQUE_CLIP_MODES = frozenset({"matrix", "clip_plane", "shader_discard"})
-DEPTH_FORMAT = "R32_SFLOAT"
 # Ids of adapters and worlds also name log files.
 ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 
@@ -97,11 +97,13 @@ def negotiate_hello(
     platform_name: str | None = None,
     available_compositors: set[str] | frozenset[str] | None = None,
     projection: ProjectionRange | None = None,
+    shared_depth: bool = False,
 ) -> dict[str, Any]:
     """Validate an adapter hello message and produce a hello_ack response.
 
     ``projection`` holds the camera near and far planes that the adapter must use. None leaves the
-    adapter's own planes in place.
+    adapter's own planes in place. ``shared_depth`` says that the host can take depth in a shared GPU
+    surface; it is confirmed to an adapter that offers it on the GPU transport.
     """
     if not isinstance(msg, dict) or msg.get("type") != "hello":
         return _reject(ERR_FORMAT_UNSUPPORTED, "Expected 'hello' message")
@@ -158,6 +160,12 @@ def negotiate_hello(
             "capabilities.depth_plane must be a boolean",
             protocol_version=negotiated_version,
         )
+
+    for name, kind, what in (("depth_shared", bool, "a boolean"), ("depth_shared_reason", str, "a string")):
+        if not isinstance(caps.get(name, kind()), kind):
+            return _reject(
+                ERR_FORMAT_UNSUPPORTED, f"capabilities.{name} must be {what}", protocol_version=negotiated_version
+            )
 
     depth_formats = caps.get("depth_formats")
     depth_usable = raw_depth_plane and (
@@ -216,6 +224,9 @@ def negotiate_hello(
         "colorspace": caps.get("colorspace", "srgb_encoded_unorm"),
         "control_mode": caps.get("control_mode") or "host_locomotion",
     }
+    # Only ever mentioned when it is on, so that every other hello_ack stays as it was.
+    if shared_depth and depth_usable and caps.get("depth_shared") and selected_transport == GPU_WIN32_TRANSPORT:
+        selected_features["depth_shared"] = True
 
     ack: dict[str, Any] = {
         "type": "hello_ack",

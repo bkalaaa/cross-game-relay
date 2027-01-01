@@ -66,6 +66,11 @@ class ProjectionRange:
         return ""
 
 
+def background_from_m(far_m: float) -> np.float32:
+    """The depth from which a pixel counts as background: nothing was drawn there."""
+    return np.float32(far_m * (1.0 - 1e-3))
+
+
 def depth_without_background(z_local_m: np.ndarray, far_m: float) -> np.ndarray:
     """Return local depth with background pixels (at the far plane) moved to infinity.
 
@@ -73,7 +78,7 @@ def depth_without_background(z_local_m: np.ndarray, far_m: float) -> np.ndarray:
     planar depth can exceed ``far_m``.
     """
     z = np.asarray(z_local_m, dtype=np.float32)
-    return np.where(z >= np.float32(far_m * (1.0 - 1e-3)), np.float32(np.inf), z)
+    return np.where(z >= background_from_m(far_m), np.float32(np.inf), z)
 
 
 def linearize_depth_std(

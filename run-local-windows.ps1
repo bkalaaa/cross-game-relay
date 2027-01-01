@@ -18,7 +18,8 @@
 
 .EXAMPLE
   .\run-local-windows.ps1 -Play -Transport gpu
-  Plays with shared GPU textures, the GPU compositor and direct GPU present (needs -BuildGdext once).
+  Plays with shared GPU textures, the GPU compositor and direct GPU present (needs -BuildGdext once, and again
+  after an update of sun/gdext; an older build still works, with slower occlusion).
   -Present cpu selects the CPU display path instead; -Present gpu fails rather than falling back to it.
 
 .EXAMPLE

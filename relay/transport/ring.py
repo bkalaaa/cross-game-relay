@@ -35,6 +35,9 @@ _REQUIRED_SURFACE_FIELDS = (
     "sync_kind",
     "sync",
 )
+# A depth plane is a colour texture with one float per pixel: the linear view-space -z in metres.
+DEPTH_FORMAT = "R32_SFLOAT"
+
 _REQUIRED_SLOT_FIELDS = ("slot", "stride_bytes", "offset_bytes", "drm_modifier")
 
 
@@ -123,7 +126,11 @@ class SlotHandle:
 
 @dataclass(frozen=True)
 class SharedSurfaceDesc:
-    """Host-allocated shared-surface descriptor matching Section 4.2 verbatim."""
+    """Host-allocated shared-surface descriptor matching Section 4.2 verbatim.
+
+    A depth surface belongs to the colour surface named in ``color_surface_id``: a frame uses the same
+    slot of both, and the colour surface's fence covers both, so it has no fence handle of its own.
+    """
 
     surface_id: str
     plane: str
@@ -142,6 +149,7 @@ class SharedSurfaceDesc:
     slots: tuple[SlotHandle, ...] = ()
     sync_kind: str = "d3d12_fence"
     sync: dict[str, Any] = field(default_factory=dict)
+    color_surface_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.slots, tuple):
@@ -211,13 +219,26 @@ class SharedSurfaceDesc:
         if not isinstance(self.sync, dict):
             raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "sync must be an object")
 
+        if self.plane == "depth":
+            if self.format != DEPTH_FORMAT:
+                raise ProtocolError(
+                    ERR_FORMAT_UNSUPPORTED, f"A depth surface must be {DEPTH_FORMAT}, got {self.format!r}"
+                )
+            if not isinstance(self.color_surface_id, str) or not self.color_surface_id:
+                raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "A depth surface requires color_surface_id")
+            if self.sync.get("fence_handle") is not None:
+                raise ProtocolError(
+                    ERR_FORMAT_UNSUPPORTED,
+                    "A depth surface has no fence of its own: its colour surface's fence covers it",
+                )
+
         if self.transport == "gpu_win32_nt":
             if self.adapter_luid is None:
                 raise ProtocolError(
                     ERR_FORMAT_UNSUPPORTED,
                     "gpu_win32_nt requires non-null adapter_luid",
                 )
-            if self.sync_kind == "d3d12_fence":
+            if self.sync_kind == "d3d12_fence" and self.plane != "depth":
                 fence_handle = self.sync.get("fence_handle")
                 if not isinstance(fence_handle, str) or not fence_handle:
                     raise ProtocolError(
@@ -293,6 +314,7 @@ class SharedSurfaceDesc:
             "slots": [s.to_wire(self.transport) for s in self.slots],
             "sync_kind": self.sync_kind,
             "sync": dict(self.sync),
+            **({} if self.color_surface_id is None else {"color_surface_id": self.color_surface_id}),
         }
 
     @classmethod
@@ -336,6 +358,7 @@ class SharedSurfaceDesc:
             slots=parsed_slots,
             sync_kind=data["sync_kind"],
             sync=dict(data["sync"]) if isinstance(data["sync"], dict) else data["sync"],
+            color_surface_id=data.get("color_surface_id"),
         )
 
 

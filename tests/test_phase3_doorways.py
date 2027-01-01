@@ -43,12 +43,12 @@ from relay.portal.transforms import (
     RoomBounds,
     move_through_doorways,
 )
-from relay.session import session as session_module
 from relay.session.session import Session
 from relay.session.worlds import WorldGoal, WorldInfo, WorldMap
 from tests.test_phase3_occlusion import (
     _find_godot,
     mock_pair,
+    recorded_depth,
     running,
     surface_rgb,
 )
@@ -869,13 +869,7 @@ class LiveCameraHeightTests(unittest.TestCase):
         adapters = json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8"))
         size = {"width": 320, "height": 180, "request_depth": True, "scene_variant": PILLAR_VARIANT}
         depth: list[np.ndarray] = []
-        keep = session_module.depth_without_background
-
-        def spy(z: np.ndarray, far_m: float) -> np.ndarray:
-            depth.append(np.array(z, np.float64))
-            return keep(z, far_m)
-
-        self.enterContext(mock.patch.object(session_module, "depth_without_background", spy))
+        self.enterContext(recorded_depth(depth))
         with running(adapters, _find_godot(), **size) as (s, _, _):
             for world in s.world_ids:
                 for y in (1.6, 2.4, 0.9):

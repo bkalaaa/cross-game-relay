@@ -18,7 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 import numpy as np
@@ -537,6 +537,22 @@ def _find_godot() -> str:
     return str(found[-1]) if found else ""
 
 
+@contextlib.contextmanager
+def recorded_depth(captured: list[np.ndarray]) -> Iterator[None]:
+    """Append the active world's depth of every frame that any session draws."""
+    draw = session_module.Session.frame
+
+    def frame(session: Any, *args: Any, **kwargs: Any) -> Any:
+        session.capture_depth = True
+        out = draw(session, *args, **kwargs)
+        if session.captured_depth is not None:
+            captured.append(session.captured_depth.astype(np.float64))
+        return out
+
+    with mock.patch.object(session_module.Session, "frame", frame):
+        yield
+
+
 @unittest.skipIf(sys.platform == "win32", "needs a software GL renderer, which Windows runners lack")
 @unittest.skipUnless(_find_godot(), "Godot not found: set GODOT")
 class LiveWorldOcclusionTests(_SilhouetteMixin):
@@ -547,17 +563,12 @@ class LiveWorldOcclusionTests(_SilhouetteMixin):
         adapters = json.loads((_ROOT / "adapters.json").read_text(encoding="utf-8"))
         worlds = [godot_world(), panda_world()]
         captured: list[np.ndarray] = []
-        keep = session_module.depth_without_background
-
-        def spy(z: np.ndarray, far_m: float) -> np.ndarray:
-            captured.append(np.array(z, np.float64))
-            return keep(z, far_m)
 
         with running(
             adapters, godot, width=width, height=height, compositor=compositor,
             request_depth=True, scene_variant=PILLAR_VARIANT,
         ) as (session, err, _):
-            with mock.patch.object(session_module, "depth_without_background", spy):
+            with recorded_depth(captured):
                 for side in (0, 1):
                     captured.clear()
                     self.check_silhouettes(session, side, worlds[side], VIEWS)

@@ -21,6 +21,7 @@ from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 # DXGI / D3D12 constants (Windows SDK dxgiformat.h / d3d12.h)
 DXGI_FORMAT_R8G8B8A8_UNORM = 28
+DXGI_FORMAT_R32_FLOAT = 41
 D3D_FEATURE_LEVEL_11_0 = 0xB000
 GENERIC_ALL = 0x10000000
 
@@ -173,6 +174,7 @@ class D3D12SharedRing:
         self.adapter_luid: str = ""
         self.allocation_size_bytes: int = 0
         self.slot_handles: list[int] = []
+        self.depth_handles: list[int] = []  # Of the optional depth plane: see create_depth_channel().
         self.fence_handle: int = 0
         self._close_fn: Callable[[int], None] = close_fn or close_win32_handle
 
@@ -180,6 +182,7 @@ class D3D12SharedRing:
         self._adapter: ctypes.c_void_p | None = None
         self._device: ctypes.c_void_p | None = None
         self._resources: list[ctypes.c_void_p] = []
+        self._depth_resources: list[ctypes.c_void_p] = []
         self._fence: ctypes.c_void_p | None = None
         self._closed: bool = False
 
@@ -265,113 +268,10 @@ class D3D12SharedRing:
             raise RuntimeError("D3D12CreateDevice returned a null device")
         self._device = device
 
-        res_desc = D3D12_RESOURCE_DESC(
-            Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Alignment=0,
-            Width=self.width,
-            Height=self.height,
-            DepthOrArraySize=1,
-            MipLevels=1,
-            Format=DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc=DXGI_SAMPLE_DESC(Count=1, Quality=0),
-            Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        self._resources, self.slot_handles, self.allocation_size_bytes = self._create_shared_textures(
+            DXGI_FORMAT_R8G8B8A8_UNORM
         )
-
-        # MSVC x64 COM ABI passes a hidden sret buffer pointer immediately after `this`
-        # for C++ virtual methods returning D3D12_RESOURCE_ALLOCATION_INFO by value.
-        alloc_info = D3D12_RESOURCE_ALLOCATION_INFO()
-        get_alloc_info = _com_vtable_fn(
-            device,
-            VT_D3D12_DEVICE_GET_RESOURCE_ALLOCATION_INFO,
-            ctypes.POINTER(D3D12_RESOURCE_ALLOCATION_INFO),
-            [
-                ctypes.POINTER(D3D12_RESOURCE_ALLOCATION_INFO),
-                ctypes.c_uint32,
-                ctypes.c_uint32,
-                ctypes.POINTER(D3D12_RESOURCE_DESC),
-            ],
-        )
-        get_alloc_info(device, ctypes.byref(alloc_info), 0, 1, ctypes.byref(res_desc))
-        alloc_bytes = int(alloc_info.SizeInBytes)
-        min_bytes = self.width * self.height * 4
-        if alloc_bytes == DEVICE_REMOVED_FENCE_VALUE or alloc_bytes < min_bytes:
-            raise RuntimeError(
-                f"GetResourceAllocationInfo returned invalid size {alloc_bytes} "
-                f"(expected >= {min_bytes})"
-            )
-        self.allocation_size_bytes = alloc_bytes
-
-        heap_props = D3D12_HEAP_PROPERTIES(
-            Type=D3D12_HEAP_TYPE_DEFAULT,
-            CPUPageProperties=D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-            MemoryPoolPreference=D3D12_MEMORY_POOL_UNKNOWN,
-            CreationNodeMask=1,
-            VisibleNodeMask=1,
-        )
-        create_committed = _com_vtable_fn(
-            device,
-            VT_D3D12_DEVICE_CREATE_COMMITTED_RESOURCE,
-            ctypes.c_long,
-            [
-                ctypes.POINTER(D3D12_HEAP_PROPERTIES),
-                ctypes.c_uint32,
-                ctypes.POINTER(D3D12_RESOURCE_DESC),
-                ctypes.c_uint32,
-                ctypes.c_void_p,
-                ctypes.POINTER(GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            ],
-        )
-        create_shared_handle = _com_vtable_fn(
-            device,
-            VT_D3D12_DEVICE_CREATE_SHARED_HANDLE,
-            ctypes.c_long,
-            [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-                ctypes.c_wchar_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            ],
-        )
-
-        iid_resource = GUID.from_str(IID_ID3D12Resource)
-        for slot in range(self.slot_count):
-            resource = ctypes.c_void_p()
-            _check_hr(
-                create_committed(
-                    device,
-                    ctypes.byref(heap_props),
-                    D3D12_HEAP_FLAG_SHARED,
-                    ctypes.byref(res_desc),
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    ctypes.byref(iid_resource),
-                    ctypes.byref(resource),
-                ),
-                f"CreateCommittedResource(slot={slot})",
-            )
-            if not resource.value:
-                raise RuntimeError(f"CreateCommittedResource returned null for slot {slot}")
-            self._resources.append(resource)
-
-            nt_handle = ctypes.c_void_p()
-            _check_hr(
-                create_shared_handle(
-                    device,
-                    resource,
-                    None,
-                    GENERIC_ALL,
-                    None,
-                    ctypes.byref(nt_handle),
-                ),
-                f"CreateSharedHandle(slot={slot})",
-            )
-            handle_int = int(nt_handle.value or 0)
-            if not handle_int:
-                raise RuntimeError(f"CreateSharedHandle returned null NT handle for slot {slot}")
-            self.slot_handles.append(handle_int)
+        create_shared_handle = self._create_shared_handle_fn()
 
         create_fence = _com_vtable_fn(
             device,
@@ -417,6 +317,159 @@ class D3D12SharedRing:
             raise RuntimeError("CreateSharedHandle returned null NT handle for fence")
         self.fence_handle = fence_int
 
+    def _create_shared_handle_fn(self) -> Any:
+        return _com_vtable_fn(
+            self._device,
+            VT_D3D12_DEVICE_CREATE_SHARED_HANDLE,
+            ctypes.c_long,
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ],
+        )
+
+    def _create_shared_textures(self, dxgi_format: int) -> tuple[list[ctypes.c_void_p], list[int], int]:
+        """Create one shared texture per slot; return them, their NT handles and the size of each."""
+        res_desc = D3D12_RESOURCE_DESC(
+            Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment=0,
+            Width=self.width,
+            Height=self.height,
+            DepthOrArraySize=1,
+            MipLevels=1,
+            Format=dxgi_format,
+            SampleDesc=DXGI_SAMPLE_DESC(Count=1, Quality=0),
+            Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        )
+
+        # MSVC x64 COM ABI passes a hidden sret buffer pointer immediately after `this`
+        # for C++ virtual methods returning D3D12_RESOURCE_ALLOCATION_INFO by value.
+        alloc_info = D3D12_RESOURCE_ALLOCATION_INFO()
+        get_alloc_info = _com_vtable_fn(
+            self._device,
+            VT_D3D12_DEVICE_GET_RESOURCE_ALLOCATION_INFO,
+            ctypes.POINTER(D3D12_RESOURCE_ALLOCATION_INFO),
+            [
+                ctypes.POINTER(D3D12_RESOURCE_ALLOCATION_INFO),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(D3D12_RESOURCE_DESC),
+            ],
+        )
+        get_alloc_info(self._device, ctypes.byref(alloc_info), 0, 1, ctypes.byref(res_desc))
+        alloc_bytes = int(alloc_info.SizeInBytes)
+        min_bytes = self.width * self.height * 4
+        if alloc_bytes == DEVICE_REMOVED_FENCE_VALUE or alloc_bytes < min_bytes:
+            raise RuntimeError(
+                f"GetResourceAllocationInfo returned invalid size {alloc_bytes} "
+                f"(expected >= {min_bytes})"
+            )
+
+        heap_props = D3D12_HEAP_PROPERTIES(
+            Type=D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperties=D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference=D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask=1,
+            VisibleNodeMask=1,
+        )
+        create_committed = _com_vtable_fn(
+            self._device,
+            VT_D3D12_DEVICE_CREATE_COMMITTED_RESOURCE,
+            ctypes.c_long,
+            [
+                ctypes.POINTER(D3D12_HEAP_PROPERTIES),
+                ctypes.c_uint32,
+                ctypes.POINTER(D3D12_RESOURCE_DESC),
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ],
+        )
+        create_shared_handle = self._create_shared_handle_fn()
+
+        iid_resource = GUID.from_str(IID_ID3D12Resource)
+        resources: list[ctypes.c_void_p] = []
+        handles: list[int] = []
+        try:
+            for slot in range(self.slot_count):
+                resource = ctypes.c_void_p()
+                _check_hr(
+                    create_committed(
+                        self._device,
+                        ctypes.byref(heap_props),
+                        D3D12_HEAP_FLAG_SHARED,
+                        ctypes.byref(res_desc),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        ctypes.byref(iid_resource),
+                        ctypes.byref(resource),
+                    ),
+                    f"CreateCommittedResource(slot={slot})",
+                )
+                if not resource.value:
+                    raise RuntimeError(f"CreateCommittedResource returned null for slot {slot}")
+                resources.append(resource)
+
+                nt_handle = ctypes.c_void_p()
+                _check_hr(
+                    create_shared_handle(
+                        self._device,
+                        resource,
+                        None,
+                        GENERIC_ALL,
+                        None,
+                        ctypes.byref(nt_handle),
+                    ),
+                    f"CreateSharedHandle(slot={slot})",
+                )
+                handle_int = int(nt_handle.value or 0)
+                if not handle_int:
+                    raise RuntimeError(f"CreateSharedHandle returned null NT handle for slot {slot}")
+                handles.append(handle_int)
+        except BaseException:
+            for handle in handles:
+                self._close_fn(handle)
+            for resource in resources:
+                _release_com(resource)
+            raise
+        return resources, handles, alloc_bytes
+
+    def create_depth_channel(
+        self, surface_id: str, color_surface_id: str, origin: str = "top_left"
+    ) -> Win32SharedSurfaceChannel:
+        """Add a depth texture to every slot and construct its channel. The ring's fence covers both."""
+        if self._closed:
+            raise RuntimeError("D3D12SharedRing is closed")
+        if self.depth_handles or self._depth_resources:
+            raise RuntimeError("D3D12SharedRing already has a depth plane")
+        self._depth_resources, self.depth_handles, size = self._create_shared_textures(DXGI_FORMAT_R32_FLOAT)
+        return Win32SharedSurfaceChannel(
+            surface_id=surface_id,
+            color_surface_id=color_surface_id,
+            width=self.width,
+            height=self.height,
+            adapter_luid=self.adapter_luid,
+            source_handles=list(self.depth_handles),
+            slot_count=self.slot_count,
+            origin=origin,
+            allocation_size_bytes=size,
+            frame_timeout_ms=self.frame_timeout_ms,
+            close_fn=self._close_owned_handle,
+        )
+
+    def close_depth(self) -> None:
+        """Idempotently free the depth textures alone. Nothing may use them any more."""
+        for handle in list(getattr(self, "depth_handles", ())):
+            self._close_owned_handle(handle)
+        for resource in getattr(self, "_depth_resources", ()):
+            _release_com(resource)
+        self._depth_resources = []
+
     def fence_completed_value(self) -> int:
         """Query ID3D12Fence::GetCompletedValue()."""
         if self._closed or self._fence is None:
@@ -457,13 +510,13 @@ class D3D12SharedRing:
         if not h:
             return
         owned = False
-        slot_handles = getattr(self, "slot_handles", None)
-        if slot_handles is not None and h in slot_handles:
-            slot_handles.remove(h)
-            owned = True
-        elif getattr(self, "fence_handle", 0) == h:
+        if getattr(self, "fence_handle", 0) == h:
             self.fence_handle = 0
             owned = True
+        for handles in (getattr(self, "slot_handles", []), getattr(self, "depth_handles", [])):
+            if h in handles:
+                handles.remove(h)
+                owned = True
         if owned:
             close_fn = getattr(self, "_close_fn", close_win32_handle)
             close_fn(h)
@@ -496,7 +549,7 @@ class D3D12SharedRing:
             return
         self._closed = True
 
-        handles = list(getattr(self, "slot_handles", ()))
+        handles = [*getattr(self, "slot_handles", ()), *getattr(self, "depth_handles", ())]
         fence_handle = getattr(self, "fence_handle", 0)
         if fence_handle:
             handles.append(fence_handle)
@@ -513,9 +566,11 @@ class D3D12SharedRing:
         self.slot_handles = []
         self.fence_handle = 0
 
-        for resource in getattr(self, "_resources", ()):
+        self.depth_handles = []
+        for resource in (*getattr(self, "_resources", ()), *getattr(self, "_depth_resources", ())):
             _release_com(resource)
         self._resources = []
+        self._depth_resources = []
 
         _release_com(getattr(self, "_fence", None))
         self._fence = None
@@ -538,6 +593,7 @@ class D3D12SharedRing:
 
 __all__ = [
     "DXGI_FORMAT_R8G8B8A8_UNORM",
+    "DXGI_FORMAT_R32_FLOAT",
     "D3D_FEATURE_LEVEL_11_0",
     "GENERIC_ALL",
     "D3D12_RESOURCE_DIMENSION_TEXTURE2D",

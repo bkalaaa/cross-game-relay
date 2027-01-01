@@ -10,6 +10,9 @@
  *   2. draw or copy into the slot's texture,
  *   3. let the queue signal signal_value, and submit (flush) everything,
  *   4. only then send frame_resp with surface_slot and fence_value = signal_value.
+ *
+ * Shared depth (capability "depth_shared"): a second surface_init with plane "depth" describes one more
+ * texture per slot. Write it in step 2, before the one signal of step 3. It has no fence of its own.
  */
 #ifndef RELAY_INTEROP_H
 #define RELAY_INTEROP_H
@@ -50,7 +53,9 @@ typedef struct relay_surface_slot {
     uint32_t stride_bytes;
 } relay_surface_slot;
 
-/* surface_init: a ring of R8G8B8A8_UNORM textures with sRGB-encoded colours, and the fence they share. */
+/* surface_init: a ring of R8G8B8A8_UNORM textures with sRGB-encoded colours, and the fence they share.
+ * With plane "depth" the textures are R32_SFLOAT, with the distance along the direction of view in metres,
+ * and fence_handle is 0: the slots, the size and the fence are those of the colour ring. */
 typedef struct relay_surface {
     uint64_t allocation_size_bytes;
     uint64_t fence_handle; /* NT handle of a shared D3D12 fence. Close it after the import. */
@@ -69,7 +74,7 @@ typedef struct relay_gpu_frame {
     uint64_t wait_value;   /* last slot_release.release_fence_value of this slot, 0 if it was never released */
     uint64_t signal_value; /* from relay_next_fence_value() */
     uint32_t slot;
-    uint32_t reserved;     /* 0 */
+    uint32_t write_depth;  /* 1 if frame_req has depth_surface_id: write the slot's depth texture too */
 } relay_gpu_frame;
 
 /* Fails to compile if a compiler lays a structure out in another way. */
@@ -83,6 +88,14 @@ typedef char relay_check_frame_size[sizeof(relay_gpu_frame) == 32 ? 1 : -1];
 static inline uint64_t relay_next_fence_value(uint64_t last_signal, uint64_t last_release) {
     uint64_t last = last_signal > last_release ? last_signal : last_release;
     return last + 1u + (last & 1u);
+}
+
+/* Metres along the direction of view for a value d of a depth buffer with range 0 to 1. reversed is 1 if
+ * the near plane is at 1. d = 1 (or 0 if reversed), where nothing was drawn, gives far_m. The same formula
+ * belongs in the shader that fills the shared depth texture. */
+static inline float relay_linear_depth(float d, float near_m, float far_m, int reversed) {
+    float t = reversed ? d : 1.0f - d;
+    return near_m * far_m / (near_m + t * (far_m - near_m));
 }
 
 /* Read count hex digits. Returns 0 if one of them is none. */

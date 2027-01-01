@@ -11,6 +11,7 @@ from typing import Any, Callable, Sequence
 from relay.transport.framing import ERR_FORMAT_UNSUPPORTED, ProtocolError
 from relay.transport.handles import close_win32_handle, duplicate_handle_to_child
 from relay.transport.ring import (
+    DEPTH_FORMAT,
     DEFAULT_FRAME_TIMEOUT_MS,
     SharedSurfaceDesc,
     SlotHandle,
@@ -134,7 +135,11 @@ def query_dxgi_primary_adapter_luid() -> str | None:
 
 
 class Win32SharedSurfaceChannel:
-    """Host-side Windows NT shared-surface ring channel with TDR-safe watchdog."""
+    """Host-side Windows NT shared-surface ring channel with TDR-safe watchdog.
+
+    With ``color_surface_id`` it describes the depth plane of that colour surface. Such a channel only
+    hands out and closes handles: the slots and the fence are those of the colour channel.
+    """
 
     def __init__(
         self,
@@ -144,9 +149,10 @@ class Win32SharedSurfaceChannel:
         height: int,
         adapter_luid: str,
         source_handles: Sequence[int],
-        fence_handle: int,
+        fence_handle: int = 0,
         slot_count: int = 3,
         plane: str = "color",
+        color_surface_id: str | None = None,
         origin: str = "top_left",
         handoff_layout: str = "GENERAL",
         allocation_size_bytes: int | None = None,
@@ -163,7 +169,9 @@ class Win32SharedSurfaceChannel:
                 ERR_FORMAT_UNSUPPORTED,
                 f"Expected {slot_count} source_handles, got {len(source_handles)}",
             )
-        if not fence_handle:
+        if color_surface_id is not None:
+            plane = "depth"
+        elif not fence_handle:
             raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "fence_handle must be non-zero")
         if any(not h for h in source_handles):
             raise ProtocolError(ERR_FORMAT_UNSUPPORTED, "All source_handles must be non-zero")
@@ -176,6 +184,7 @@ class Win32SharedSurfaceChannel:
         self.adapter_luid = str(adapter_luid)
         self.slot_count = int(slot_count)
         self.plane = str(plane)
+        self.color_surface_id = color_surface_id
         self.origin = str(origin)
         self.handoff_layout = str(handoff_layout)
         self.stride_bytes = int(stride_bytes) if stride_bytes is not None else self.width * 4
@@ -198,6 +207,7 @@ class Win32SharedSurfaceChannel:
         self.ring: SurfaceRing = self._build_ring(self._source_handles, self._source_fence_handle)
 
     def _build_ring(self, slot_handles: Sequence[int], fence_handle: int) -> SurfaceRing:
+        is_depth = self.color_surface_id is not None
         slots = tuple(
             SlotHandle(
                 slot=i,
@@ -216,8 +226,8 @@ class Win32SharedSurfaceChannel:
             device_uuid=None,
             width=self.width,
             height=self.height,
-            format="R8G8B8A8_UNORM",
-            colorspace="srgb_encoded_unorm",
+            format=DEPTH_FORMAT if is_depth else "R8G8B8A8_UNORM",
+            colorspace="none" if is_depth else "srgb_encoded_unorm",
             origin=self.origin,
             handoff_layout=self.handoff_layout,
             allocation_size_bytes=self.allocation_size_bytes,
@@ -225,7 +235,8 @@ class Win32SharedSurfaceChannel:
             slot_count=self.slot_count,
             slots=slots,
             sync_kind="d3d12_fence",
-            sync={"fence_handle": f"0x{int(fence_handle):08X}"},
+            sync={} if is_depth else {"fence_handle": f"0x{int(fence_handle):08X}"},
+            color_surface_id=self.color_surface_id,
         )
         return SurfaceRing(desc)
 
@@ -238,7 +249,8 @@ class Win32SharedSurfaceChannel:
         if self._host_handles_closed:
             raise RuntimeError(f"Host handles for surface {self.surface_id!r} are already closed")
         dup_slots = [self._dup_fn(h, int(child_pid)) for h in self._source_handles]
-        dup_fence = self._dup_fn(self._source_fence_handle, int(child_pid))
+        fence = self._source_fence_handle
+        dup_fence = self._dup_fn(fence, int(child_pid)) if fence else 0
         self.exported_handles = {
             "child_pid": int(child_pid),
             "slots": tuple(dup_slots),

@@ -67,6 +67,7 @@ EXPECTED_CONFORMANCE_CHECKS = (
     "memory_growth",
     "clean_shutdown",
     "depth_plane",
+    "shared_depth",
     "exit_clip",
     "capability_fallback",
     "rejection",

@@ -117,7 +117,12 @@
     },
     "request_depth": {
       "type": "boolean",
-      "description": "Send an inline R32_SFLOAT depth plane: planar camera-space -z in metres, in the negotiated row order."
+      "description": "Also send R32_SFLOAT depth: planar camera-space -z in metres, in the negotiated row order. Inline, or in the slot if depth_surface_id is there."
+    },
+    "depth_surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Only with request_depth and surface_slot: write the depth into the same slot of this ring instead of sending it inline."
     },
     "telemetry": {
       "type": "boolean"

@@ -25,6 +25,8 @@ var handshake_done = false
 var req_debug_barcode = false
 var rx_buf := PackedByteArray()
 const MAX_CONTROL_MSG = 1048576
+const SEND_CHUNK = 1048576
+const SEND_SPIN_US = 2000
 const ERR_HANDLE_IMPORT = 2002
 const BARCODE_BITS = 16
 const BARCODE_ROW_HEIGHT = 8
@@ -38,6 +40,13 @@ var gpu_width = 0
 var gpu_height = 0
 var gpu_slot_ptrs := PackedInt64Array()
 var gpu_slot_rd_rids: Array[RID] = []
+# The optional depth plane of the ring. Its methods came with version 2 of the extension, which the user
+# builds: an older build still shares the colour, and the depth then goes inline.
+const MIN_DEPTH_INTEROP_VERSION = 2
+var gpu_depth_problem = "the GPU transport is not available"
+var gpu_depth_surface_id = ""
+var req_depth_surface_id = ""
+var depth_preview: TextureRect = null
 var gpu_use_experimental_rd_copy = false
 var gpu_release_fences := {}
 var gpu_waited_fences := {}
@@ -190,28 +199,29 @@ func _send_all(bytes: PackedByteArray) -> bool:
     var total = bytes.size()
     var sent = 0
     var t_start_us = Time.get_ticks_usec()
+    var t_progress_us = t_start_us
     while sent < total:
         peer.poll()
         var status = peer.get_status()
         if status != StreamPeerTCP.STATUS_CONNECTED:
             return false
-        var end_idx = mini(sent + 262144, total)
-        var chunk = bytes.slice(sent, end_idx)
-        var res = peer.put_partial_data(chunk)
-        var err = res[0]
-        var n = res[1]
-        if err == ERR_BUSY:
-            if Time.get_ticks_usec() - t_start_us > 5000000:
+        var chunk = bytes if sent == 0 and total <= SEND_CHUNK else bytes.slice(sent, mini(sent + SEND_CHUNK, total))
+        var n = 0
+        while n == 0:
+            var res = peer.put_partial_data(chunk)
+            if res[0] != OK and res[0] != ERR_BUSY:
                 return false
-            OS.delay_usec(100)
-            continue
-        if err != OK:
-            return false
+            n = res[1] if res[0] == OK else 0
+            var now_us = Time.get_ticks_usec()
+            if n > 0:
+                t_progress_us = now_us
+            elif now_us - t_start_us > 5000000:
+                return false
+            elif now_us - t_progress_us > SEND_SPIN_US:
+                # On Windows no sleep is shorter than about 1 ms, and a large plane fills the socket many
+                # times over. So give the host, which is reading, a moment before sleeping at all.
+                OS.delay_usec(100)
         sent += n
-        if sent < total and n == 0:
-            if Time.get_ticks_usec() - t_start_us > 5000000:
-                return false
-            OS.delay_usec(100)
     return true
 
 func _pump_rx():
@@ -635,6 +645,9 @@ func _try_init_gpu_interop() -> void:
     if not bool(interop.call("init_from_device", dev_ptr, queue_ptr)):
         push_warning("RelayD3D12Interop init_from_device failed: " + str(interop.call("get_last_error")))
         return
+    _use_gpu_interop(interop, rd)
+
+func _use_gpu_interop(interop, rd: RenderingDevice) -> void:
     var luid = str(interop.call("get_adapter_luid"))
     if luid == "":
         return
@@ -642,6 +655,17 @@ func _try_init_gpu_interop() -> void:
     gpu_rd = rd
     gpu_adapter_luid = luid
     gpu_capable = true
+    var version = int(interop.call("get_interop_version")) if interop.has_method("get_interop_version") else 1
+    if version < MIN_DEPTH_INTEROP_VERSION:
+        gpu_depth_problem = (
+            "sun/bin/relay_godot_interop.dll is version %d, shared depth needs version %d: "
+            + "rebuild it with run-local-windows.bat -BuildGdext"
+        ) % [version, MIN_DEPTH_INTEROP_VERSION]
+        push_warning(gpu_depth_problem)
+    elif OS.get_environment("RELAY_GODOT_EXPERIMENTAL_RD_COPY") == "1":
+        gpu_depth_problem = "RELAY_GODOT_EXPERIMENTAL_RD_COPY=1 copies only the colour"
+    else:
+        gpu_depth_problem = ""
 
 func _cleanup_gpu_ring() -> void:
     if gpu_rd != null:
@@ -651,7 +675,8 @@ func _cleanup_gpu_ring() -> void:
     gpu_slot_rd_rids.clear()
     gpu_slot_ptrs = PackedInt64Array()
     if gpu_interop != null:
-        gpu_interop.call("close_ring")
+        gpu_interop.call("close_ring") # Also closes the depth plane.
+    gpu_depth_surface_id = ""
     gpu_active = false
     gpu_surface_id = ""
     gpu_width = 0
@@ -756,6 +781,57 @@ func _handle_surface_init(msg: Dictionary) -> void:
     gpu_active = true
     _send_v02({"type": "surface_ack", "surface_id": sid, "ok": true})
 
+func _open_depth_surface(msg: Dictionary) -> String:
+    # Returns what is wrong, or "". Every handle is closed in any case, by the extension once it has them.
+    var handles := PackedInt64Array()
+    for entry in msg.get("slots", []):
+        handles.append(_parse_handle(entry.get("handle", 0)))
+    if gpu_interop == null or gpu_depth_problem != "":
+        return gpu_depth_problem # The host does not ask then.
+    var problem = ""
+    if not bool(gpu_interop.call("open_depth_ring", handles)):
+        problem = str(gpu_interop.call("get_last_error"))
+    elif str(msg.get("color_surface_id", "")) != gpu_surface_id:
+        problem = "color_surface_id does not name the open colour surface"
+    elif str(msg.get("format", "")) != "R32_SFLOAT" or str(msg.get("origin", "")) != "top_left":
+        problem = "expected an R32_SFLOAT depth surface with its origin at the top left"
+    elif int(msg.get("width", 0)) != target_width or int(msg.get("height", 0)) != target_height:
+        problem = "the depth surface does not have the size of the depth pass"
+    if problem != "":
+        _close_depth_surface()
+    return problem
+
+func _close_depth_surface() -> void:
+    gpu_depth_surface_id = ""
+    if gpu_interop != null and gpu_depth_problem == "":
+        gpu_interop.call("open_depth_ring", PackedInt64Array()) # Closes the plane, and fails to open none.
+
+func _handle_depth_surface_init(msg: Dictionary) -> void:
+    var sid = str(msg.get("surface_id", ""))
+    var ack = {"type": "surface_ack", "surface_id": sid, "ok": true}
+    var problem = _open_depth_surface(msg)
+    if problem != "":
+        ack["ok"] = false
+        ack["error"] = problem
+    else:
+        gpu_depth_surface_id = sid
+        _keep_depth_output_sampled()
+    _send_v02(ack)
+
+func _keep_depth_output_sampled() -> void:
+    # The copy assumes the same of the depth pass's output as of the colour: that sampling it was the
+    # last thing the frame did. The window draws one pixel of it, behind the preview.
+    if depth_out == null:
+        _create_depth_pass()
+    if depth_preview != null:
+        return
+    depth_preview = TextureRect.new()
+    depth_preview.texture = depth_out.get_texture()
+    depth_preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+    depth_preview.size = Vector2.ONE
+    depth_preview.z_index = -1
+    root.add_child(depth_preview)
+
 func _handle_slot_release(msg: Dictionary) -> void:
     if not gpu_active:
         return
@@ -769,6 +845,9 @@ func _handle_slot_release(msg: Dictionary) -> void:
         gpu_release_fences[slot] = rel_val
 
 func _handle_surface_teardown(msg: Dictionary) -> void:
+    if gpu_depth_surface_id != "" and str(msg.get("surface_id", "")) == gpu_depth_surface_id:
+        _close_depth_surface()
+        return
     if msg.has("surface_id") and gpu_surface_id != "" and str(msg["surface_id"]) != gpu_surface_id:
         return
     _cleanup_gpu_ring()
@@ -811,6 +890,7 @@ func hello_v02():
             "colorspace": "srgb_encoded_unorm",
             "depth_plane": true,
             "depth_formats": ["R32_SFLOAT"],
+            "depth_shared": gpu_capable and gpu_depth_problem == "",
             "oblique_clip": ["matrix"] if RenderingServer.has_method(SET_PROJECTIONS) else [],
             "control_mode": "host_locomotion",
             "platforms": ["windows", "linux"],
@@ -818,6 +898,8 @@ func hello_v02():
         },
         "theme": {"title": "SOL   /   GODOT"}
     }
+    if gpu_capable and gpu_depth_problem != "":
+        hello_msg["capabilities"]["depth_shared_reason"] = gpu_depth_problem
     if gpu_capable and gpu_adapter_luid != "":
         hello_msg["adapter_luid"] = gpu_adapter_luid
     if scene_variant != "":
@@ -887,7 +969,10 @@ func _process(_dt):
                     return false
                 continue
             if mtype == "surface_init":
-                _handle_surface_init(msg)
+                if str(msg.get("plane", "color")) == "depth":
+                    _handle_depth_surface_init(msg)
+                else:
+                    _handle_surface_init(msg)
                 continue
             if mtype == "slot_release":
                 _handle_slot_release(msg)
@@ -907,6 +992,7 @@ func _process(_dt):
             req_debug_barcode = bool(msg.get("debug_barcode", false))
             req_surface_slot = int(msg["surface_slot"]) if msg.has("surface_slot") else -1
             req_surface_id = str(msg.get("surface_id", ""))
+            req_depth_surface_id = str(msg.get("depth_surface_id", ""))
             var cam = msg.get("camera", {})
             var cx = float(cam.get("x", 0.0))
             var cy = float(cam.get("y", 1.6))
@@ -987,6 +1073,8 @@ func reply():
         var rd_tex_rid: RID = RenderingServer.texture_get_rd_texture(scene_viewport.get_texture().get_rid())
         var ok_gpu = false
         var used_rd_copy = false
+        # The depth of this frame goes into the same slot, if the host asked for that in this request.
+        var shared_depth_id = gpu_depth_surface_id if req_depth and req_depth_surface_id == gpu_depth_surface_id else ""
         if gpu_use_experimental_rd_copy and slot_idx < gpu_slot_rd_rids.size() and gpu_slot_rd_rids[slot_idx].is_valid() and rd_tex_rid.is_valid():
             var src_fmt = gpu_rd.texture_get_format(rd_tex_rid)
             var fmt_ok = (
@@ -1029,15 +1117,33 @@ func reply():
 
         if not used_rd_copy:
             var src_res_ptr = int(gpu_rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_TEXTURE, rd_tex_rid, 0))
-            ok_gpu = bool(gpu_interop.call(
-                "copy_texture_and_signal",
-                src_res_ptr,
-                slot_idx,
-                gpu_width,
-                gpu_height,
-                write_fence,
-                wait_val
-            ))
+            if shared_depth_id != "":
+                var depth_rid: RID = RenderingServer.texture_get_rd_texture(depth_out.get_texture().get_rid())
+                ok_gpu = bool(gpu_interop.call(
+                    "copy_frame_and_signal",
+                    src_res_ptr,
+                    int(gpu_rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_TEXTURE, depth_rid, 0)),
+                    slot_idx,
+                    gpu_width,
+                    gpu_height,
+                    write_fence,
+                    wait_val
+                ))
+                if not ok_gpu:
+                    # Go on with the colour. The host reports that the depth comes inline from now on.
+                    push_warning("Shared depth copy failed: " + str(gpu_interop.call("get_last_error")))
+                    _close_depth_surface()
+                    shared_depth_id = ""
+            if shared_depth_id == "":
+                ok_gpu = bool(gpu_interop.call(
+                    "copy_texture_and_signal",
+                    src_res_ptr,
+                    slot_idx,
+                    gpu_width,
+                    gpu_height,
+                    write_fence,
+                    wait_val
+                ))
             if ok_gpu and wait_val > 0:
                 gpu_waited_fences[slot_idx] = wait_val
 
@@ -1066,8 +1172,11 @@ func reply():
         }
         var depth_data := PackedByteArray()
         var t_depth_start_us = Time.get_ticks_usec()
-        if req_depth:
-            # Depth has no shared GPU plane yet: it is read back and sent inline, which stalls the GPU.
+        if shared_depth_id != "":
+            gpu_resp["depth_surface_id"] = shared_depth_id
+            gpu_resp["projection"] = _projection()
+        elif req_depth:
+            # Without a shared depth plane it is read back and sent inline, which stalls the GPU.
             depth_data = _read_depth_r32f()
         if not depth_data.is_empty():
             gpu_resp["inline_planes"] = [{"plane": "depth", "format": "R32_SFLOAT", "byte_len": depth_data.size()}]
@@ -1075,7 +1184,7 @@ func reply():
         if req_telemetry:
             gpu_resp["telemetry"] = {
                 "render_us": int(t_render_us),
-                "readback_us": int(Time.get_ticks_usec() - t_depth_start_us) if req_depth else 0,
+                "readback_us": int(Time.get_ticks_usec() - t_depth_start_us) if not depth_data.is_empty() else 0,
                 "convert_us": int(t_copy_us),
                 "ipc_send_us": int(last_ipc_send_us),
                 "frames_drawn": int(frames_drawn)

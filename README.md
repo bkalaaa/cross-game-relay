@@ -73,7 +73,7 @@ python relay.py --no-occlusion
 
 Objects in front of the doorway hide it: the worlds' own columns and crystals, and the test pillar that `--scene-variant foreground_pillar` adds. This needs protocol `v0.2` or newer. `--protocol v0.1` still works, without occlusion.
 
-**Occlusion costs frame time.** The world you stand in sends its depth through the CPU, also with `--transport gpu`: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. On an RTX 3060 Ti with `--transport gpu` that adds about `5 ms` to a frame at the default `640x360`, but `72 ms` at 1080p, which leaves about 13 frames per second. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`). A depth plane shared on the GPU is planned to remove this copy.
+**Occlusion costs frame time.** Without a GPU transport, the world you stand in sends its depth through the CPU: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. On an RTX 3060 Ti that made a frame with `--transport gpu` about `5 ms` longer at the default `640x360` and `72 ms` longer at 1080p. With `--transport gpu` both worlds share their depth on the GPU instead, and nothing is copied back. This is new and has not run on real hardware yet. Sun needs its extension rebuilt for it (`.\run-local-windows.bat -BuildGdext`); with an older build it says so and sends its depth as before. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`).
 
 `--check`, `--bench` and `--barcode-sweep` do not change their defaults: protocol `v0.1`, occlusion off. That keeps results comparable with earlier runs. Add `--protocol v0.2 --occlusion` to include it. Every run says whether occlusion is on, and the benchmark and barcode files record it.
 
@@ -111,7 +111,7 @@ python test_geometry.py
 python relay.py --check
 ```
 
-On a Windows PC with an NVIDIA GPU, `.\run-local-windows.bat -VerifyPhase3` checks occlusion, exit clipping, both doorways and frame times on the GPU path in a few minutes. It prints one line per check and writes `report.md` to `%TEMP%\relay-phase3`.
+On a Windows PC with an NVIDIA GPU, `.\run-local-windows.bat -VerifyPhase3` checks occlusion, the shared depth plane, exit clipping, both doorways and frame times on the GPU path in a few minutes. It prints one line per check and writes `report.md` to `%TEMP%\relay-phase3`.
 
 ## Documentation & Agent Guardrails
 

@@ -20,6 +20,7 @@ constexpr UINT kWidth = 67; // Deliberately not a multiple of the 256-byte row p
 constexpr UINT kHeight = 41;
 constexpr UINT kSlots = 3;
 constexpr UINT kRounds = 2;
+constexpr UINT kDepthSeed = 100;
 constexpr UINT kRowPitch = (kWidth * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) &
     ~static_cast<UINT>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
 constexpr DWORD kTimeoutMs = 10000;
@@ -289,11 +290,13 @@ struct WarpFixture {
         return loc;
     }
 
-    static D3D12_TEXTURE_COPY_LOCATION buffer_location(ID3D12Resource *res) {
+    static D3D12_TEXTURE_COPY_LOCATION buffer_location(
+        ID3D12Resource *res, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM
+    ) {
         D3D12_TEXTURE_COPY_LOCATION loc = {};
         loc.pResource = res;
         loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        loc.PlacedFootprint.Footprint.Format = format;
         loc.PlacedFootprint.Footprint.Width = kWidth;
         loc.PlacedFootprint.Footprint.Height = kHeight;
         loc.PlacedFootprint.Footprint.Depth = 1;
@@ -323,9 +326,11 @@ struct WarpFixture {
     }
 
     // Slots are SIMULTANEOUS_ACCESS textures in COMMON, so they promote to COPY_SOURCE implicitly.
-    void require_slot_matches(ID3D12Resource *slot_res, UINT seed, const std::string &label) {
+    void require_slot_matches(
+        ID3D12Resource *slot_res, UINT seed, const std::string &label, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM
+    ) {
         begin();
-        copy_to_readback(slot_res);
+        copy_to_readback(slot_res, format);
         submit_and_wait();
         require_readback_matches(seed, label);
     }
@@ -340,8 +345,8 @@ struct WarpFixture {
         require_readback_matches(seed, label);
     }
 
-    void copy_to_readback(ID3D12Resource *res) {
-        const D3D12_TEXTURE_COPY_LOCATION dst_loc = buffer_location(readback);
+    void copy_to_readback(ID3D12Resource *res, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+        const D3D12_TEXTURE_COPY_LOCATION dst_loc = buffer_location(readback, format);
         const D3D12_TEXTURE_COPY_LOCATION src_loc = texture_location(res);
         list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
     }
@@ -383,18 +388,16 @@ void require_rejected(
     std::printf("[warp] rejected as expected: %s\n", err.c_str());
 }
 
-// One full producer session; enhanced selects the barrier model of both the source and the interop.
-void run_session(WarpFixture &gpu, bool enhanced) {
-    const std::string model = enhanced ? "enhanced barriers" : "legacy barriers";
-
-    // Host side: same resource and heap flags as relay/transport/d3d12_ring.py.
-    ID3D12Resource *slots[kSlots] = {};
-    std::vector<int64_t> slot_handles;
+// Host side: same resource and heap flags as relay/transport/d3d12_ring.py.
+std::vector<int64_t> create_shared_slots(
+    WarpFixture &gpu, DXGI_FORMAT format, UINT height, ID3D12Resource *(&slots)[kSlots]
+) {
+    std::vector<int64_t> handles;
     for (UINT i = 0; i < kSlots; ++i) {
         slots[i] = gpu.create_texture(
             kWidth,
-            kHeight,
-            DXGI_FORMAT_R8G8B8A8_UNORM,
+            height,
+            format,
             D3D12_HEAP_FLAG_SHARED,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
             D3D12_RESOURCE_STATE_COMMON
@@ -404,8 +407,25 @@ void run_session(WarpFixture &gpu, bool enhanced) {
             gpu.device->CreateSharedHandle(slots[i], nullptr, GENERIC_ALL, nullptr, &handle),
             "CreateSharedHandle(slot)"
         );
-        slot_handles.push_back(to_i64(handle));
+        handles.push_back(to_i64(handle));
     }
+    return handles;
+}
+
+void require_depth_ring_refused(RelayD3D12Interop &interop, const std::vector<int64_t> &handles, const char *why) {
+    require(!interop.open_depth_ring(handles), std::string("open_depth_ring should fail with: ") + why);
+    const std::string err = interop.get_last_error();
+    require(err.find(why) != std::string::npos, std::string("Expected '") + why + "' in error: " + err);
+    std::printf("[warp] rejected as expected: %s\n", err.c_str());
+}
+
+// One full producer session; enhanced selects the barrier model of both the source and the interop.
+void run_session(WarpFixture &gpu, bool enhanced) {
+    const std::string model = enhanced ? "enhanced barriers" : "legacy barriers";
+
+    ID3D12Resource *slots[kSlots] = {};
+    ID3D12Resource *depth_slots[kSlots] = {};
+    std::vector<int64_t> slot_handles = create_shared_slots(gpu, DXGI_FORMAT_R8G8B8A8_UNORM, kHeight, slots);
     ID3D12Fence *shared_fence = nullptr;
     check_hr(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared_fence)), "CreateFence(shared)");
     HANDLE fence_handle = nullptr;
@@ -430,15 +450,42 @@ void run_session(WarpFixture &gpu, bool enhanced) {
     require(opened == kSlots, "open_shared_ring: " + interop.get_last_error());
 
     const SourceTexture src = gpu.create_source(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_TYPELESS, enhanced);
+    // The depth pass's output: float32 bits in an RGBA8 render target.
+    const SourceTexture depth_src = gpu.create_source(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_TYPELESS, enhanced);
+    require(
+        !interop.copy_frame_and_signal(to_i64(src.res), to_i64(depth_src.res), 0, kWidth, kHeight, 1, 0) &&
+            shared_fence->GetCompletedValue() == 0,
+        "Depth was accepted without a depth ring"
+    );
+    require_depth_ring_refused(
+        interop,
+        create_shared_slots(gpu, DXGI_FORMAT_R8G8B8A8_UNORM, kHeight, depth_slots),
+        "requires R32_FLOAT textures"
+    );
+    require_depth_ring_refused(
+        interop,
+        create_shared_slots(gpu, DXGI_FORMAT_R32_FLOAT, kHeight - 1, depth_slots),
+        "of the colour ring's size"
+    );
+    require_depth_ring_refused(interop, {}, "one handle per slot");
+    require(
+        interop.open_depth_ring(create_shared_slots(gpu, DXGI_FORMAT_R32_FLOAT, kHeight, depth_slots)),
+        "open_depth_ring: " + interop.get_last_error()
+    );
     UINT64 write_fence = 1;
     UINT64 release_fence = 0;
+    UINT depth_seeds[kSlots] = {};
     for (UINT round = 0; round < kRounds; ++round) {
         for (UINT slot = 0; slot < kSlots; ++slot) {
             const UINT seed = round * kSlots + slot + 1;
             const std::string label = model + " round " + std::to_string(round) + " slot " + std::to_string(slot);
             gpu.fill_source(src, seed);
-            const bool copied = interop.copy_texture_and_signal(
+            // Every second frame asks for no depth. Its slot of the depth plane must stay untouched.
+            const bool with_depth = seed % 2 == 1;
+            gpu.fill_source(depth_src, seed + kDepthSeed);
+            const bool copied = interop.copy_frame_and_signal(
                 to_i64(src.res),
+                with_depth ? to_i64(depth_src.res) : 0,
                 slot,
                 kWidth,
                 kHeight,
@@ -458,11 +505,44 @@ void run_session(WarpFixture &gpu, bool enhanced) {
             WarpFixture::wait_fence_cpu(shared_fence, write_fence, "shared write fence");
             gpu.require_slot_matches(slots[slot], seed, label + " (slot)");
             gpu.require_source_reusable(src, seed, label + " (source after copy)");
+            if (with_depth) {
+                depth_seeds[slot] = seed + kDepthSeed;
+            }
+            if (depth_seeds[slot] != 0) {
+                gpu.require_slot_matches(depth_slots[slot], depth_seeds[slot], label + " (depth slot)", DXGI_FORMAT_R32_FLOAT);
+            }
+            gpu.require_source_reusable(depth_src, seed + kDepthSeed, label + " (depth source after copy)");
             release_fence = write_fence + 1;
             write_fence += 2;
         }
     }
-    std::printf("[warp] %s: %u copies matched byte for byte\n", model.c_str(), kRounds * kSlots);
+    std::printf("[warp] %s: %u copies matched byte for byte, colour and depth\n", model.c_str(), kRounds * kSlots);
+
+    // A depth source of another size would leave a part of an older frame in the slot.
+    require(
+        !interop.copy_frame_and_signal(
+            to_i64(src.res),
+            to_i64(gpu.create_source(kWidth - 3, kHeight, DXGI_FORMAT_R8G8B8A8_TYPELESS, enhanced).res),
+            0,
+            kWidth,
+            kHeight,
+            static_cast<int64_t>(write_fence),
+            0
+        ) && shared_fence->GetCompletedValue() < write_fence,
+        "A depth source of the wrong size was accepted"
+    );
+    std::printf("[warp] rejected as expected: %s\n", interop.get_last_error().c_str());
+    // The colour ring goes on without its depth plane.
+    interop.close_depth_ring();
+    gpu.fill_source(src, 99);
+    require(
+        interop.copy_texture_and_signal(
+            to_i64(src.res), 0, kWidth, kHeight, static_cast<int64_t>(write_fence), 0
+        ),
+        "Colour copy after close_depth_ring: " + interop.get_last_error()
+    );
+    WarpFixture::wait_fence_cpu(shared_fence, write_fence, "shared write fence");
+    gpu.require_slot_matches(slots[0], 99, model + " after close_depth_ring");
 
     require_rejected(
         interop,
@@ -514,6 +594,6 @@ int main() {
         std::printf("[warp] FAIL: %s\n", exc.what());
         return 1;
     }
-    std::printf("[warp] PASS: RelayD3D12Interop typeless copy, fence and rejection checks [SW: WARP]\n");
+    std::printf("[warp] PASS: RelayD3D12Interop colour and depth copy, fence and rejection checks [SW: WARP]\n");
     return 0;
 }

@@ -61,6 +61,10 @@ _RING = {
     "slots": [{"slot": 0, "handle": "0x00001A2C", "stride_bytes": 16, "offset_bytes": 0, "drm_modifier": None}],
     "sync_kind": "d3d12_fence", "sync": {"fence_handle": "0x00001A40"},
 }
+_DEPTH_RING = {
+    **_RING, "surface_id": "w_depth", "plane": "depth", "color_surface_id": "w_color", "format": "R32_SFLOAT",
+    "colorspace": "none", "sync": {},
+}
 # One right message of each type, with the fields that are not obvious from the schema's ``required``.
 EXAMPLES: dict[str, dict[str, Any]] = {
     "hello": {
@@ -142,6 +146,14 @@ class SchemaTests(unittest.TestCase):
             ("surface_init", "slots.0", {"slot": 0, "stride_bytes": 16, "offset_bytes": 0, "drm_modifier": None}),
             ("surface_init", "sync", {}),
             ("surface_init", "sync_kind", "timeline_fence"),
+            ("surface_init", "format", "R32_SFLOAT"),
+            ("surface_init", "colorspace", "none"),
+            ("surface_init", "plane", "depth"),
+            ("hello", "capabilities.depth_shared", 1),
+            ("hello", "capabilities.depth_shared_reason", 1),
+            ("hello_ack", "selected_features.depth_shared", "yes"),
+            ("frame_req", "depth_surface_id", ""),
+            ("frame_resp", "depth_surface_id", 3),
             ("surface_ack", "ok", False),
             ("slot_release", "slot", -1),
             ("heartbeat", "seq", "1"),
@@ -151,6 +163,12 @@ class SchemaTests(unittest.TestCase):
                 self.assertTrue(message_problems(_set(EXAMPLES[kind], path, value)))
         self.assertTrue(message_problems({"type": "configure_portal"}))
         self.assertTrue(message_problems({"type": "../hello"}))
+
+    def test_a_depth_ring_names_its_colour_ring_and_has_no_fence(self) -> None:
+        self.assertEqual(message_problems(_DEPTH_RING, documented_only=True), [])
+        for name, value in (("format", "R8G8B8A8_UNORM"), ("colorspace", "srgb_encoded_unorm"), ("color_surface_id", "")):
+            self.assertTrue(message_problems({**_DEPTH_RING, name: value}), name)
+        self.assertTrue(message_problems({k: v for k, v in _DEPTH_RING.items() if k != "color_surface_id"}))
 
     def test_new_fields_are_allowed_but_reported_as_undocumented(self) -> None:
         for kind, msg in EXAMPLES.items():

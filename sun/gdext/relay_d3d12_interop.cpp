@@ -24,6 +24,12 @@
 
 namespace {
 
+// What world.gd may expect of this build. Raise it with every method that is added or changed, and the
+// script's MIN_DEPTH_INTEROP_VERSION or a new constant like it with what needs that method. A build
+// from before this constant has no get_interop_version() and counts as version 1.
+//   2: open_depth_ring, copy_frame_and_signal
+constexpr int64_t kInteropVersion = 2;
+
 constexpr uint32_t kAllocCount = 3;
 constexpr DWORD kInternalFenceTimeoutMs = 2000;
 constexpr DWORD kCloseRingWaitTimeoutMs = 500;
@@ -614,8 +620,72 @@ public:
         return true;
     }
 
+    // Opens the optional depth plane of the open ring: one R32_FLOAT texture per slot. Takes ownership
+    // of the handles like open_shared_ring(), and first closes a depth plane opened before. If it
+    // fails, the colour ring stays usable.
+    bool open_depth_ring(const std::vector<int64_t> &slot_handles) {
+        close_depth_ring();
+        last_error_.clear();
+
+        std::string error;
+        if (device_ == nullptr || slot_resources_.empty()) {
+            error = "open_depth_ring called before open_shared_ring";
+        } else if (slot_handles.size() != slot_resources_.size()) {
+            error = "open_depth_ring requires one handle per slot of the colour ring";
+        }
+        for (size_t i = 0; i < slot_handles.size(); ++i) {
+            const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(slot_handles[i]));
+            if (!is_valid_handle(handle)) {
+                if (error.empty()) {
+                    error = "open_depth_ring received an invalid handle";
+                }
+                continue;
+            }
+            if (error.empty()) {
+                ID3D12Resource *res = nullptr;
+                const HRESULT hr = device_->OpenSharedHandle(handle, IID_PPV_ARGS(&res));
+                if (FAILED(hr) || res == nullptr) {
+                    error = format_hresult("OpenSharedHandle(depth)", hr);
+                } else {
+                    depth_resources_.push_back(res);
+                    const D3D12_RESOURCE_DESC desc = res->GetDesc();
+                    const D3D12_RESOURCE_DESC color = slot_resources_[i]->GetDesc();
+                    if (desc.Format != DXGI_FORMAT_R32_FLOAT || desc.Width != color.Width ||
+                        desc.Height != color.Height) {
+                        error = "open_depth_ring requires R32_FLOAT textures of the colour ring's size";
+                    }
+                }
+            }
+            CloseHandle(handle); // Exactly once, used or not.
+        }
+        if (error.empty()) {
+            error = create_depth_buffer(slot_resources_[0]->GetDesc());
+        }
+        if (!error.empty()) {
+            close_depth_ring();
+            last_error_ = error;
+            return false;
+        }
+        return true;
+    }
+
     bool copy_texture_and_signal(
         int64_t src_res_ptr,
+        int64_t slot_idx,
+        int64_t width,
+        int64_t height,
+        int64_t write_fence,
+        int64_t wait_fence_val
+    ) {
+        return copy_frame_and_signal(src_res_ptr, 0, slot_idx, width, height, write_fence, wait_fence_val);
+    }
+
+    // Copies colour and, if depth_res_ptr is not 0, depth into the same slot in one command list, then
+    // signals write_fence once: nobody can see one of them without the other. The depth source is an
+    // RGBA8 texture whose four bytes are the float32 bits of the depth in metres.
+    bool copy_frame_and_signal(
+        int64_t src_res_ptr,
+        int64_t depth_res_ptr,
         int64_t slot_idx,
         int64_t width,
         int64_t height,
@@ -687,6 +757,32 @@ public:
             return false;
         }
 
+        auto *depth_res = reinterpret_cast<ID3D12Resource *>(static_cast<uintptr_t>(depth_res_ptr));
+        if (depth_res != nullptr) {
+            if (depth_resources_.empty()) {
+                last_error_ = "copy_frame_and_signal received depth without an open depth ring";
+                return false;
+            }
+            // The whole slot is written, so that it never shows a part of an older frame.
+            const D3D12_RESOURCE_DESC desc = depth_res->GetDesc();
+            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !is_rgba8_unorm_family(desc.Format) ||
+                desc.Width != dst_desc.Width || desc.Height != dst_desc.Height) {
+                char buf[192] = {};
+                std::snprintf(
+                    buf,
+                    sizeof(buf),
+                    "copy_frame_and_signal requires an RGBA8 depth source of %llux%u, got format=%u %llux%u",
+                    static_cast<unsigned long long>(dst_desc.Width),
+                    static_cast<unsigned int>(dst_desc.Height),
+                    static_cast<unsigned int>(desc.Format),
+                    static_cast<unsigned long long>(desc.Width),
+                    static_cast<unsigned int>(desc.Height)
+                );
+                last_error_ = buf;
+                return false;
+            }
+        }
+
         if (wait_fence_val > 0) {
             const HRESULT whr = queue_->Wait(shared_fence_, static_cast<UINT64>(wait_fence_val));
             if (FAILED(whr)) {
@@ -737,6 +833,9 @@ public:
         cmd_list_->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &src_box);
 
         transition_source(src_res, false);
+        if (depth_res != nullptr) {
+            copy_depth(depth_res, depth_resources_[static_cast<size_t>(slot_idx)]);
+        }
 
         hr = cmd_list_->Close();
         if (FAILED(hr)) {
@@ -768,6 +867,7 @@ public:
             // Bounded wait avoids releasing shared COM resources while a direct copy is in flight.
             wait_internal_fence(internal_fence_value_, kCloseRingWaitTimeoutMs);
         }
+        release_depth_ring();
         for (ID3D12Resource *res : slot_resources_) {
             if (res != nullptr) {
                 res->Release();
@@ -778,6 +878,13 @@ public:
             shared_fence_->Release();
             shared_fence_ = nullptr;
         }
+    }
+
+    void close_depth_ring() {
+        if (internal_fence_ != nullptr && internal_fence_value_ > 0) {
+            wait_internal_fence(internal_fence_value_, kCloseRingWaitTimeoutMs);
+        }
+        release_depth_ring();
     }
 
     std::string get_last_error() const {
@@ -798,6 +905,88 @@ public:
     }
 
 private:
+    void release_depth_ring() {
+        for (ID3D12Resource *res : depth_resources_) {
+            res->Release();
+        }
+        depth_resources_.clear();
+        if (depth_buffer_ != nullptr) {
+            depth_buffer_->Release();
+            depth_buffer_ = nullptr;
+        }
+    }
+
+    // RGBA8 and R32_FLOAT are different typeless groups, so a texture cannot be copied straight into
+    // the other. A buffer has no format: the same bytes go in as one and out as the other.
+    std::string create_depth_buffer(const D3D12_RESOURCE_DESC &slot_desc) {
+        const UINT pitch = (static_cast<UINT>(slot_desc.Width) * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) &
+            ~static_cast<UINT>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+        depth_footprint_ = {};
+        depth_footprint_.Footprint.Width = static_cast<UINT>(slot_desc.Width);
+        depth_footprint_.Footprint.Height = slot_desc.Height;
+        depth_footprint_.Footprint.Depth = 1;
+        depth_footprint_.Footprint.RowPitch = pitch;
+
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = static_cast<UINT64>(pitch) * slot_desc.Height;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const HRESULT hr = device_->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth_buffer_)
+        );
+        return FAILED(hr) ? format_hresult("CreateCommittedResource(depth buffer)", hr) : std::string();
+    }
+
+    void copy_depth(ID3D12Resource *src_res, ID3D12Resource *dst_res) {
+        D3D12_TEXTURE_COPY_LOCATION texture = {};
+        texture.pResource = src_res;
+        texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION buffer = {};
+        buffer.pResource = depth_buffer_;
+        buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buffer.PlacedFootprint = depth_footprint_;
+
+        transition_source(src_res, true);
+        buffer.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        cmd_list_->CopyTextureRegion(&buffer, 0, 0, 0, &texture, nullptr);
+        transition_source(src_res, false);
+
+        // Between command lists the buffer is in COMMON again, from which a copy promotes it.
+        if (cmd_list7_ != nullptr) {
+            D3D12_BUFFER_BARRIER barrier = {};
+            barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+            barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+            barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+            barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            barrier.pResource = depth_buffer_;
+            barrier.Offset = 0;
+            barrier.Size = UINT64_MAX;
+            D3D12_BARRIER_GROUP group = {};
+            group.Type = D3D12_BARRIER_TYPE_BUFFER;
+            group.NumBarriers = 1;
+            group.pBufferBarriers = &barrier;
+            cmd_list7_->Barrier(1, &group);
+        } else {
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = depth_buffer_;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            cmd_list_->ResourceBarrier(1, &barrier);
+        }
+
+        texture.pResource = dst_res;
+        buffer.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+        cmd_list_->CopyTextureRegion(&texture, 0, 0, 0, &buffer, nullptr);
+    }
+
     // Moves the source into the copy-source layout (to_copy) or back to where Godot left it.
     // The state defaults to PIXEL_SHADER_RESOURCE / LAYOUT_SHADER_RESOURCE and is overridable via
     // RELAY_GODOT_SRC_STATE=psr|rt|common|generic_read|none (none: no source barrier).
@@ -925,6 +1114,9 @@ private:
     D3D12_RESOURCE_STATES src_state_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
     std::vector<ID3D12Resource *> slot_resources_;
+    std::vector<ID3D12Resource *> depth_resources_; // Empty without a depth plane.
+    ID3D12Resource *depth_buffer_ = nullptr;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth_footprint_ = {};
     ID3D12Fence *shared_fence_ = nullptr;
     std::string adapter_luid_;
     std::string last_error_;
@@ -1273,6 +1465,108 @@ void ptrcall_get_last_error(
     assign_ptrcall_string(r_ret, self->get_last_error());
 }
 
+// 9. get_interop_version() -> int
+void call_get_interop_version(
+    void *,
+    GDExtensionClassInstancePtr,
+    const GDExtensionConstVariantPtr *,
+    GDExtensionInt p_arg_count,
+    GDExtensionVariantPtr r_ret,
+    GDExtensionCallError *r_error
+) {
+    *r_error = {};
+    if (check_call_argc(p_arg_count, 0, r_error)) {
+        variant_set_int(r_ret, kInteropVersion);
+    }
+}
+
+void ptrcall_get_interop_version(
+    void *,
+    GDExtensionClassInstancePtr,
+    const GDExtensionConstTypePtr *,
+    GDExtensionTypePtr r_ret
+) {
+    *static_cast<int64_t *>(r_ret) = kInteropVersion;
+}
+
+// 10. open_depth_ring(slot_handles: PackedInt64Array) -> bool
+void call_open_depth_ring(
+    void *,
+    GDExtensionClassInstancePtr p_instance,
+    const GDExtensionConstVariantPtr *p_args,
+    GDExtensionInt p_arg_count,
+    GDExtensionVariantPtr r_ret,
+    GDExtensionCallError *r_error
+) {
+    *r_error = {};
+    if (!check_call_argc(p_arg_count, 1, r_error)) {
+        return;
+    }
+    std::vector<int64_t> handles;
+    if (!read_packed_i64_variant(p_args[0], handles)) {
+        set_invalid_arg(r_error, 0, GDEXTENSION_VARIANT_TYPE_PACKED_INT64_ARRAY);
+        return;
+    }
+    auto *self = static_cast<RelayD3D12Interop *>(p_instance);
+    variant_set_bool(r_ret, self->open_depth_ring(handles));
+}
+
+void ptrcall_open_depth_ring(
+    void *,
+    GDExtensionClassInstancePtr p_instance,
+    const GDExtensionConstTypePtr *p_args,
+    GDExtensionTypePtr r_ret
+) {
+    OpaqueVariant arr_var;
+    std::memset(arr_var.bytes, 0, sizeof(arr_var.bytes));
+    g_api.from_packed_i64(arr_var.bytes, const_cast<GDExtensionTypePtr>(p_args[0]));
+    std::vector<int64_t> handles;
+    read_packed_i64_variant(arr_var.bytes, handles);
+    g_api.variant_destroy(arr_var.bytes);
+    auto *self = static_cast<RelayD3D12Interop *>(p_instance);
+    *static_cast<GDExtensionBool *>(r_ret) = self->open_depth_ring(handles) ? 1 : 0;
+}
+
+// 11. copy_frame_and_signal(src_res_ptr: int, depth_res_ptr: int, slot_idx: int, width: int,
+//                           height: int, write_fence: int, wait_fence_val: int) -> bool
+void call_copy_frame_and_signal(
+    void *,
+    GDExtensionClassInstancePtr p_instance,
+    const GDExtensionConstVariantPtr *p_args,
+    GDExtensionInt p_arg_count,
+    GDExtensionVariantPtr r_ret,
+    GDExtensionCallError *r_error
+) {
+    *r_error = {};
+    if (!check_call_argc(p_arg_count, 7, r_error)) {
+        return;
+    }
+    int64_t v[7] = {};
+    for (int i = 0; i < 7; ++i) {
+        if (!variant_get_int(p_args[i], v[i])) {
+            set_invalid_arg(r_error, i, GDEXTENSION_VARIANT_TYPE_INT);
+            return;
+        }
+    }
+    auto *self = static_cast<RelayD3D12Interop *>(p_instance);
+    variant_set_bool(r_ret, self->copy_frame_and_signal(v[0], v[1], v[2], v[3], v[4], v[5], v[6]));
+}
+
+void ptrcall_copy_frame_and_signal(
+    void *,
+    GDExtensionClassInstancePtr p_instance,
+    const GDExtensionConstTypePtr *p_args,
+    GDExtensionTypePtr r_ret
+) {
+    int64_t v[7] = {};
+    for (int i = 0; i < 7; ++i) {
+        v[i] = *static_cast<const int64_t *>(p_args[i]);
+    }
+    auto *self = static_cast<RelayD3D12Interop *>(p_instance);
+    const bool ok = self->copy_frame_and_signal(v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+    *static_cast<GDExtensionBool *>(r_ret) = ok ? 1 : 0;
+}
+
 struct PropHolder {
     OpaqueStringName name;
     OpaqueStringName class_name;
@@ -1397,6 +1691,42 @@ void initialize_module(void *, GDExtensionInitializationLevel p_level) {
     constexpr auto kMetaNone = GDEXTENSION_METHOD_ARGUMENT_METADATA_NONE;
     constexpr auto kMetaI64 = GDEXTENSION_METHOD_ARGUMENT_METADATA_INT_IS_INT64;
 
+    register_method(
+        "get_interop_version",
+        call_get_interop_version,
+        ptrcall_get_interop_version,
+        true,
+        GDEXTENSION_VARIANT_TYPE_INT,
+        kMetaI64,
+        {},
+        true
+    );
+    register_method(
+        "open_depth_ring",
+        call_open_depth_ring,
+        ptrcall_open_depth_ring,
+        true,
+        GDEXTENSION_VARIANT_TYPE_BOOL,
+        kMetaNone,
+        {{GDEXTENSION_VARIANT_TYPE_PACKED_INT64_ARRAY, "slot_handles", kMetaNone}}
+    );
+    register_method(
+        "copy_frame_and_signal",
+        call_copy_frame_and_signal,
+        ptrcall_copy_frame_and_signal,
+        true,
+        GDEXTENSION_VARIANT_TYPE_BOOL,
+        kMetaNone,
+        {
+            {GDEXTENSION_VARIANT_TYPE_INT, "src_res_ptr", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "depth_res_ptr", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "slot_idx", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "width", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "height", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "write_fence", kMetaI64},
+            {GDEXTENSION_VARIANT_TYPE_INT, "wait_fence_val", kMetaI64},
+        }
+    );
     register_method(
         "init_from_device",
         call_init_from_device,

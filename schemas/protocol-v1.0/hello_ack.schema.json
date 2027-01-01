@@ -42,6 +42,10 @@
         "depth_plane": {
           "type": "boolean"
         },
+        "depth_shared": {
+          "type": "boolean",
+          "description": "true: a surface_init for the depth plane follows the one for colour. Absent if it does not."
+        },
         "oblique_clip": {
           "type": "array",
           "items": {
