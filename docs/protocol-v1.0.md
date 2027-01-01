@@ -548,7 +548,7 @@ It starts your adapter several times and checks the manifest, both ways of endin
 
 The repository's CI runs `tools/check_adapters.py`, which does this for every adapter in `adapters/` on the systems in its `platforms`. The optional manifest field `conformance` adjusts it: `checks` names the checks that must run (`["all"]` for all, optional features included, except `shared_depth`, which must be named), `platforms` leaves out a system whose CI cannot run the adapter, `requires_file` names a file per platform without which the adapter counts as not built, and `requires_program` a program that must be on the `PATH`. There `PARTIAL` is a failure, so a world without the test scenes names the checks it can pass.
 
-On Windows it checks shared depth, and with it the GPU transport, if you offer `depth_shared`. Otherwise it cannot test the GPU transport beyond a failed import. Nor can it test a connection that the host refuses for real reasons. Play a session with another world for that.
+On Windows it checks shared depth, and with it the GPU transport, if you offer `depth_shared`. For this check it starts your adapter with its `gpu_args`. Otherwise it cannot test the GPU transport beyond a failed import. Nor can it test a connection that the host refuses for real reasons. Play a session with another world for that.
 
 ## 13. Notes for left-handed D3D engines with their own main loop
 

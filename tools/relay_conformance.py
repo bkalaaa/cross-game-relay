@@ -15,6 +15,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import struct
@@ -32,6 +33,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from relay.compositor.registry import registered_compositor_transports
 from relay.console import allow_any_text
 from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import Player
@@ -40,6 +42,7 @@ from relay.portal.transforms import CameraPose, PortalFrame
 from relay.session.handshake import (
     SUPPORTED_PLATFORMS,
     VALID_OBLIQUE_CLIP_MODES,
+    apply_gpu_args,
     load_adapter_manifest,
     negotiate_hello,
     resolve_adapter_command,
@@ -54,6 +57,7 @@ from relay.transport.framing import (
     ProtocolError,
 )
 from relay.transport.registry import KNOWN_TRANSPORTS
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 from tools._json_schema import message_problems, problems as schema_problems
 from tools._process_metrics import process_private_bytes, process_tree
 from tools.analytic_depth import (
@@ -333,7 +337,8 @@ def _request_frame(
             )
             continue
         if mtype != "frame_resp":
-            raise AssertionError(f"Expected frame_resp, got {mtype!r}")
+            why = f": {msg.get('detail')}" if mtype == "error" else ""
+            raise AssertionError(f"Expected frame_resp, got {mtype!r}{why}")
         if msg.get("frame_id") != frame_id:
             raise AssertionError(f"Expected frame_id={frame_id}, got {msg.get('frame_id')!r}")
         return msg, planes
@@ -490,8 +495,8 @@ def _depth_error(got: np.ndarray, want: np.ndarray, inside: np.ndarray) -> np.nd
     return np.maximum(near.min(axis=(1, 2)) - values, values - near.max(axis=(1, 2))).clip(min=0.0)
 
 
-class _NotOffered(Exception):
-    """This adapter shares no depth on this computer."""
+class _NoSharedDepth(Exception):
+    """Shared depth cannot be checked here, and that is not a fault of the adapter. The text says why."""
 
 
 class _SharedSurfaces:
@@ -526,14 +531,22 @@ class _SharedSurfaces:
             self.close()
             raise
 
+    @property
+    def adapter_luid(self) -> str:
+        """The graphics card that the textures are on."""
+        return self._ring.adapter_luid
+
     def offer(self, channel: FrameChannel, origin: str, child_pid: int) -> None:
-        color = self._ring.to_win32_channel(surface_id="conformance_color", origin=origin)
-        depth = self._ring.create_depth_channel(
-            surface_id="conformance_depth", color_surface_id="conformance_color", origin=origin
-        )
-        with self._compositor._ctx:
-            self._gl_ring.import_from_surface_init(color.surface_init_message(), close_handles_after_import=False)
-            self._gl_ring.import_depth(depth.surface_init_message(), close_handles_after_import=False)
+        try:
+            color = self._ring.to_win32_channel(surface_id="conformance_color", origin=origin)
+            depth = self._ring.create_depth_channel(
+                surface_id="conformance_depth", color_surface_id="conformance_color", origin=origin
+            )
+            with self._compositor._ctx:
+                self._gl_ring.import_from_surface_init(color.surface_init_message(), close_handles_after_import=False)
+                self._gl_ring.import_depth(depth.surface_init_message(), close_handles_after_import=False)
+        except Exception as exc:  # The adapter has no part in this.
+            raise _NoSharedDepth(f"the host cannot use its own surfaces on this computer ({exc})") from exc
         for surface in (color, depth):
             offer = surface.export_to_child(child_pid)
             surface.close_host_handles()
@@ -556,11 +569,17 @@ class _SharedSurfaces:
         if not isinstance(value, int) or value <= self._fence_value:
             raise AssertionError(f"fence_value must rise above {self._fence_value}, got {value!r}")
         self._fence_value = value
-        if not self._ring.wait_fence_bounded(value, 1000.0):
-            raise AssertionError(f"the GPU did not signal fence value {value} within a second")
+        self._await_fence(value, "the adapter's")
         with self._compositor._ctx:
             self._gl_ring.wait_slot(frame_id % 3, value)
         return msg
+
+    def _await_fence(self, value: int, whose: str) -> None:
+        if not self._ring.wait_fence_bounded(value, DEFAULT_FRAME_TIMEOUT_MS):
+            raise AssertionError(
+                f"the GPU did not reach {whose} fence value {value} within {DEFAULT_FRAME_TIMEOUT_MS / 1000:g} s, "
+                "or the GPU device was lost"
+            )
 
     def read_depth(self, frame_id: int, origin: str) -> np.ndarray:
         depth = self._compositor.read_fbo_depth(self._gl_ring.depth.fbos[frame_id % 3])
@@ -570,6 +589,8 @@ class _SharedSurfaces:
         self._fence_value += 1
         with self._compositor._ctx:
             self._gl_ring.signal_slot_and_flush(frame_id % 3, self._fence_value)
+        # Before the next request, or a late signal could set the fence back below the adapter's (ADR-021).
+        self._await_fence(self._fence_value, "the host's own")
         channel.send_frame(
             {
                 "type": "slot_release",
@@ -589,6 +610,22 @@ class _SharedSurfaces:
         self._compositor.close()
 
 
+def _explain_no_shared_depth(hello: dict[str, Any], ack: dict[str, Any]) -> None:
+    """Raise with the reason why an accepted adapter got no shared depth."""
+    caps = hello["capabilities"]
+    if not caps.get("depth_shared"):
+        raise _NoSharedDepth(caps.get("depth_shared_reason") or "the adapter does not offer one here")
+    luid = hello.get("adapter_luid")
+    if not re.fullmatch("0x[0-9a-f]{8}_0x[0-9a-f]{8}", str(luid)):
+        raise AssertionError(f"hello.adapter_luid must name the graphics card as 0x00000000_0x0000abcd, got {luid!r}")
+    if "fallback_reason" in ack:  # The host cannot take it, or the adapter is on another graphics card.
+        raise _NoSharedDepth(f"the adapter offers one, but the host cannot use it: {ack['detail']}")
+    raise AssertionError(
+        "depth_shared is advertised without all that it needs: depth_plane, the R32_SFLOAT format, the "
+        "gpu_win32_nt transport and d3d12_fence"
+    )
+
+
 @contextlib.contextmanager
 def _variant_session(
     manifest: dict[str, Any],
@@ -604,7 +641,8 @@ def _variant_session(
 ) -> Iterator[tuple[FrameChannel, dict[str, Any], bool]]:
     """Run the adapter with a scene variant; yield (channel, selected features, has the variant).
 
-    With ``surfaces`` the GPU transport is used and they are offered to the adapter first.
+    With ``surfaces`` the GPU transport is used and they are offered to the adapter first. Raises
+    _NoSharedDepth if that cannot be, unless it is the adapter's fault.
     """
     supervisor = ProcessSupervisor(log_dir=log_dir)
     channel: FrameChannel | None = None
@@ -620,12 +658,15 @@ def _variant_session(
             connected_ids=set(),
             allowed_ids={manifest["id"]},
             requested_transport="cpu" if surfaces is None else "auto",
+            host_adapter_luid=None if surfaces is None else surfaces.adapter_luid,
+            available_compositors=registered_compositor_transports(
+                compositor_mode="gpu", win32_gpu_enabled=surfaces is not None
+            ),
             projection=projection,
             shared_depth=surfaces is not None,
         )
-        if surfaces is not None and not ack.get("selected_features", {}).get("depth_shared"):
-            caps = hello.get("capabilities", {})
-            raise _NotOffered(str(caps.get("depth_shared_reason") or "the adapter does not offer one here"))
+        if surfaces is not None and ack["accepted"] and not ack["selected_features"].get("depth_shared"):
+            _explain_no_shared_depth(hello, ack)
         channel.send_frame(ack, timeout_s=5.0)
         if not ack.get("accepted"):
             raise AssertionError(f"hello_ack rejected: {ack.get('detail')}")
@@ -823,7 +864,7 @@ def check_shared_depth(
                 raise AssertionError("wrote shared depth although frame_req did not name the surface")
             judge.judge(0, msg, _extract_depth(msg, planes, width, height, origin))
             return judge.result()
-    except _NotOffered as exc:
+    except _NoSharedDepth as exc:
         return {"passed": True, "not_run": True, "detail": f"no shared depth: {exc}"}
     finally:
         surfaces.close()
@@ -1476,6 +1517,8 @@ def run_conformance(
 
     manifest: dict[str, Any] | None = None
     cmd: list[str] = []
+    gpu_cmd: list[str] = []
+    template_vars = {"root": str(_REPO_ROOT), **(command_vars or {})}
 
     note = ""
     try:
@@ -1487,8 +1530,10 @@ def run_conformance(
             if wrong:
                 raise AssertionError(f"adapter.json does not fit its schema: {'; '.join(wrong)}")
             note = _unknown_here(raw)
-        cmd = resolve_adapter_command(
-            manifest, template_vars={"root": str(_REPO_ROOT), **(command_vars or {})}
+        cmd = resolve_adapter_command(manifest, template_vars=template_vars)
+        # As a session that may use the GPU starts it. Some engines share textures only with other options.
+        gpu_cmd = apply_gpu_args(
+            cmd, manifest, requested_transport="auto", root_dir=_REPO_ROOT, template_vars=template_vars
         )
         platforms = manifest.get("platforms", "not declared")
         results["manifest"] = {
@@ -1531,7 +1576,7 @@ def run_conformance(
             else:
                 results[name] = check(
                     manifest,
-                    cmd,
+                    gpu_cmd if name == "shared_depth" else cmd,
                     width=width,
                     height=height,
                     connect_timeout_s=connect_timeout_s,

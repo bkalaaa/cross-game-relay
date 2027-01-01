@@ -13,12 +13,14 @@ import copy
 import ctypes
 import functools
 import io
+import json
 import math
 import os
 import random
 import re
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,14 +35,14 @@ from relay.compositor.gpu_compositor import GpuShaderCompositor, is_available as
 from relay.portal.depth import ProjectionRange
 from relay.portal.geometry import Player
 from relay.session import session as session_module
-from relay.session.handshake import negotiate_hello
+from relay.session.handshake import apply_gpu_args, negotiate_hello
 from relay.session.session import Session
 from relay.transport import d3d12_ring, win32_gl_interop
 from relay.transport.framing import FrameChannel, FrameDecoder, ProtocolError, encode_frame
 from relay.transport.ring import SharedSurfaceDesc
 from relay.transport.win32_gl_interop import Win32GLSharedRing
 from tests.diff_frames import compare_arrays
-from tests.shared_surface_doubles import LUID, FileD3D12Ring, FileGL, closed_handles
+from tests.shared_surface_doubles import LUID, FileD3D12Ring, FileGL, closed_handles, write_fence
 from tests.test_phase2_win32_interop import _MockWin32GLApi
 from tests.test_phase3_occlusion import _find_godot
 from tests.test_phase3_verifier import _args as runner_args, load_root_cli, verify_mod
@@ -53,6 +55,8 @@ ROOT = Path(__file__).resolve().parents[1]
 W, H = 320, 180
 # A software renderer on a busy machine builds its shaders for seconds before it answers.
 PATIENT = mock.patch.object(session_module, "_SURFACE_ACK_TIMEOUT_S", 30.0)
+# The tool's negotiation as on Windows. Nothing else may be added here: what the tool forgets to pass must show.
+AS_WINDOWS = functools.partial(negotiate_hello, platform_name="windows")
 NEEDS_GL = unittest.skipUnless(gpu_is_available(), "needs an OpenGL 3.3 context")
 
 
@@ -354,6 +358,68 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual((entry["passed"], entry["not_run"]), (True, True))
         self.assertIn("no D3D12 adapter", entry["detail"])
         self.assertEqual(tool.asked_but_not_run({"not_run": ["shared_depth"]}, False), ["shared_depth"])
+
+    def _entry(self, hello: dict[str, Any], luid: str = LUID) -> dict[str, Any]:
+        """The report entry for an adapter that only says ``hello``, with the host's textures on card ``luid``."""
+        channel = mock.Mock(recv_frame=lambda timeout_s: (hello, []))
+        with (
+            mock.patch.object(tool, "negotiate_hello", AS_WINDOWS),
+            mock.patch.object(tool, "_launch_adapter", return_value=(None, channel)),
+            mock.patch.object(tool.secrets, "token_hex", return_value="t"),
+        ):
+            return tool.check_shared_depth(
+                {"id": "w"}, [], surfaces_factory=lambda *_size: mock.Mock(adapter_luid=luid)
+            )
+
+    def test_it_says_why_an_adapter_gets_no_shared_depth(self) -> None:
+        offer = _hello(depth_shared=True)
+        none = "the adapter does not offer one"
+        for name, hello, luid, said in (
+            ("not offered", _hello(), LUID, none),
+            ("with a reason", _hello(depth_shared=False, depth_shared_reason="old build"), LUID, "old build"),
+            ("another card", offer, "0x00000000_0x00000007", "adapter_luid mismatch"),
+        ):
+            with self.subTest(name):
+                entry = self._entry(hello, luid)
+                self.assertEqual((entry["passed"], entry["not_run"]), (True, True))
+                self.assertIn(said, entry["detail"])
+                self.assertEqual(none in entry["detail"], said == none)
+        # If it is the host that cannot take the GPU transport, the adapter must not get the blame.
+        with mock.patch.object(tool, "registered_compositor_transports", return_value={"cpu_rgb8_tcp"}):
+            entry = self._entry(offer)
+        self.assertTrue(entry["not_run"])
+        self.assertIn("the host cannot use it: No compositor backend", entry["detail"])
+
+    def test_an_offer_that_cannot_work_is_the_adapters_fault(self) -> None:
+        for caps in ({"depth_plane": False}, {"depth_formats": []}, {"transports": ["cpu_rgb8_tcp"]}, {"sync_kinds": []}):
+            with self.subTest(caps), self.assertRaisesRegex(AssertionError, "depth_shared is advertised without"):
+                self._entry(_hello(**{"depth_shared": True, **caps}))
+        for luid in (None, "0x0000_0x1234", LUID.replace("0x", "0X")):
+            with self.subTest(luid), self.assertRaisesRegex(AssertionError, "adapter_luid must name the graphics card"):
+                self._entry({**_hello(depth_shared=True), "adapter_luid": luid})
+        with self.assertRaisesRegex(AssertionError, "hello_ack rejected: .*depth_shared must be a boolean"):
+            self._entry(_hello(depth_shared="yes"))
+
+    def test_only_this_check_starts_the_adapter_for_the_gpu(self) -> None:
+        commands = {}
+
+        def check(name: str) -> Any:
+            return lambda _manifest, cmd, **_kwargs: commands.update({name: cmd}) or {"passed": True, "detail": ""}
+
+        world = {"id": "w", "title": "W", "command": ["game", "--"], "gpu_args": {"windows": ["--driver", "{root}"]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "adapters.json"
+            path.write_text(json.dumps([world]), encoding="utf-8")
+            with (
+                mock.patch.object(tool, "apply_gpu_args", functools.partial(apply_gpu_args, platform_name="windows")),
+                mock.patch.object(tool, "check_shared_depth", check("shared_depth")),
+                mock.patch.object(tool, "check_depth_plane", check("depth_plane")),
+            ):
+                report = tool.run_conformance(path, adapter_id="w", checks=("depth_plane", "shared_depth"))
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(
+            commands, {"depth_plane": ["game", "--"], "shared_depth": ["game", "--driver", str(ROOT), "--"]}
+        )
 
 
 class ReceiveTests(unittest.TestCase):
@@ -670,6 +736,42 @@ class LiveTests(unittest.TestCase):
                     if passes:
                         self.assertTrue(entry["verified"], entry)
 
+    def test_conformance_on_a_host_that_cannot_import_its_own_textures(self) -> None:
+        class NoImport(FileGL):
+            def glTexStorageMem2DEXT(self, *_args: Any) -> None:
+                raise RuntimeError("OpenGL error 0x0502")
+
+        entry = _conformance("moon", "", gl=NoImport)
+        self.assertTrue(entry.get("not_run"), entry)
+        self.assertIn("the host cannot use its own surfaces on this computer (OpenGL error 0x0502)", entry["detail"])
+
+    def test_conformance_waits_for_its_release_signal(self) -> None:
+        """A busy GPU signals late. If the adapter has signalled a higher value by then, the fence goes back down."""
+        late: list[int] = []
+
+        class LateSignal(FileGL):
+            def glSignalSemaphoreEXT(self, semaphore: int, textures: Any, layouts: Any) -> None:
+                value = self._fence_value[semaphore]
+                late.append(value)
+                for name in textures:
+                    self._transfer(name, to_file=True)
+
+                def signal() -> None:
+                    late.remove(value)
+                    write_fence(self._dir, self._fences[semaphore], value)
+
+                threading.Timer(0.1, signal).start()
+
+        request = tool._request_frame
+
+        def requested(*args: Any, **kwargs: Any) -> Any:
+            self.assertEqual(late, [], "a request while release signals are still to come")
+            return request(*args, **kwargs)
+
+        with mock.patch.object(tool, "_request_frame", requested):
+            entry = _conformance("moon", "", gl=LateSignal)
+        self.assertTrue(entry["passed"] and entry["verified"], entry)
+
 
 @unittest.skipIf(sys.platform == "win32", "the doubles replace Windows, and need a software GL renderer")
 @unittest.skipUnless(_find_godot() and gpu_is_available() and _vulkan(), "needs Godot, OpenGL and lavapipe")
@@ -722,7 +824,9 @@ class HardwareRunnerTests(unittest.TestCase):
             self._run(("shared_depth",), "old_build")
 
 
-def _conformance(world: str, problem: str, command: list[str] | None = None) -> dict[str, Any]:
+def _conformance(
+    world: str, problem: str, command: list[str] | None = None, *, gl: type[FileGL] = FileGL,
+) -> dict[str, Any]:
     """The report entry of the conformance check ``shared_depth``, over files."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -730,12 +834,12 @@ def _conformance(world: str, problem: str, command: list[str] | None = None) -> 
         def surfaces(width: int, height: int) -> Any:
             return tool._SharedSurfaces(
                 width, height, lambda *args: FileD3D12Ring(folder, *args),
-                lambda: Win32GLSharedRing(FileGL(folder), close_fn=lambda _handle: None),
+                lambda: Win32GLSharedRing(gl(folder), close_fn=lambda _handle: None),
             )
 
         env = {"RELAY_TEST_SHARED_DIR": tmp, "RELAY_TEST_DEPTH_PROBLEM": problem}
         faults: list[str] = []
-        with mock.patch.dict(os.environ, env), mock.patch.object(tool, "negotiate_hello", _as_windows):
+        with mock.patch.dict(os.environ, env), mock.patch.object(tool, "negotiate_hello", AS_WINDOWS):
             try:
                 entry = tool.check_shared_depth(
                     {"id": world}, command or _command(world, folder), surfaces_factory=surfaces, log_dir=folder / "logs", faults=faults
@@ -745,13 +849,6 @@ def _conformance(world: str, problem: str, command: list[str] | None = None) -> 
         if faults:
             entry = {"passed": False, "detail": f"messages: {faults}"}
         return entry
-
-
-def _as_windows(hello: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    return negotiate_hello(
-        hello, **kwargs, platform_name="windows", host_adapter_luid=LUID,
-        available_compositors={"gpu_win32_nt", "cpu_rgb8_tcp"},
-    )
 
 
 if __name__ == "__main__":

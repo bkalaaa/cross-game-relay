@@ -296,6 +296,7 @@ class ChecksAreDescribedTests(unittest.TestCase):
             percent(tool.CLIP_MIN_SHARE), f"within {tool.CLIP_COLOR_TOLERANCE} ", f"at least {tool.CLIP_MIN_HUE} ",
             f"{tool.CLIP_MIN_PIXELS} pixels of sky",
         )
+        self._says("shared_depth", f"within {tool.DEFAULT_FRAME_TIMEOUT_MS / 1000:g} s")
         for check in ("rejection", "disconnect"):
             self._says(check, f"within {tool.EXIT_TIMEOUT_S:g} s")
         for value in (
