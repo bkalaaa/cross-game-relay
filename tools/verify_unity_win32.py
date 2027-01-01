@@ -2,7 +2,8 @@
 
 Run it through ``.\\run-local-windows.bat -VerifyUnity`` after ``-BuildUnity``. It runs every conformance check
 on the built player, then round trips with Sol and with Lune with occlusion and exit clipping, and then measures
-frame times. Nothing in the reports identifies the computer's user.
+frame times with the GPU compositor, because the CPU one takes most of a frame and hides everything else. Nothing in
+the reports identifies the computer's user.
 
 ``--rehearse MANIFEST`` runs the same steps on any system with another adapter in Vespera's place. That tests this
 program, and is no evidence about Unity.
@@ -98,11 +99,14 @@ def read_meta(out_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def frame_stats(path: Path) -> dict[str, Any]:
-    """Percentiles in milliseconds over the measured rows of a bench_frames.csv."""
+    """Percentiles in milliseconds over the measured rows of a bench_frames.csv made with the GPU compositor."""
     with path.open(encoding="utf-8-sig", newline="") as file:
         rows = [row for row in csv.DictReader(file) if row["is_warmup"] == "0"]
     if not rows:
         raise ValueError(f"{path.name} has no measured frames")
+    # Only the GPU compositor can present from the GPU.
+    if any("present=gpu" not in row["notes"].split(";") for row in rows):
+        raise ValueError(f"{path.name} was not measured with the GPU compositor")
     wanted = {
         "frame": "e2e_frame_ms", "vespera_render": "vespera_render_ms", "vespera_readback": "vespera_readback_ms",
     }
@@ -173,18 +177,25 @@ class Runner:
     def frame_times(self) -> dict[str, Any]:
         per_part = max(1, self.args.bench_frames // 3)
         results = {}
+        window = ""
         for size in self.args.resolutions:
             width, height = size.split("x")
             folder = f"bench_{size}"
-            self.relay(
-                "sol", folder, "--bench", "--uncapped", "--runs", "1", "--warmup", "50",
-                "--frames-per-segment", str(per_part), "--width", width, "--height", height,
+            (self.out / folder / "bench_frames.csv").unlink(missing_ok=True)  # Never read an earlier run.
+            output = self.relay(
+                "sol", folder, "--compositor", "gpu", "--present", "gpu", "--bench", "--uncapped", "--runs", "1",
+                "--warmup", "50", "--frames-per-segment", str(per_part), "--width", width, "--height", height,
             )
             results[size] = frame_stats(self.out / folder / "bench_frames.csv")
+            shown = "[relay] Presenting from the GPU: "
+            window = next(line.removeprefix(shown) for line in output.splitlines() if line.startswith(shown))
         parts = [
             f"{size}: frame p50 {s['frame']['p50']} ms, p99 {s['frame']['p99']} ms" for size, s in results.items()
         ]
-        return {"summary": "; ".join(parts), "resolutions": results}
+        return {
+            "summary": "; ".join(["GPU compositor", *parts]), "compositor": "gpu", "window": window,
+            "resolutions": results,
+        }
 
 
 def markdown(report: dict[str, Any]) -> str:
@@ -210,6 +221,8 @@ def markdown(report: dict[str, Any]) -> str:
             continue
         lines += [
             "", "## Frame times with Sol (ms, information only)", "",
+            f"Host: GPU compositor, {gate['window']}. `frame` ends when the picture is in the window and the GPU is done.",
+            "",
             "| Size | Frames | What | p50 | p95 | p99 |", "| :--- | ---: | :--- | ---: | ---: | ---: |",
         ]
         for size, stats in gate["resolutions"].items():

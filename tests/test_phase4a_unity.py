@@ -230,13 +230,21 @@ class VerifierTests(unittest.TestCase):
             (project / "Assets" / "new.txt").touch()
             refused("changed after")
 
-    def test_frame_stats_leave_out_the_warmup(self) -> None:
+    def test_frame_stats_leave_out_the_warmup_and_need_the_gpu_compositor(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "bench_frames.csv"
-            with path.open("w", newline="", encoding="utf-8") as file:
-                writer = csv.writer(file)
-                writer.writerow(["is_warmup", "e2e_frame_ms", "vespera_render_ms", "vespera_readback_ms"])
-                writer.writerows([[1, 900, 900, 900]] + [[0, 5, 2, 1]] * 10)
+
+            def write(present: str) -> None:
+                notes = f"uncapped;present={present};occlusion=on"
+                with path.open("w", newline="", encoding="utf-8") as file:
+                    writer = csv.writer(file)
+                    writer.writerow(["is_warmup", "e2e_frame_ms", "vespera_render_ms", "vespera_readback_ms", "notes"])
+                    writer.writerows([[1, 900, 900, 900, notes]] + [[0, 5, 2, 1, notes]] * 10)
+
+            write("cpu")
+            with self.assertRaisesRegex(ValueError, "not measured with the GPU compositor"):
+                verify.frame_stats(path)
+            write("gpu")
             stats = verify.frame_stats(path)
         self.assertEqual((stats["frames"], stats["frame"]["p99"], stats["vespera_readback"]["p50"]), (10, 5.0, 1.0))
 

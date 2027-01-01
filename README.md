@@ -98,14 +98,20 @@ A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` 
 
 ### A Unity world (optional, Windows)
 
-`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor and has **not been run in Unity yet**:
+`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor. It passes its checks with Unity 6000.7 on an RTX 3060 Ti, with its pictures sent through the CPU ([report](docs/phase4a-unity-report.md)); shared GPU textures are not built for it yet:
 
 ```powershell
 .\run-local-windows.bat -BuildUnity
 .\run-local-windows.bat -VerifyUnity
 ```
 
-After that, `--config configs/pair_sol_vespera.json` and `configs/pair_lune_vespera.json` join it to Sol and to Lune. [`adapters/unity/README.md`](adapters/unity/README.md) has the details.
+After that you can walk between it and Sol, or Lune with `pair_lune_vespera.json`:
+
+```powershell
+.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json --compositor gpu
+```
+
+`--compositor gpu` matters: without it the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` on an RTX 3060 Ti). [`adapters/unity/README.md`](adapters/unity/README.md) has the details.
 
 ### A doorway in a side wall (optional)
 

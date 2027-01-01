@@ -2,22 +2,28 @@
 
 A Unity world behind Relay's protocol v1.0: dusk over dark monoliths, a machine of turning rings and three shards to collect. The project holds only text; the scene, its meshes and materials are made by code.
 
-> **Status:** built, **not yet run in Unity**. The protocol client, scene, axes, projection, clip plane and depth conversion pass 16 conformance checks (all but `shared_depth`, which needs a GPU path) under plain .NET with a software renderer in Unity's place. Shaders, readback, batch mode and the player build have only been checked against Unity's documentation.
+> **Status:** the CPU path is **verified on `[HW: RTX 3060 Ti]`** with Unity 6000.7.1f1, Direct3D 11 and batch mode, at commit `fdffaa0`: 16 conformance checks (all but `shared_depth`, which needs a GPU path) and round trips with Sol and Lune, with occlusion and exit clipping ([report](../../docs/phase4a-unity-report.md)). Not built: the GPU path. Not tried: Linux, `-force-d3d12`, other versions of Unity, the small window instead of batch mode, and playing by hand. CI runs the parts that need no engine under plain .NET with a software renderer in Unity's place.
 
 ## Build and check (Windows)
 
 You need Unity **6000.7** ("Unity 6.7 LTS", the version this is written for) with a licence; the free Personal licence is enough, and so is the Mono build support that comes with the Editor.
 
 ```powershell
-.\run-local-windows.bat -BuildUnity     # several minutes the first time, no window
+.\run-local-windows.bat -BuildUnity     # a minute or more the first time, no window
 .\run-local-windows.bat -VerifyUnity    # conformance, round trips with Sol and Lune, frame times
 ```
 
 `-BuildUnity` uses, in this order: `-UnityEditor "D:\...\Unity.exe"`, the environment variable `UNITY_EDITOR`, the Editors that the `unity` command-line tool lists, and `C:\Program Files\Unity\Hub\Editor`. It builds in a copy of this project in `%LOCALAPPDATA%\Relay\unity\<version>` and puts the player into `build\win64` here, which git ignores. The copy keeps the repository clean, and keeps Unity's `Library` folder (hundreds of megabytes) out of OneDrive if the repository lies there. OneDrive still uploads `build\`; if it holds a file, the script tries again for a few seconds and then says so. You can delete the copy at any time. The script deletes and replaces files only in folders that it made itself (they contain a file `.relay-unity`), and stops if it finds another folder there.
 
-`-VerifyUnity` runs only if the player was built completely and from the present sources: `-BuildUnity` leaves a hash of them in `build\build.json`. It writes `report.md` and `report.json` to `%TEMP%\relay-unity`. Nothing in them names you or your computer. Unity's own log can, so look through it before you share it.
+`-VerifyUnity` runs only if the player was built completely and from the present sources: `-BuildUnity` leaves a hash of them in `build\build.json`. Frame times are measured with Relay's GPU compositor. It writes `report.md` and `report.json` to `%TEMP%\relay-unity`. Nothing in them names you or your computer. Unity's own log can, so look through it before you share it.
 
-To play: `.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json`, or `pair_lune_vespera.json`.
+To play:
+
+```powershell
+.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json --compositor gpu
+```
+
+or with `pair_lune_vespera.json`. Without `--compositor gpu` the picture is put together on the CPU, at about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
 
 You can also open this folder in the Editor and press Play: without a host, a slowly turning camera shows the scene.
 
@@ -63,4 +69,4 @@ The pictures go through the CPU today, and `adapter.json` offers nothing else. T
 5. **Offer it only if it works.** `gpu_win32_nt` and `d3d12_fence` go into `hello` only if the plugin is there, the API is Direct3D 11, and the device offers `ID3D11Device5`. A different GPU shows in the LUID. Every other failure ends in `surface_ack` with `ok: false`, and the pictures go inline.
 6. **Depth** stays inline. The metres are a texture already, so a second shared plane would be one more `CopyResource`.
 
-Before that, the CPU path must have passed `-VerifyUnity`: it is the reference that the GPU pictures get compared with. Open questions for the first try: whether the driver lets Direct3D 11 open the textures with the flags that Relay uses, and what waiting for the render thread costs.
+The CPU path has passed `-VerifyUnity`, so it can be the reference that the GPU pictures get compared with. Open questions for the first try: whether the driver lets Direct3D 11 open the textures with the flags that Relay uses, and what waiting for the render thread costs.

@@ -4,7 +4,7 @@ Everything an adapter needs to know to put its game or engine behind a Relay doo
 
 **MUST**, **MUST NOT**, **SHOULD** and **MAY** have their usual meaning (RFC 2119).
 
-**Status: release candidate.** Two reference worlds, the template and a left-handed test adapter speak it. A test fails if a schema changes without a new version number (section 2). It counts as final only once a third real engine has run with it, because that may still show a gap. Until then a correction can need a new version sooner than usual.
+**Status: release candidate.** Two reference worlds, the template and a left-handed test adapter speak it. So does a third real engine, Unity, on Windows with its pictures sent through the CPU; it needed no change to the protocol. It has not used the GPU messages (section 9) yet. A test fails if a schema changes without a new version number (section 2). Until the protocol is declared final, a correction can need a new version sooner than usual.
 
 Contents: [1 Overview](#1-overview) · [2 Versions](#2-versions) · [3 Start](#3-start-of-the-adapter) · [4 Framing](#4-framing) · [5 Handshake](#5-handshake) · [6 Coordinates](#6-coordinates-and-camera) · [7 Frames](#7-frames) · [8 Pictures](#8-pictures) · [9 GPU](#9-shared-textures-on-the-gpu) · [10 Other messages](#10-other-messages-errors-and-timeouts) · [11 Manifest and graph](#11-manifest-and-portal-graph) · [12 Checks](#12-check-your-adapter) · [13 Notes for some engines](#13-notes-for-left-handed-d3d-engines-with-their-own-main-loop) · [14 Not in 1.0](#14-not-in-10)
 
@@ -234,7 +234,7 @@ Convert to your engine's axes like this:
 | **Unity** | `+Y` | `+Z`, left-handed | `(x, y, -z)` | `(-qx, -qy, qz, qw)` | `Euler(-deg(pitch), deg(yaw), 0)` |
 | **Unreal** | `+Z` | `+X`, left-handed, cm | `(-z·100, x·100, y·100)` | `(qz, -qx, -qy, qw)` | `Rotator(pitch, yaw, 0)` in degrees |
 
-`vel` converts like a position. `ang_vel` converts like the first three parts of the quaternion, without the 100 for centimetres. [`basis.py`](../sdk/adapter_template/basis.py) has all of this as code, for other axes too. The rows for Godot and Panda3D are proven by running worlds; those for Unity and Unreal are derived and tested as mathematics only, the Unity row also in a test adapter that renders with it.
+`vel` converts like a position. `ang_vel` converts like the first three parts of the quaternion, without the 100 for centimetres. [`basis.py`](../sdk/adapter_template/basis.py) has all of this as code, for other axes too. The rows for Godot and Panda3D are proven by running worlds. So are the position and quaternion of the Unity row, in `adapters/unity/`; its Euler angles, and the whole row for Unreal, are derived and tested as mathematics only.
 
 A doorway is a rectangle with its origin in the middle of its sill. With yaw 0 it faces `+Z`, which is the side where the player stands. **You do not need to know where it is**: everything you need for a frame is in the request.
 
@@ -552,7 +552,7 @@ On Windows it checks shared depth, and with it the GPU transport, if you offer `
 
 ## 13. Notes for left-handed D3D engines with their own main loop
 
-These are the places where such an engine needs care. [`adapters/unity/`](../adapters/unity/README.md) follows them, but has not run in Unity yet.
+These are the places where such an engine needs care. [`adapters/unity/`](../adapters/unity/README.md) follows them and runs in Unity with its pictures sent through the CPU. What is said here about shared textures has not been tried with it yet.
 
 - **Threads.** The socket, the simulation and the rendering usually live in three threads. Receive in one, hand the request to the main thread, and send the answer only after the render thread has submitted its work (section 9). One lock around every send.
 - **One frame per request.** The engine's main loop runs on its own. Block it until a request is there, or switch automatic rendering off and draw the camera yourself. V-sync and frame-rate limits must be off.
