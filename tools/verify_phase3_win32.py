@@ -424,6 +424,9 @@ def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, 
     silent = sorted({world for (world, how), frames in session.depth_answers.items() if how == "none" and frames})
     if silent:
         raise RuntimeError(f"[{gate_name}] {', '.join(silent)} did not send the depth it was asked for")
+    refused = sorted(set(session.world_ids) - session.depth_worlds)
+    if refused:
+        raise RuntimeError(f"[{gate_name}] The depth of {', '.join(refused)} was rejected; the lines above say why")
     if not any(frames for (_world, how), frames in session.depth_answers.items() if how == "shared"):
         raise RuntimeError(f"[{gate_name}] No frame had shared depth, so this gate showed nothing about it")
 

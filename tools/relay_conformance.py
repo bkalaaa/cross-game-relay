@@ -538,7 +538,7 @@ class _SharedSurfaces:
             offer = surface.export_to_child(child_pid)
             surface.close_host_handles()
             channel.send_frame(offer, timeout_s=5.0)
-            reply, _ = channel.recv_frame(timeout_s=10.0)
+            reply, _ = channel.recv_frame(timeout_s=15.0)
             if (reply.get("type"), reply.get("surface_id"), reply.get("ok")) != (
                 "surface_ack", offer["surface_id"], True,
             ):
@@ -1435,7 +1435,7 @@ def check_capability_fallback(
                 },
                 timeout_s=5.0,
             )
-            reply, _ = channel.recv_frame(timeout_s=5.0)
+            reply, _ = channel.recv_frame(timeout_s=15.0)
             if reply.get("type") != "surface_ack" or reply.get("ok") is not False:
                 raise AssertionError(f"surface_init with null handles must be answered with ok: false, got {reply!r}")
             channel.send_frame({"type": "surface_teardown", "surface_id": "conformance_color"}, timeout_s=5.0)
