@@ -1,0 +1,22 @@
+{
+  "$schema": "../../schemas/protocol-v1.0/adapter.schema.json",
+  "id": "node_world",
+  "title": "NODE / TEST",
+  "name": "Node",
+  "platforms": ["windows", "linux"],
+  "command": {
+    "windows": ["node", "{adapter_dir}/main.js"],
+    "linux": ["node", "{adapter_dir}/main.js"]
+  },
+  "capabilities": {
+    "transports": ["cpu_rgb8_tcp"],
+    "sync_kinds": [],
+    "depth_plane": true,
+    "depth_formats": ["R32_SFLOAT"],
+    "oblique_clip": ["shader_discard"],
+    "origin": "bottom_left",
+    "colorspace": "srgb_encoded_unorm",
+    "control_mode": "host_locomotion",
+    "platforms": ["windows", "linux"]
+  }
+}

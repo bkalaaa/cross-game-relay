@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/slot_release.schema.json",
+  "title": "Relay Slot Release Message (v1.0)",
+  "description": "Host-to-adapter: the slot may be drawn into again once the fence has reached release_fence_value.",
+  "type": "object",
+  "required": [
+    "type",
+    "surface_id",
+    "slot",
+    "release_fence_value"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "slot_release"
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "slot": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "release_fence_value": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    }
+  },
+  "additionalProperties": true
+}

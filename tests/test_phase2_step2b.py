@@ -25,10 +25,11 @@ from unittest import mock
 
 from relay.portal.geometry import Player
 from relay.session.handshake import apply_gpu_args
+from relay.session.replies import MAX_FENCE_VALUE
 from relay.session.session import _TRANSFER_POLL_S, Session
 from relay.session.supervision import SocketBuffer
 from relay.transport.d3d12_ring import DEVICE_REMOVED_FENCE_VALUE, D3D12SharedRing
-from relay.transport.framing import FrameChannel, encode_frame
+from relay.transport.framing import FrameChannel, ProtocolError, encode_frame
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS, SlotState
 from tests.verifier_stubs import (
@@ -87,6 +88,10 @@ class GdextStaticContractTests(unittest.TestCase):
             "copy_texture_and_signal",
             "close_ring",
             "get_last_error",
+            "get_interop_version",
+            "open_depth_ring",
+            "copy_frame_and_signal",
+            "DXGI_FORMAT_R32_FLOAT",
             "0x%08x_0x%08x",
             "object_destroy",
             "DXGI_FORMAT_R8G8B8A8_TYPELESS",
@@ -241,9 +246,13 @@ class GdextStaticContractTests(unittest.TestCase):
         # Verify copy_texture_and_signal and signal_fence precede sending gpu_resp.
         idx_copy_sig = gd.index('"copy_texture_and_signal"')
         idx_sig = gd.index('gpu_interop.call("signal_fence", write_fence)')
-        idx_send = gd.index("_send_v02(gpu_resp)")
+        idx_send = gd.index("_send_v02(gpu_resp, depth_data)")
         self.assertLess(idx_copy_sig, idx_send)
         self.assertLess(idx_sig, idx_send)
+        # The inline depth readback stalls the GPU, so it must not delay the shared color copy.
+        idx_depth = gd.index("depth_data = _read_depth_r32f()")
+        self.assertLess(max(idx_copy_sig, idx_sig), idx_depth)
+        self.assertLess(idx_depth, idx_send)
 
         wf_text = (ROOT / ".github" / "workflows" / "test-windows.yml").read_text(encoding="utf-8")
         for token in (
@@ -498,7 +507,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
 
     def test_exited_quarantined_peer_does_not_end_session_while_other_peer_is_slow(self) -> None:
         sess = self._session(0, None)
-        sess._quarantined_sides.add(0)
+        sess._quarantined_sides.add("w0")
         sess.peer_states[0] = "SEALED_FALLBACK"
         adapter = self._connect(sess, 1)
         rgb = bytes(range(self.W * self.H * 3))
@@ -519,7 +528,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
         self.assertGreaterEqual(liveness.call_count, 1)
         self.assertEqual(raw[1], rgb)
         self.assertEqual(raw[0], bytes(len(rgb)))
-        self.assertEqual(sess.peer_states, {0: "SEALED_FALLBACK", 1: "ACTIVE"})
+        self.assertEqual(sess.peer_states, {"w0": "SEALED_FALLBACK", "w1": "ACTIVE"})
 
     def test_dead_quarantined_peer_does_not_mask_a_real_crash(self) -> None:
         sess = self._session(0, 7)
@@ -527,7 +536,7 @@ class QuarantinedPeerLivenessTests(_PeerHarness):
         self.assertEqual(sess.supervisor.check_alive(ignore={0}), (1, 7))
         self.assertIsNone(sess.supervisor.check_alive(ignore={0, 1}))
 
-        sess._quarantined_sides.add(0)
+        sess._quarantined_sides.add("w0")
         self._connect(sess, 1)
         with self.assertRaisesRegex(RuntimeError, r"'w1' crashed mid-session \(rc=7\)"):
             sess._receive_all_frames_v02(timeout_s=5.0)
@@ -713,16 +722,29 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self.addCleanup(timer.join)
                 elapsed = self._receive(sess)
                 self.assertGreaterEqual(elapsed, 1.0)
-                self.assertEqual(sess.peer_states, {0: "ACTIVE", 1: "ACTIVE"}, sess.last_watchdog_error)
-                self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+                self.assertEqual(sess.peer_states, {"w0": "ACTIVE", "w1": "ACTIVE"}, sess.last_watchdog_error)
+                self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1), "w1": (0, 1)})
                 self.assertEqual(sess.watchdog_timeouts, 0)
+
+    def test_fence_value_must_fit_the_fence(self) -> None:
+        for value in (MAX_FENCE_VALUE + 1, -1, 1.0, True, "1"):
+            with self.subTest(value=value):
+                sess = self._gpu_session(_FakeFenceRing(completed=2**64), budget_ms=1000.0)
+                self._reply(0, fence_value=value)
+                with self.assertRaisesRegex(ProtocolError, "fence_value") as ctx:
+                    self._receive(sess)
+                self.assertEqual(ctx.exception.code, 2004)
+        sess = self._gpu_session(_FakeFenceRing(completed=2**64), budget_ms=1000.0)
+        self._reply(0, fence_value=MAX_FENCE_VALUE)
+        self._receive(sess)
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, MAX_FENCE_VALUE)})
 
     def test_reply_that_arrived_during_a_host_stall_is_accepted(self) -> None:
         sess = self._gpu_session(_FakeFenceRing(), budget_ms=1000.0)
         with self._stall_host_once(sess, 1.1, before=lambda: self._reply(0)):
             self.assertGreaterEqual(self._receive(sess), 1.1)
         self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1)})
 
     def test_reply_larger_than_the_socket_buffer_survives_a_host_stall(self) -> None:
         # An inline depth plane does not fit in the socket buffer, so the sender is still blocked
@@ -767,7 +789,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
             self._receive(sess)
         self.assertEqual(len(stalls), 1)
         self.assertEqual(sess.peer_states[0], "ACTIVE", sess.last_watchdog_error)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1)})
 
     def test_peer_that_trickles_bytes_is_sealed_in_bounded_time(self) -> None:
         # Every visit reads something, but the reply never completes.
@@ -801,13 +823,13 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 sess._receive_all_frames_v02(
                     expected_skip_sides={0}, pending_gpu_slots={1: self.pending[1]}
                 )
-                self.assertEqual(sess.peer_states, {0: "SEALED_FALLBACK", 1: "ACTIVE"})
-                self.assertEqual(sess._last_gpu_ready_slots, {1: (0, 1)})
+                self.assertEqual(sess.peer_states, {"w0": "SEALED_FALLBACK", "w1": "ACTIVE"})
+                self.assertEqual(sess._last_gpu_ready_slots, {"w1": (0, 1)})
 
     def test_dead_cpu_peer_still_ends_the_session_on_a_frame_that_skips_it(self) -> None:
         sess = self._session(None)
         self._connect(sess, 0).close()
-        with self.assertRaisesRegex(RuntimeError, r"Adapter 0 \(w0\) disconnected"):
+        with self.assertRaisesRegex(RuntimeError, r"Adapter 'w0' disconnected"):
             sess._receive_all_frames_v02(timeout_s=5.0, expected_skip_sides={0})
 
     def test_missing_or_partial_reply_is_sealed_in_bounded_time(self) -> None:
@@ -831,7 +853,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self.assertEqual(sess.watchdog_timeouts, 1)
                 self.assertRegex(
                     sess.last_watchdog_error,
-                    rf"side 0 \(w0\) frame 1: {phase.strip()} \d+\.\d ms after dispatch \(budget 200 ms\)",
+                    rf"world 'w0' frame 1: {phase.strip()} \d+\.\d ms after dispatch \(budget 200 ms\)",
                 )
 
     def test_incomplete_fence_is_sealed_in_bounded_time_even_when_the_host_is_late(self) -> None:
@@ -849,7 +871,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
                 self._assert_sealed(sess, 0)
                 self.assertRegex(
                     sess.last_watchdog_error,
-                    r"\(timeout\) on side 0 \(w0\) frame 1: .*fence not complete \(value 1\) "
+                    r"\(timeout\) on world 'w0' frame 1: .*fence not complete \(value 1\) "
                     r"\d+\.\d ms after dispatch",
                 )
 
@@ -906,7 +928,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
         timer.start()
         self.addCleanup(timer.join)
         self._receive(sess)
-        self.assertEqual(sess._last_gpu_ready_slots, {0: (0, 1), 1: (0, 1)})
+        self.assertEqual(sess._last_gpu_ready_slots, {"w0": (0, 1), "w1": (0, 1)})
 
     def test_every_default_matches_the_spec(self) -> None:
         import inspect
@@ -914,7 +936,7 @@ class FrameWatchdogSemanticsTests(_PeerHarness):
         from relay.transport.gpu_linux import LinuxDmaBufChannel
 
         spec = (ROOT / "docs" / "SYSTEM_DESIGN_AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("`frame_timeout_ms = 2,000` (interactive)", spec)
+        self.assertIn("`frame_timeout_ms = 2,000` for a world on the GPU", spec)
         self.assertEqual(DEFAULT_FRAME_TIMEOUT_MS, 2000.0)
         for cls, param in (
             (Session, "gpu_watchdog_timeout_ms"),

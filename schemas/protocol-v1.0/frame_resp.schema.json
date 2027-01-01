@@ -26,25 +26,37 @@
         "ok",
         "skipped",
         "error"
-      ]
+      ],
+      "description": "ok: a picture. skipped: none, only allowed if skip_render was set. error: the adapter cannot go on."
     },
     "surface_slot": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "GPU sessions: the slot from the request. Needs fence_value."
     },
     "fence_value": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "GPU sessions: value that the adapter's queue signals once the slot is drawn."
     },
     "hud_kv": {
       "type": "object",
-      "description": "Opaque per-world key-value HUD display data (INV-03)."
+      "description": "Opaque per-world key-value HUD display data (INV-03).",
+      "properties": {
+        "score": {
+          "type": "integer",
+          "description": "What the host's HUD counts if the manifest has a goal."
+        }
+      },
+      "additionalProperties": true
     },
     "events": {
       "type": "array",
       "items": {
         "type": "object"
-      }
+      },
+      "description": "Reserved. Send an empty list."
     },
     "telemetry": {
       "type": "object",
@@ -96,8 +108,42 @@
             "minimum": 0
           }
         },
-        "additionalProperties": false
+        "additionalProperties": true
       }
+    },
+    "projection": {
+      "type": "object",
+      "required": [
+        "near_m",
+        "far_m"
+      ],
+      "properties": {
+        "near_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": true,
+      "description": "Camera near and far planes in metres that the engine really used. Sent with every depth plane."
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "GPU sessions: the ring from the request."
+    },
+    "depth_surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The depth of this frame is in the same slot of this ring. Only if it was written for this frame."
+    },
+    "transport": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Informative: the transport that carries this picture."
     }
   },
   "additionalProperties": true

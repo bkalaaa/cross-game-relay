@@ -485,6 +485,7 @@ def _presented_session(
     adapters: list[dict[str, Any]] | None = None,
     vsync: bool = False,
     debug_barcode: bool = False,
+    **session_args: Any,
 ) -> Iterator[Any]:
     """A launched session that presents from the GPU into its own window."""
     with open_window(relay_mod, vsync=vsync) as presenter:
@@ -500,6 +501,7 @@ def _presented_session(
             debug_barcode=debug_barcode,
             gpu_watchdog_timeout_ms=args.watchdog_timeout_ms,
             presenter=presenter,
+            **session_args,
         )
         try:
             sess.launch(godot=args.godot)

@@ -24,7 +24,7 @@ export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"
 export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
 
 if command -v xvfb-run >/dev/null 2>&1 && [ -z "${DISPLAY:-}" ]; then
-  xvfb-run -a -s "-screen 0 1280x720x24" \
+  xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
     "$PYTHON_BIN" "$ROOT_DIR/tests/verify_portals_live.py" --godot "$GODOT_BIN" --out-dir "$ARTIFACT_DIR/verify" --require-v02
 else
   "$PYTHON_BIN" "$ROOT_DIR/tests/verify_portals_live.py" --godot "$GODOT_BIN" --out-dir "$ARTIFACT_DIR/verify" --require-v02
@@ -32,7 +32,7 @@ fi
 
 echo "=== [Linux Env] 3/3: End-to-End Integration Check (Godot + Panda3D) ==="
 if command -v xvfb-run >/dev/null 2>&1 && [ -z "${DISPLAY:-}" ]; then
-  (cd "$ARTIFACT_DIR" && xvfb-run -a -s "-screen 0 1280x720x24" "$PYTHON_BIN" "$ROOT_DIR/relay.py" --godot "$GODOT_BIN" --check)
+  (cd "$ARTIFACT_DIR" && xvfb-run -a -s "-screen 0 1280x720x24 -noreset" "$PYTHON_BIN" "$ROOT_DIR/relay.py" --godot "$GODOT_BIN" --check)
 else
   (cd "$ARTIFACT_DIR" && "$PYTHON_BIN" "$ROOT_DIR/relay.py" --godot "$GODOT_BIN" --check)
 fi

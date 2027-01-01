@@ -6,6 +6,10 @@ Simulates an engine using the Unity basis row from docs/SYSTEM_DESIGN_AGENTS.md 
   pitch_lh = -pitch
   forward  = +Z in LH space
 
+The orientation comes from camera.rot_quat, converted with the same row:
+  q_lh = (-qx, -qy, qz, qw)
+Without that optional field the yaw and pitch above are used.
+
 Verifies mathematically and visually that an LH third engine passes the exact
 same Relay conformance suite and pairwise session with zero host edits.
 """
@@ -29,8 +33,14 @@ MAX_CONTROL_MSG = 1_048_576
 _HEADER = struct.Struct("<I")
 
 BG_COLOR = np.array([28, 24, 38], dtype=np.uint8)
+NEAR_M = 0.025  # Used until hello_ack.projection replaces them.
 FAR_M = 200.0
-FOV_Y_RAD = math.pi / 3.0
+# Test variants for the conformance checks: the normal scene plus opaque boxes, and a sky colour.
+AXIS_MARKERS = "axis_markers"
+FOREGROUND_PILLAR = "foreground_pillar"
+EXIT_WALL = "exit_wall"
+SKY_COLOR = np.array([0, 0, 255], dtype=np.uint8)
+FOV_V_DEG = 60.0  # Used if a request has no camera.fov_v_deg.
 
 
 def _send_frame(
@@ -79,6 +89,11 @@ def _recv_frame(sock: socket.socket) -> tuple[dict[str, Any], list[bytes]] | Non
     return msg, planes
 
 
+def _doorway_pose() -> tuple[float, float, float, float]:
+    """Where the objects of the scene variants stand: the doorway's (x, y, z, yaw)."""
+    return tuple(json.loads(os.environ.get("RELAY_SCENE_DOORWAY") or "[0, 0, 0, 0]"))
+
+
 def relay_pose_to_lh(camera: dict[str, Any]) -> tuple[np.ndarray, float, float]:
     """Convert Relay RH Y-up -Z-forward camera pose to LH Y-up +Z-forward pose."""
     pos_lh = np.array(
@@ -100,6 +115,15 @@ def _lh_camera_basis(yaw_lh: float, pitch_lh: float) -> tuple[np.ndarray, np.nda
     # Algebraic cross product: (+Z) x (+X) == (+Y).
     up_lh = np.cross(forward_lh, right_lh).astype(np.float32)
     return right_lh, up_lh, forward_lh
+
+
+def _lh_basis_from_quaternion(rot_quat: list[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert Relay's camera quaternion to LH space and return the rotated axes (right, up, forward)."""
+    x, y, z, w = -rot_quat[0], -rot_quat[1], rot_quat[2], rot_quat[3]
+    right = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)]
+    up = [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)]
+    forward = [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)]
+    return tuple(np.array(axis, dtype=np.float32) for axis in (right, up, forward))
 
 
 def _ray_aabb_hit(
@@ -124,21 +148,32 @@ def render_scene_lh(
     sim_time_s: float,
     *,
     include_depth: bool = False,
+    near_m: float = NEAR_M,
+    far_m: float = FAR_M,
+    variants: list[str] | None = None,
+    clip_plane: list[float] | None = None,
+    doorway: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> tuple[bytes, bytes | None]:
     """Render asymmetric RGB axis markers authored directly in LH world coordinates."""
-    focal = (height / 2.0) / math.tan(FOV_Y_RAD / 2.0)
+    focal = (height / 2.0) / math.tan(math.radians(float(camera.get("fov_v_deg", FOV_V_DEG))) / 2.0)
     u = ((np.arange(width, dtype=np.float32) + 0.5) - width / 2.0) / focal
     v = ((height / 2.0) - (np.arange(height, dtype=np.float32) + 0.5)) / focal
 
     origin_lh, yaw_lh, pitch_lh = relay_pose_to_lh(camera)
-    right_lh, up_lh, forward_lh = _lh_camera_basis(yaw_lh, pitch_lh)
+    if "rot_quat" in camera:
+        right_lh, up_lh, forward_lh = _lh_basis_from_quaternion(camera["rot_quat"])
+    else:
+        right_lh, up_lh, forward_lh = _lh_camera_basis(yaw_lh, pitch_lh)
     dirs_lh = (
         forward_lh[None, None, :]
         + u[None, :, None] * right_lh[None, None, :]
         + v[:, None, None] * up_lh[None, None, :]
     )
 
-    img = np.broadcast_to(BG_COLOR, (height, width, 3)).copy()
+    variants = variants or []
+    # Only boxes are clipped. The sky is the image's background, so the clip plane never removes it.
+    sky = SKY_COLOR if EXIT_WALL in variants else BG_COLOR
+    img = np.broadcast_to(sky, (height, width, 3)).copy()
     best_t = np.full((height, width), np.inf, dtype=np.float32)
 
     # Markers authored in internal LH coordinates (p_lh = (x, y, -z)):
@@ -154,9 +189,49 @@ def render_scene_lh(
         # Subtle animated liveness marker in LH space
         (np.array([anim_x, anim_y, -2.8], np.float32), np.array([0.14, 0.14, 0.14], np.float32), np.array([205, 175, 75], np.uint8)),
     ]
+    # The objects of the variants are described from the doorway.
+    variant_boxes = []
+    if AXIS_MARKERS in variants:
+        variant_boxes += [
+            (np.array([1.2, 1.6, -2.0], np.float32), np.array([0.25, 0.25, 0.25], np.float32), np.array([255, 0, 0], np.uint8)),
+            (np.array([0.0, 2.5, -2.0], np.float32), np.array([0.25, 0.25, 0.25], np.float32), np.array([0, 255, 0], np.uint8)),
+            (np.array([0.0, 1.6, -1.5], np.float32), np.array([0.25, 0.35, 0.25], np.float32), np.array([0, 0, 255], np.uint8)),
+        ]
+    if FOREGROUND_PILLAR in variants:
+        variant_boxes.append(
+            (np.array([0.7, 1.3, -2.0], np.float32), np.array([0.2, 1.3, 0.2], np.float32), np.array([225, 205, 150], np.uint8))
+        )
+    if EXIT_WALL in variants:
+        variant_boxes += [
+            # A wall behind the doorway, which exit clipping must remove.
+            (np.array([0.0, 1.8, 0.8], np.float32), np.array([3.0, 1.8, 0.05], np.float32), np.array([255, 0, 255], np.uint8)),
+            # A marker just in front of the doorway, which must stay.
+            (np.array([-0.9, 1.0, -0.06], np.float32), np.array([0.5, 0.5, 0.05], np.float32), np.array([255, 255, 0], np.uint8)),
+            # A backdrop far beyond the doorway, which must stay too.
+            (np.array([0.0, 16.0, -35.0], np.float32), np.array([6.0, 5.0, 0.5], np.float32), np.array([0, 255, 255], np.uint8)),
+        ]
 
-    for center_lh, half_lh, color in boxes_lh:
-        t_hit = _ray_aabb_hit(origin_lh, dirs_lh, center_lh - half_lh, center_lh + half_lh)
+    # Exit clipping: the plane arrives in Relay's view space, where forward is -z. This view space has
+    # forward +z, so its normal's z changes sign.
+    if clip_plane is not None:
+        nx, ny, nz_lh, d = clip_plane[0], clip_plane[1], -clip_plane[2], clip_plane[3]
+        slope = nx * u[None, :] + ny * v[:, None] + nz_lh
+
+    placed = [(origin_lh, dirs_lh, *box) for box in boxes_lh]
+    if variant_boxes:
+        door_x, door_y, door_z, door_yaw = doorway
+        c, s = math.cos(door_yaw), math.sin(door_yaw)
+        # Rows are the doorway's axes in LH space: +x along it, +y up, and +z away from the room.
+        to_door = np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]], dtype=np.float32)
+        from_door = to_door @ (origin_lh - np.array([door_x, door_y, -door_z], dtype=np.float32))
+        # First, because the normal scene has dimmer markers in the same places.
+        placed = [(from_door, dirs_lh @ to_door.T, *box) for box in variant_boxes] + placed
+
+    for ray_origin, ray_dirs, center_lh, half_lh, color in placed:
+        t_hit = _ray_aabb_hit(ray_origin, ray_dirs, center_lh - half_lh, center_lh + half_lh)
+        t_hit[(t_hit < near_m) | (t_hit > far_m)] = np.inf
+        if clip_plane is not None:
+            t_hit[np.where(np.isfinite(t_hit), t_hit, 0.0) * slope + d < 0.0] = np.inf
         closer = t_hit < best_t
         if np.any(closer):
             best_t[closer] = t_hit[closer]
@@ -165,7 +240,7 @@ def render_scene_lh(
     color_bytes = np.ascontiguousarray(img, dtype=np.uint8).tobytes()
     depth_bytes: bytes | None = None
     if include_depth:
-        depth = np.where(np.isfinite(best_t), best_t, FAR_M).astype("<f4", copy=False)
+        depth = np.where(np.isfinite(best_t), best_t, far_m).astype("<f4", copy=False)
         depth_bytes = depth.tobytes()
     return color_bytes, depth_bytes
 
@@ -188,6 +263,10 @@ def main() -> int:
     sock = socket.create_connection((host, port), timeout=5.0)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sim_ticks = 0
+    frames_drawn = 0
+    requested = os.environ.get("RELAY_SCENE_VARIANT", "").split("+")
+    variants = [name for name in requested if name in (AXIS_MARKERS, FOREGROUND_PILLAR, EXIT_WALL)]
+    doorway = _doorway_pose()
     try:
         _send_frame(
             sock,
@@ -203,7 +282,7 @@ def main() -> int:
                     "sync_kinds": [],
                     "depth_plane": True,
                     "depth_formats": ["R32_SFLOAT"],
-                    "oblique_clip": [],
+                    "oblique_clip": ["shader_discard"],
                     "origin": "top_left",
                     "colorspace": "srgb_encoded_unorm",
                     "control_mode": "host_locomotion",
@@ -214,6 +293,8 @@ def main() -> int:
                     "multi_portal": False,
                     "max_resolution": [1920, 1080],
                 },
+                # Echo only the variants that this scene has.
+                **({"scene_variant": "+".join(variants)} if variants else {}),
                 "theme": {"title": "MOCK LH / BASIS"},
             },
         )
@@ -221,6 +302,10 @@ def main() -> int:
         if ack_pair is None or not ack_pair[0].get("accepted"):
             return 2
         sock.settimeout(None)
+        # Give these planes to the engine camera, and report what the camera then really uses.
+        projection = ack_pair[0].get("projection") or {}
+        near_m = float(projection.get("near_m", NEAR_M))
+        far_m = float(projection.get("far_m", FAR_M))
 
         while True:
             incoming = _recv_frame(sock)
@@ -266,7 +351,14 @@ def main() -> int:
                     msg.get("camera") or {},
                     sim_time_s,
                     include_depth=include_depth,
+                    near_m=near_m,
+                    far_m=far_m,
+                    variants=variants,
+                    # Read it from every request: without the field nothing may be clipped.
+                    clip_plane=msg.get("oblique_clip_plane"),
+                    doorway=doorway,
                 )
+                frames_drawn += 1
                 t1 = time.perf_counter_ns()
 
                 inline_meta = [{"plane": "color", "format": "RGB8", "byte_len": len(color_bytes)}]
@@ -290,7 +382,11 @@ def main() -> int:
                             "readback_us": 0,
                             "convert_us": 0,
                             "ipc_send_us": 0,
+                            "frames_drawn": frames_drawn,
                         },
+                        **(
+                            {"projection": {"near_m": near_m, "far_m": far_m}} if include_depth else {}
+                        ),
                         "inline_planes": inline_meta,
                     },
                     payloads,

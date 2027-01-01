@@ -1,8 +1,9 @@
-"""Shared gate helpers for the Phase 2 Step 2A / 2B hardware verification runners."""
+"""Shared gate helpers for the Phase 2 and Phase 3 hardware verification runners."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import csv
 import ctypes
 import heapq
@@ -228,11 +229,11 @@ def require_peers_active(session: Any, gate_name: str) -> None:
 def parity_poses(player: Any) -> list[tuple[str, Any]]:
     """Exit-criterion parity poses, including the frames on both sides of one doorway crossing."""
     walker = player(x=0.0, z=0.05, yaw=0.0, side=0, vx=0.0, vz=-4.0)
-    before = player(x=walker.x, z=walker.z, yaw=walker.yaw, side=walker.side)
+    before = copy.copy(walker)
     walker.move(1.0 / 60.0)
     if walker.side != 1:
         raise RuntimeError("The parity walk did not cross the doorway")
-    after = player(x=walker.x, z=walker.z, yaw=walker.yaw, side=walker.side)
+    after = copy.copy(walker)
     return [
         ("sol_portal", player(x=0.0, z=4.3, yaw=0.0, side=0)),
         ("angle_portal", player(x=0.5, z=4.3, yaw=-0.17, side=0)),

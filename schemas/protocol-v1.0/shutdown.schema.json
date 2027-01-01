@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/shutdown.schema.json",
+  "title": "Relay Shutdown Message (v1.0)",
+  "description": "Host-to-adapter: close the connection and exit with code 0.",
+  "type": "object",
+  "required": [
+    "type",
+    "reason"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "shutdown"
+    },
+    "reason": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

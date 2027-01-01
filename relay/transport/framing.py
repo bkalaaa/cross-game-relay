@@ -16,11 +16,12 @@ MAX_CONTROL_MSG = 1_048_576  # 1 MiB
 MAX_INLINE_BYTES = 67_108_864  # 64 MiB
 PROTOCOL_VERSION_V02 = "0.2.0"
 PROTOCOL_VERSION_V10 = "1.0.0"
+HELLO_TIMEOUT_S = 5.0  # From the connection to the complete hello.
 
 _HEADER_STRUCT = struct.Struct("<I")
 _HEADER_SIZE = _HEADER_STRUCT.size
 
-# Structured error codes (Section 3.5)
+# Structured error codes. docs/protocol-v1.0.md says which of them really travel on the wire.
 ERR_BAD_TOKEN = 1001
 ERR_VERSION_MISMATCH = 1002
 ERR_FRAME_TOO_LARGE = 1003
@@ -29,6 +30,8 @@ ERR_ADAPTER_MISMATCH = 2001
 ERR_HANDLE_IMPORT = 2002
 ERR_GPU_DEVICE_LOST = 2003
 ERR_FORMAT_UNSUPPORTED = 2004
+ERR_INVALID_PORTAL = 3001
+ERR_CLIP_DEGENERATE = 3002
 ERR_CONNECT_TIMEOUT = 4001
 ERR_FRAME_TIMEOUT = 4002
 ERR_HEARTBEAT_LOST = 4003
@@ -44,6 +47,18 @@ class ProtocolError(Exception):
         self.code = int(code)
         self.detail = str(detail)
         super().__init__(f"[{self.code}] {self.detail}")
+
+
+class PeerError(ProtocolError, RuntimeError):
+    """An adapter broke the protocol during a session, or reported an error itself."""
+
+
+class PeerTimeout(ProtocolError, TimeoutError):
+    """An adapter did not answer in time."""
+
+
+def _not_json(name: str) -> Any:
+    raise ValueError(f"{name} is not a JSON number")
 
 
 def _validate_inline_planes(
@@ -177,13 +192,16 @@ class FrameDecoder:
         self._state = self._STATE_HEADER
         self._payload_len = 0
         self._pending_msg: dict[str, Any] | None = None
-        self._pending_lengths: list[int] = []
-        self._pending_total_inline = 0
+        # The planes of that message, and how much of them has arrived. Their bytes go straight into
+        # their own buffers: a picture of some megabytes is not collected first and copied out later.
+        self._planes: list[bytearray] = []
+        self._plane_index = 0
+        self._plane_filled = 0
         self._error: ProtocolError | None = None
 
     @property
     def buffered_bytes(self) -> int:
-        return len(self._buf)
+        return len(self._buf) + sum(map(len, self._planes[: self._plane_index])) + self._plane_filled
 
     @property
     def mid_frame(self) -> bool:
@@ -193,18 +211,40 @@ class FrameDecoder:
     def feed(self, chunk: bytes | bytearray | memoryview) -> None:
         if self._error is not None:
             return
-        if chunk:
-            self._buf.extend(chunk)
+        rest = memoryview(chunk)
+        while len(rest) and (room := self.writable()) is not None:
+            n = min(len(room), len(rest))
+            room[:n] = rest[:n]
+            self.wrote(n)
+            rest = rest[n:]
+        if len(rest):
+            self._buf.extend(rest)
+
+    def writable(self) -> memoryview | None:
+        """Where the next received bytes belong, if they are part of a plane. Report them with ``wrote``."""
+        if self._error is not None or self._plane_index == len(self._planes):
+            return None
+        return memoryview(self._planes[self._plane_index])[self._plane_filled :]
+
+    def wrote(self, count: int) -> None:
+        """Note that ``count`` bytes were written to the start of ``writable()``."""
+        self._plane_filled += count
+        self._skip_full_planes()
+
+    def _skip_full_planes(self) -> None:
+        while self._plane_index < len(self._planes) and self._plane_filled == len(self._planes[self._plane_index]):
+            self._plane_index += 1
+            self._plane_filled = 0
 
     def _fail(self, err: ProtocolError) -> ProtocolError:
         self._error = err
         self._buf.clear()
         self._pending_msg = None
-        self._pending_lengths = []
-        self._pending_total_inline = 0
+        self._planes = []
+        self._plane_index = self._plane_filled = 0
         return err
 
-    def pop_frame(self) -> tuple[dict[str, Any], list[bytes]] | None:
+    def pop_frame(self) -> tuple[dict[str, Any], list[bytes | bytearray]] | None:
         """Return the next decoded (msg, inline_planes) tuple, or None if incomplete."""
         if self._error is not None:
             raise self._error
@@ -237,8 +277,9 @@ class FrameDecoder:
                         ProtocolError(ERR_FORMAT_UNSUPPORTED, f"Invalid UTF-8 in control frame: {exc}")
                     ) from exc
                 try:
-                    msg = json.loads(text)
-                except json.JSONDecodeError as exc:
+                    msg = json.loads(text, parse_constant=_not_json)
+                # ValueError is also raised for an integer of thousands of digits, RecursionError for deep nesting.
+                except (ValueError, RecursionError) as exc:
                     raise self._fail(
                         ProtocolError(ERR_FORMAT_UNSUPPORTED, f"Invalid JSON in control frame: {exc}")
                     ) from exc
@@ -259,23 +300,20 @@ class FrameDecoder:
                     self._state = self._STATE_HEADER
                     return msg, []
                 self._pending_msg = msg
-                self._pending_lengths = plane_lengths
-                self._pending_total_inline = sum(plane_lengths)
+                self._planes = [bytearray(length) for length in plane_lengths]
+                self._plane_index = self._plane_filled = 0
+                self._skip_full_planes()
                 self._state = self._STATE_PLANES
+                early, self._buf = self._buf, bytearray()
+                self.feed(early)
 
             if self._state == self._STATE_PLANES:
-                if len(self._buf) < self._pending_total_inline:
+                if self._plane_index < len(self._planes):
                     return None
-                planes: list[bytes] = []
-                offset = 0
-                for plen in self._pending_lengths:
-                    planes.append(bytes(self._buf[offset : offset + plen]))
-                    offset += plen
-                del self._buf[:offset]
-                msg = self._pending_msg
+                msg, planes = self._pending_msg, self._planes
                 self._pending_msg = None
-                self._pending_lengths = []
-                self._pending_total_inline = 0
+                self._planes = []
+                self._plane_index = self._plane_filled = 0
                 self._state = self._STATE_HEADER
                 assert msg is not None
                 return msg, planes
@@ -321,22 +359,37 @@ class FrameChannel:
         with self._write_lock:
             self.sbuf.send_all(data, timeout_s=timeout_s)
 
+    def send_error(self, exc: ProtocolError) -> None:
+        """Tell the peer why the connection is about to be closed. Never raises."""
+        try:
+            self.send_frame(
+                {"type": "error", "code": exc.code, "fatal": True, "detail": exc.detail[:500]},
+                timeout_s=1.0,
+            )
+        except Exception:
+            pass
+
     def recv_some(self, max_bytes: int = 262144) -> int:
         """Read available raw socket bytes directly into the incremental decoder."""
+        room = self.decoder.writable()
+        if room is not None:
+            n = self.sbuf.sock.recv_into(room[:max_bytes])
+            self.decoder.wrote(n)
+            return n
         chunk = self.sbuf.sock.recv(max_bytes)
         if not chunk:
             return 0
         self.decoder.feed(chunk)
         return len(chunk)
 
-    def pop_frame(self) -> tuple[dict[str, Any], list[bytes]] | None:
+    def pop_frame(self) -> tuple[dict[str, Any], list[bytes | bytearray]] | None:
         return self.decoder.pop_frame()
 
     def recv_frame(
         self,
         timeout_s: float = 5.0,
         max_chunk: int = 262144,
-    ) -> tuple[dict[str, Any], list[bytes]]:
+    ) -> tuple[dict[str, Any], list[bytes | bytearray]]:
         """Read until a complete frame is decoded using selectors (no makefile)."""
         frame = self.pop_frame()
         if frame is not None:

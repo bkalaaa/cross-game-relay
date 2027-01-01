@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -141,11 +140,6 @@ try:
 finally:
     sock.close()
 """
-
-
-@dataclass
-class _PitchedPlayer(Player):
-    pitch: float = 0.0
 
 
 def _surface_to_rgb(surf: Any, width: int, height: int) -> np.ndarray:
@@ -286,10 +280,10 @@ class SessionLiveDepthTests(unittest.TestCase):
 
     def test_session_live_depth_top_left_and_bottom_up_cpu_gpu_parity(self) -> None:
         has_gpu = gpu_is_available()
-        player = _PitchedPlayer(x=0.0, z=4.3, yaw=0.0, side=0, pitch=0.25)
+        player = Player(x=0.0, z=4.3, yaw=0.0, side=0, pitch=0.25)
         clip_plane = [0.0, 0.0, -1.0, -2.5]
 
-        cam = CameraPose(0.0, 1.6, 4.3, yaw=0.0, pitch=0.0, world_id="world_a")
+        cam = CameraPose(0.0, 1.6, 4.3, yaw=0.0, pitch=0.25, world_id="world_a")
         portal = PortalFrame("world_a", "p0", 0.0, 0.0, 0.0, 0.0)
         ap_mask, _, _ = PortalProjector(W, H, fov_y_deg=60.0).project(cam, portal, trim_m=0.12)
 
@@ -302,7 +296,8 @@ class SessionLiveDepthTests(unittest.TestCase):
         lower_ap = visible_ap.copy()
         lower_ap[: H // 2, :] = False
 
-        expected_wire_bytes = 2 * (W * H * 3 + W * H * 4)
+        # Only the active world sends depth.
+        expected_wire_bytes = 2 * W * H * 3 + W * H * 4
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -319,7 +314,7 @@ class SessionLiveDepthTests(unittest.TestCase):
                     self.assertTrue(cpu_m["has_depth"])
                     self.assertEqual(cpu_m["bytes_rx_total"], expected_wire_bytes)
                     self.assertEqual(reqs_a[0]["request_depth"], True)
-                    self.assertEqual(reqs_b[0]["request_depth"], True)
+                    self.assertNotIn("request_depth", reqs_b[0])
                     self.assertAlmostEqual(reqs_a[0]["camera"]["pitch"], 0.25, places=6)
                     self.assertAlmostEqual(reqs_b[0]["camera"]["pitch"], 0.25, places=6)
                     self.assertNotIn("oblique_clip_plane", reqs_a[0])

@@ -12,6 +12,10 @@
     "capabilities"
   ],
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "For editors only."
+    },
     "id": {
       "type": "string",
       "minLength": 1,
@@ -23,23 +27,81 @@
       "minLength": 1,
       "description": "HUD display label for this world/adapter."
     },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Short name of this world for the window title and saved pictures. Default: id."
+    },
+    "theme": {
+      "type": "object",
+      "description": "sRGB colours of the wall and frame that the host draws around a doorway seen from this world. Neutral greys by default.",
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/rgb"
+        },
+        "line": {
+          "$ref": "#/$defs/rgb"
+        },
+        "light": {
+          "$ref": "#/$defs/rgb"
+        },
+        "trim": {
+          "$ref": "#/$defs/rgb"
+        }
+      },
+      "additionalProperties": true
+    },
+    "goal": {
+      "type": "object",
+      "description": "What the host's HUD counts: frame_resp.hud_kv.score out of target. Without a goal there is no counter.",
+      "required": [
+        "label",
+        "target"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "points": {
+          "type": "array",
+          "description": "Places [x, z] in canonical metres where standing raises the score. relay.py --check visits them.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    },
     "platforms": {
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
       "items": {
         "type": "string",
+        "minLength": 1
+      },
+      "description": "Operating systems supported by this adapter: windows, linux. Others are ignored, but one of the two is needed.",
+      "contains": {
         "enum": [
           "windows",
           "linux"
         ]
-      },
-      "description": "Operating systems supported by this adapter."
+      }
     },
     "command": {
       "type": "object",
       "minProperties": 1,
-      "description": "Per-platform launch command arrays. Supports {python} and {adapter_dir} substitution. Never pass auth tokens in argv.",
+      "description": "Launch command per platform. {python}, {adapter_dir} (the folder of this file) and {root} (the host's folder) are filled in; write {{ and }} for literal braces. The host appends --port, --width and --height. Never put a token here.",
       "properties": {
         "windows": {
           "type": "array",
@@ -58,7 +120,7 @@
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "capabilities": {
       "type": "object",
@@ -74,6 +136,10 @@
           "items": {
             "type": "string",
             "minLength": 1
+          },
+          "description": "cpu_rgb8_tcp is required: every adapter must be able to send its picture inline.",
+          "contains": {
+            "const": "cpu_rgb8_tcp"
           }
         },
         "sync_kinds": {
@@ -81,7 +147,8 @@
           "items": {
             "type": "string",
             "minLength": 1
-          }
+          },
+          "description": "d3d12_fence for gpu_win32_nt. Others are reserved."
         },
         "depth_plane": {
           "type": "boolean"
@@ -93,16 +160,17 @@
             "minLength": 1
           }
         },
+        "depth_shared": {
+          "type": "boolean",
+          "description": "Can also write depth into a shared R32_SFLOAT texture of the host. Needs depth_plane and a GPU transport."
+        },
         "oblique_clip": {
           "type": "array",
           "items": {
             "type": "string",
-            "enum": [
-              "matrix",
-              "clip_plane",
-              "shader_discard"
-            ]
-          }
+            "minLength": 1
+          },
+          "description": "Ways to clip that the adapter can use: matrix, clip_plane, shader_discard. The host ignores others."
         },
         "origin": {
           "type": "string",
@@ -113,7 +181,9 @@
         },
         "colorspace": {
           "type": "string",
-          "minLength": 1
+          "enum": [
+            "srgb_encoded_unorm"
+          ]
         },
         "control_mode": {
           "type": "string",
@@ -128,11 +198,15 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
+            "minLength": 1
+          },
+          "contains": {
             "enum": [
               "windows",
               "linux"
             ]
-          }
+          },
+          "description": "windows, linux. The host ignores others, but needs one that it knows."
         },
         "native_control_handoff": {
           "type": "boolean"
@@ -156,7 +230,143 @@
           }
         }
       },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "native_control_handoff": {
+                "const": true
+              }
+            },
+            "required": [
+              "native_control_handoff"
+            ]
+          },
+          "then": {
+            "properties": {
+              "control_mode": {
+                "const": "native_handoff"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "control_mode": {
+                "const": "native_handoff"
+              }
+            },
+            "required": [
+              "control_mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "native_control_handoff": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "gpu_args": {
+      "type": "object",
+      "description": "Extra arguments for sessions that may use the GPU, put before '--' if the command has one. They can use the placeholders of command. Only 'windows' is used in 1.0.",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "linux": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
       "additionalProperties": true
+    },
+    "gpu_requires_file": {
+      "type": "object",
+      "description": "File that must exist for gpu_args to be used, relative to the host's folder. It can use the placeholders of command.",
+      "properties": {
+        "windows": {
+          "type": "string",
+          "minLength": 1
+        },
+        "linux": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "conformance": {
+      "type": "object",
+      "description": "How tools/check_adapters.py, and so the host repository's CI, checks this adapter. Not used at run time.",
+      "properties": {
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Conformance checks that must run, or [\"all\"]. Without this field all run, and features that are not advertised may be missing."
+        },
+        "platforms": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Platforms on which CI can run this adapter, if it cannot on all that it supports."
+        },
+        "requires_file": {
+          "type": "object",
+          "description": "File that a build creates, for example '{adapter_dir}/build/game.exe'. While it is missing, the adapter is reported as not built and skipped.",
+          "properties": {
+            "windows": {
+              "type": "string",
+              "minLength": 1
+            },
+            "linux": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": true
+        },
+        "requires_program": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Program that must be on the PATH, for example 'node'. Without it the adapter is reported and skipped."
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "rgb": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      }
     }
   },
   "allOf": [
@@ -207,5 +417,5 @@
       }
     }
   ],
-  "additionalProperties": false
+  "additionalProperties": true
 }

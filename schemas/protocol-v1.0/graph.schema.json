@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/graph.schema.json",
+  "title": "Relay World and Portal Graph Manifest (v1.0)",
+  "description": "Which worlds a session runs and how their doorways are connected. relay.py --config runs files with two worlds and one link; the multi-world session runs any number.",
+  "type": "object",
+  "required": [
+    "worlds",
+    "links"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "worlds": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The player starts in the first one.",
+      "items": {
+        "type": "object",
+        "required": [
+          "world_id"
+        ],
+        "properties": {
+          "world_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "description": "Name of the world in this session. The adapter receives it as RELAY_ADAPTER_ID."
+          },
+          "adapter_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "id of the adapter that runs the world. Default: world_id."
+          },
+          "manifest_path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path of the adapter's manifest, relative to this file. Without it the adapter is found by its id."
+          },
+          "config": {
+            "type": "object",
+            "description": "Replaces these fields of the manifest.",
+            "properties": {
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "description": "HUD display label for this world/adapter."
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Short name of this world for the window title and saved pictures. Default: id."
+              },
+              "theme": {
+                "type": "object",
+                "description": "sRGB colours of the wall and frame that the host draws around a doorway seen from this world. Neutral greys by default.",
+                "properties": {
+                  "base": {
+                    "$ref": "#/$defs/rgb"
+                  },
+                  "line": {
+                    "$ref": "#/$defs/rgb"
+                  },
+                  "light": {
+                    "$ref": "#/$defs/rgb"
+                  },
+                  "trim": {
+                    "$ref": "#/$defs/rgb"
+                  }
+                },
+                "additionalProperties": true
+              },
+              "goal": {
+                "type": "object",
+                "description": "What the host's HUD counts: frame_resp.hud_kv.score out of target. Without a goal there is no counter.",
+                "required": [
+                  "label",
+                  "target"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "target": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "points": {
+                    "type": "array",
+                    "description": "Places [x, z] in canonical metres where standing raises the score. relay.py --check visits them.",
+                    "items": {
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": false
+          },
+          "bounds": {
+            "type": "object",
+            "description": "Room that the player walks in, in metres.",
+            "properties": {
+              "min_x": {
+                "type": "number"
+              },
+              "max_x": {
+                "type": "number"
+              },
+              "min_z": {
+                "type": "number"
+              },
+              "max_z": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "link_id",
+          "portal_a",
+          "portal_b"
+        ],
+        "properties": {
+          "link_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "portal_a": {
+            "$ref": "#/$defs/portal"
+          },
+          "portal_b": {
+            "$ref": "#/$defs/portal"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "projection": {
+      "type": "object",
+      "description": "Camera planes for all worlds, in metres.",
+      "properties": {
+        "near_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "scene_variant": {
+      "type": "string",
+      "description": "Scene variants that the worlds need with these doorways, joined with '+'."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "portal": {
+      "type": "object",
+      "description": "One end of a doorway. (x, y, z) is the middle of its sill. yaw 0 faces +Z, and +yaw turns it to face -X.",
+      "required": [
+        "world_id",
+        "portal_id",
+        "x",
+        "z",
+        "yaw"
+      ],
+      "properties": {
+        "world_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "portal_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique in its world. A world can have several doorways."
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        },
+        "yaw": {
+          "type": "number",
+          "description": "Radians."
+        },
+        "width_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "height_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "trim_m": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "rgb": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      }
+    }
+  }
+}

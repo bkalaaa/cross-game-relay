@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
+import json
+import math
 import os
 import sys
 import tempfile
@@ -28,6 +30,8 @@ from relay.compositor import present as present_mod
 from relay.compositor.gpu_compositor import GpuShaderCompositor
 from relay.compositor.present import GlWindowPresenter, PresentError
 from relay.portal.geometry import Player
+from relay.portal.theme import PortalTheme
+from relay.portal.transforms import PortalFrame, PortalLink, RoomBounds
 from relay.session.session import Session
 from relay.transport.framing import ProtocolError
 from tests.test_phase2_step2a import (
@@ -36,6 +40,7 @@ from tests.test_phase2_step2a import (
     _FakeHostGLRing,
     _make_pattern_pair,
 )
+from tests.test_phase3_occlusion import mock_pair
 from tests.verifier_stubs import load_root_cli
 from tools._verify_common import (
     PRESENT_WARMUP_FRAMES,
@@ -210,6 +215,39 @@ class PresentedPictureTests(unittest.TestCase):
                 self._assert_window(gpu, surface, [])
                 self._assert_window(gpu, surface, self.LABELS)
 
+    def test_shared_textures_with_depth_reach_the_window_unchanged(self) -> None:
+        """A turned doorway, its colours and the foreground, with one or both worlds as GL textures."""
+        link = PortalLink(
+            "l", PortalFrame("a", "d", 1, 0.3, 2, math.pi / 2), PortalFrame("b", "d", 0, 0, 0, 0)
+        )
+        p = Player.in_front_of(link, "a", {"a": RoomBounds(-9, 9, -9, 9)}, x=0.5, z=2.0, yaw=0.3)
+        p.pitch = 0.1
+        images = dict(zip("ab", _make_pattern_pair(W, H)))
+        depth = np.full((H, W), 50.0, np.float32)
+        depth[H // 3 :, : W // 2] = 0.5
+        themes = {"a": PortalTheme(trim=(200, 0, 0))}
+        reference = GpuShaderCompositor(W, H)
+        gpu = GpuShaderCompositor(W, H, context=self.presenter.context)
+        self.addCleanup(reference.close)
+        self.addCleanup(gpu.close)
+        reference.themes = gpu.themes = themes
+        want = reference.to_surface(reference.composite(images, p, z_local_m=depth))
+        plain = reference.to_surface(reference.composite(images, p))
+        self.assertGreater(int((_pixels(want) != _pixels(plain)).any(-1).sum()), 500)
+        with self.presenter.context as ctx:
+            textures = {
+                w: ctx.texture((W, H), 4, np.dstack([im, np.full((H, W), 255, np.uint8)]).tobytes(), alignment=1)
+                for w, im in images.items()
+            }
+        for shared in ("a", "b", "ab"):
+            with self.subTest(shared=shared):
+                out = gpu.composite_external_gl_textures(
+                    {w: textures[w].glo for w in shared}, p, z_local_m=depth,
+                    cpu_images={w: images[w] for w in "ab" if w not in shared},
+                )
+                self.assertIsNone(out)
+                self._assert_window(gpu, want, self.LABELS)
+
     def test_labels_are_uploaded_only_when_their_text_changes(self) -> None:
         gpu, surface = self._composite()
         for _ in range(3):
@@ -344,6 +382,91 @@ class PresentedSessionTests(unittest.TestCase):
                 # The CPU compositor differs from the shader by rounding only (its own parity tests).
                 delta = np.abs(shown["presented"].astype(int) - shown["surface_cpu"].astype(int))
                 self.assertLess(delta.mean(), 1.5)
+
+    def test_occlusion_and_exit_clipping_look_the_same_presented(self) -> None:
+        """The window equals the surface output with both on, also for a turned and raised doorway."""
+        turned = {
+            "link": PortalLink(
+                "l", PortalFrame("world_rh", "d", 0.5, 0.2, 0.5, math.pi / 2), PortalFrame("world_lh", "d", 0, 0, 0, 0)
+            ),
+            "bounds": {"world_rh": RoomBounds(-9, 2, -9, 9)},
+        }
+        on = {"request_depth": True, "exit_clip": True, "scene_variant": "foreground_pillar+exit_wall"}
+        poses = (("world_rh", 0.4, 3.9, -0.1, 0.0), ("world_rh", -0.3, 1.5, 0.3, 0.2), ("world_lh", 0.4, 3.9, -0.1, 0.0))
+
+        def _pictures(presented: bool, doorway: dict[str, Any], **kwargs: Any) -> list[np.ndarray]:
+            out = []
+            with contextlib.ExitStack() as stack:
+                presenter = stack.enter_context(self._presenter()) if presented else None
+                session = stack.enter_context(
+                    self._session(presenter, adapters=mock_pair(self.tmp), **{**on, **doorway, **kwargs})
+                )
+                for i, (world, x, z, yaw, pitch) in enumerate(poses):
+                    p = session.new_player(world, x=x, z=z, yaw=yaw)
+                    p.pitch = pitch
+                    surface = session.frame(p, 1.0 + i)
+                    if presenter is None:
+                        out.append(_reference(surface, (1152, 648), (), None))
+                        continue
+                    self.assertIsNone(surface)
+                    out.append(session.present(capture=True))
+                if kwargs:
+                    return out
+                self.assertEqual(sum(session.depth_frames_rx.values()), len(poses))
+                self.assertEqual(sum(session.clip_frames_tx.values()), len(poses))
+            return out
+
+        for name, doorway in (("default", {}), ("turned", turned)):
+            shown, want = _pictures(True, doorway), _pictures(False, doorway)
+            for i, (a, b) in enumerate(zip(shown, want, strict=True)):
+                with self.subTest(doorway=name, i=i):
+                    np.testing.assert_array_equal(a, b)
+        # Both features change these pictures, so the comparison covers them.
+        for off in ({"request_depth": False}, {"exit_clip": False}):
+            with self.subTest(**off):
+                differs = [(a != b).any(-1).mean() for a, b in zip(_pictures(True, {}, **off), _pictures(True, {}))]
+                self.assertGreater(max(differs), 0.005, differs)
+
+    def test_main_presents_a_pair_from_a_config(self) -> None:
+        root = Path(__file__).resolve().parent
+        raw = json.loads((root / "pair_template_mock.json").read_text(encoding="utf-8"))
+        for world in raw["worlds"]:
+            world["manifest_path"] = str((root / world["manifest_path"]).resolve())
+        config = self.tmp / "pair.json"
+        real_play = self.cli.play
+        seen: list[Any] = []
+
+        def _play(session: Any, dump_frame: Any) -> None:
+            real_play(session, 4, dump_frame)
+            seen.append((session.presenter.frames, session.readbacks, pg.display.get_caption()[0], session.link.portal_a.x))
+
+        def _main(x: float, *extra: str) -> tuple[int, str]:
+            raw["links"][0]["portal_a"]["x"] = x
+            config.write_text(json.dumps(raw), encoding="utf-8")
+            argv = ["relay.py", "--protocol", "v0.2", "--compositor", "gpu", "--present", "gpu", "--occlusion",
+                    "--exit-clip", "--width", str(W), "--height", str(H), "--config", str(config), *extra]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(self.cli, "play", _play),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                try:
+                    self.cli.main()
+                    return 0, err.getvalue()
+                except SystemExit as exc:
+                    return int(exc.code), err.getvalue()
+
+        code, err = _main(0.5)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen, [(4, 0, "RELAY    /    Studio + Annex", 0.5)])
+        # A doorway outside the room is a usage error, and no window stays open.
+        for extra in ((), ("--bench", "--smoke", "--out-dir", str(self.tmp / "bench"))):
+            with self.subTest(extra=extra):
+                code, err = _main(6.0, *extra)
+                self.assertEqual(code, 2, err)
+                self.assertIn("set `bounds` for world 'studio'", err)
+                self.assertFalse(pg.display.get_init())
 
     def test_presented_frames_make_no_readback_and_other_reads_are_counted(self) -> None:
         with self._presenter() as presenter, self._session(presenter) as session, _count_gl_reads() as reads:
@@ -566,7 +689,8 @@ class PresentedSessionTests(unittest.TestCase):
             texture.write(rgba.tobytes(), alignment=1)
 
         def _wait(ring: Any, slot: int, _fence: int) -> None:
-            side = next(s for s, info in session._gpu_surfaces.items() if info["gl_ring"] is ring)
+            world_id = next(w for w, info in session._gpu_surfaces.items() if info["gl_ring"] is ring)
+            side = session.world_ids.index(world_id)
             current[side] = ring._gl_tex_objs[slot]
             _write(current[side], source("wait", session.serial, side))
 
@@ -911,7 +1035,7 @@ class PresentedSessionTests(unittest.TestCase):
             self.assertEqual(err.getvalue().count("times may be capped"), int(path == "gpu"))
             with open(out / "bench_frames.csv", newline="", encoding="utf-8") as f:
                 rows[path] = list(csv.DictReader(f))
-            self.assertTrue(all(r["notes"] == f"uncapped;present={path}" for r in rows[path]))
+            self.assertTrue(all(r["notes"] == f"uncapped;present={path};occlusion=off" for r in rows[path]))
             self.assertTrue(all(float(r["present_ms"]) > 0 for r in rows[path]))
         self.assertEqual(len(rows["gpu"]), len(rows["cpu"]))
         dumps = [_pixels(pg.image.load(str(self.tmp / p / "dump.png"))) for p in ("gpu", "cpu")]

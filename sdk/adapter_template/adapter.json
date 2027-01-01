@@ -24,7 +24,9 @@
     "depth_formats": [
       "R32_SFLOAT"
     ],
-    "oblique_clip": [],
+    "oblique_clip": [
+      "shader_discard"
+    ],
     "origin": "top_left",
     "colorspace": "srgb_encoded_unorm",
     "control_mode": "host_locomotion",

@@ -18,8 +18,13 @@
 
 .EXAMPLE
   .\run-local-windows.ps1 -Play -Transport gpu
-  Plays with shared GPU textures, the GPU compositor and direct GPU present (needs -BuildGdext once).
+  Plays with shared GPU textures, the GPU compositor and direct GPU present (needs -BuildGdext once, and again
+  after an update of sun/gdext; an older build still works, with slower occlusion).
   -Present cpu selects the CPU display path instead; -Present gpu fails rather than falling back to it.
+
+.EXAMPLE
+  .\run-local-windows.ps1 -Play -NoOcclusion
+  Plays without foreground occlusion, which is on by default and costs frame time.
 
 .EXAMPLE
   .\run-local-windows.ps1 -GodotPath "C:\Tools\Godot.exe"
@@ -37,6 +42,10 @@
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyPhase2B
   Runs the 9-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
+.EXAMPLE
+  .\run-local-windows.ps1 -VerifyPhase3
+  Runs the Phase 3 verification runner: occlusion, exit clipping, walks and the 90-degree doorway
+  (tools\verify_phase3_win32.py). Frame times are taken at 640x360 and 1920x1080 unless -Resolutions is given.
 #>
 param(
     [string]$GodotPath = "",
@@ -45,6 +54,7 @@ param(
     [switch]$VerifyPhase2,
     [switch]$BuildGdext,
     [switch]$VerifyPhase2B,
+    [switch]$VerifyPhase3,
     [string]$Resolutions = "640x360,1280x720,1920x1080",
     [ValidateSet("auto", "gpu", "cpu")]
     [string]$Compositor = "cpu",
@@ -56,6 +66,7 @@ param(
     [int]$Width = 640,
     [int]$Height = 360,
     [switch]$Capped,
+    [switch]$NoOcclusion,
     [switch]$SkipSetup,
     [switch]$SkipGpuIntegration
 )
@@ -122,6 +133,8 @@ if ($Transport -ne "cpu") {
     $PathArgs += @("--protocol", "v0.2")
 }
 $PathArgs += @("--transport", $Transport, "--compositor", $Compositor, "--present", $Present)
+
+if ($NoOcclusion) { $PathArgs += "--no-occlusion" }
 
 # 5. Launch interactive playable mode, Phase 1/2 benchmark, OR full Windows test suite
 if ($Play) {
@@ -196,6 +209,17 @@ if ($VerifyPhase2B) {
     $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-phase2-step2b" }
     Write-Host "[windows-local] Running Phase 2 Step 2B dual-GPU verification (resolutions=$Resolutions, out=$VerifyOutDir)..." -ForegroundColor Green
     & $PythonExe (Join-Path $RootDir "tools\verify_phase2_step2b_win32.py") --godot $GodotExe --resolutions $Resolutions --out-dir $VerifyOutDir
+    exit $LASTEXITCODE
+}
+
+if ($VerifyPhase3) {
+    $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
+    $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
+    $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
+    $VerifyOutDir = if ($OutDir -ne "") { $OutDir } else { Join-Path $env:TEMP "relay-phase3" }
+    $VerifyResolutions = if ($PSBoundParameters.ContainsKey("Resolutions")) { $Resolutions } else { "640x360,1920x1080" }
+    Write-Host "[windows-local] Running Phase 3 verification (resolutions=$VerifyResolutions, out=$VerifyOutDir)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "tools\verify_phase3_win32.py") --godot $GodotExe --resolutions $VerifyResolutions --out-dir $VerifyOutDir
     exit $LASTEXITCODE
 }
 

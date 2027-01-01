@@ -9,6 +9,7 @@
     "protocol_version",
     "accepted",
     "selected_transport",
+    "selected_sync_kind",
     "selected_features"
   ],
   "properties": {
@@ -40,6 +41,10 @@
       "properties": {
         "depth_plane": {
           "type": "boolean"
+        },
+        "depth_shared": {
+          "type": "boolean",
+          "description": "true: a surface_init for the depth plane follows the one for colour. Absent if it does not."
         },
         "oblique_clip": {
           "type": "array",
@@ -75,11 +80,65 @@
       "maximum": 5999
     },
     "fallback_reason": {
-      "type": "string"
+      "type": "string",
+      "description": "Why the CPU is used although the adapter offers a GPU transport: compositor_unavailable, adapter_mismatch or surface_init_failed."
     },
     "detail": {
-      "type": "string"
+      "type": "string",
+      "description": "Text for a person. Do not parse it."
+    },
+    "projection": {
+      "type": "object",
+      "required": [
+        "near_m",
+        "far_m"
+      ],
+      "properties": {
+        "near_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": true,
+      "description": "Camera near and far planes in metres that the adapter must use. Absent if the session does not set them."
     }
   },
-  "additionalProperties": true
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "accepted": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "selected_transport": {
+            "type": "string"
+          },
+          "selected_features": {
+            "required": [
+              "depth_plane",
+              "oblique_clip",
+              "origin",
+              "colorspace",
+              "control_mode"
+            ]
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "error_code",
+          "detail"
+        ]
+      }
+    }
+  ]
 }

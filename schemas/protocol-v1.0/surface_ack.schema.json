@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relay.local/schemas/protocol-v1.0/surface_ack.schema.json",
+  "title": "Relay Surface Ack Message (v1.0)",
+  "description": "Adapter-to-host: whether the ring was imported.",
+  "type": "object",
+  "required": [
+    "type",
+    "surface_id",
+    "ok"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "surface_ack"
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": "string",
+      "description": "Why it was not. Required if ok is false."
+    }
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "error"
+        ]
+      }
+    }
+  ]
+}

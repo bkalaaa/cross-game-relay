@@ -22,6 +22,11 @@ MAX_CONTROL_MSG = 1_048_576
 _HDR_STRUCT = struct.Struct("<I")
 NEAR_M = 0.025
 FAR_M = 200.0
+# Test variants of the scene, defined in docs/SYSTEM_DESIGN_AGENTS.md Sections 5.3 and 5.4.
+FOREGROUND_PILLAR = "foreground_pillar"
+EXIT_WALL = "exit_wall"
+AXIS_MARKERS = "axis_markers"
+CLEAR_DOORWAY = "clear_doorway"
 
 REQUIRED_WIN32_GL_INTEROP_EXTS = (
     "GL_EXT_memory_object",
@@ -194,6 +199,24 @@ def _stamp_barcode_gl_scissor(
         gl_procs["glBindFramebuffer"](_GL_DRAW_FRAMEBUFFER, prev_draw.value)
 
 
+# The depth buffer holds d = far * (z - near) / (z * (far - near)). Solved for z with 1 - d, because float32
+# then loses nothing in the subtraction. It is 0 where nothing was drawn, which gives far.
+_LINEAR_DEPTH_VERTEX = """#version 130
+in vec4 p3d_Vertex;
+void main() { gl_Position = vec4(p3d_Vertex.x, p3d_Vertex.z, 0.0, 1.0); }
+"""
+_LINEAR_DEPTH_FRAGMENT = """#version 130
+uniform sampler2D depth;
+uniform vec2 near_far;
+out vec4 metres;
+void main() {
+    float d = clamp(texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r, 0.0, 1.0);
+    float near = near_far.x, far = near_far.y;
+    metres = vec4(near * far / (near + (1.0 - d) * (far - near)), 0.0, 0.0, 1.0);
+}
+"""
+
+
 class Win32GpuProducer:
     """Zero-copy Win32 GL shared-ring producer enforcing submit-before-commit ordering."""
 
@@ -201,6 +224,7 @@ class Win32GpuProducer:
         self._ring_factory = ring_factory
         self.ring: Any = None
         self.surface_id: str | None = None
+        self.depth_surface_id: str | None = None  # Set while the ring has a depth plane.
         self.slot_count: int = 0
         self.width: int = 0
         self.height: int = 0
@@ -215,6 +239,8 @@ class Win32GpuProducer:
     def handle_surface_init(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Import a host-allocated SurfaceDescriptor and return surface_ack."""
         surface_id = str(msg.get("surface_id", ""))
+        if msg.get("plane") == "depth":
+            return self._handle_depth_surface_init(surface_id, msg)
         self.close()
         ring: Any = None
         try:
@@ -252,6 +278,18 @@ class Win32GpuProducer:
                 "error": str(exc),
             }
 
+    def _handle_depth_surface_init(self, surface_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        """Add a depth plane to the open colour ring. If that fails, the colour ring goes on alone."""
+        ack: dict[str, Any] = {"type": "surface_ack", "surface_id": surface_id, "ok": True}
+        try:
+            if self.ring is None or msg.get("color_surface_id") != self.surface_id:
+                raise ValueError("color_surface_id does not name the open colour surface")
+            self.ring.import_depth(msg, close_handles_after_import=True)
+            self.depth_surface_id = surface_id
+        except Exception as exc:
+            ack.update(ok=False, error=str(exc))
+        return ack
+
     def handle_slot_release(self, msg: dict[str, Any], *, defer_slot_wait: bool = False) -> None:
         """Record (and optionally immediately GPU-wait on) a host slot_release fence."""
         if self.ring is None:
@@ -283,8 +321,13 @@ class Win32GpuProducer:
         barcode_fn: Callable[[int, int, int, int], None] | None = None,
         render_fn: Callable[[], None] | None = None,
         after_flush_fn: Callable[[], None] | None = None,
+        depth_texture: int | None = None,
     ) -> dict[str, Any]:
-        """Blit src_fbo into slot, signal + glFlush STRICTLY before calling send_fn(frame_resp)."""
+        """Blit src_fbo into slot, signal + glFlush STRICTLY before calling send_fn(frame_resp).
+
+        ``depth_texture`` holds this frame's depth in linear metres (R32F). It goes into the same slot,
+        before the same fence value.
+        """
         if self.ring is None or self.surface_id is None:
             raise RuntimeError("Win32GpuProducer has no active shared surface ring")
         if render_fn is not None:
@@ -306,6 +349,8 @@ class Win32GpuProducer:
         self.ring.blit_from_fbo(src_fbo=src_fbo, slot=slot, width=width, height=height)
         if barcode_fn is not None:
             barcode_fn(slot, frame_id, width, height)
+        if depth_texture is not None:
+            self.ring.blit_depth_from_texture(depth_texture, slot=slot, width=width, height=height)
         # Mandatory submit-before-commit invariant (Section 4.4): glSignalSemaphoreEXT + glFlush
         # MUST complete before frame_resp is written to the control socket.
         self.ring.signal_slot_and_flush(slot, write_fence)
@@ -323,6 +368,8 @@ class Win32GpuProducer:
             "hud_kv": dict(hud_kv),
             "events": list(events) if events is not None else [],
         }
+        if depth_texture is not None:
+            resp["depth_surface_id"] = self.depth_surface_id
         if inline_planes:
             resp["inline_planes"] = list(inline_planes)
         if telemetry is not None:
@@ -333,6 +380,10 @@ class Win32GpuProducer:
     def handle_surface_teardown(self, msg: dict[str, Any] | None = None) -> None:
         if msg is not None and self.surface_id is not None:
             sid = msg.get("surface_id")
+            if sid is not None and self.depth_surface_id is not None and str(sid) == self.depth_surface_id:
+                self.depth_surface_id = None
+                self.ring.close_depth()
+                return
             if sid is not None and str(sid) != self.surface_id:
                 return
         self.close()
@@ -341,6 +392,7 @@ class Win32GpuProducer:
         ring = self.ring
         self.ring = None
         self.surface_id = None
+        self.depth_surface_id = None
         self.slot_count = 0
         self.width = 0
         self.height = 0
@@ -356,14 +408,20 @@ class Win32GpuProducer:
 def main(argv: list[str] | None = None) -> None:
     from panda3d.core import (
         AmbientLight,
+        Camera,
+        CardMaker,
+        ClockObject,
         DirectionalLight,
         FrameBufferProperties,
         GraphicsOutput,
         GraphicsPipe,
+        NodePath,
+        OrthographicLens,
         Plane,
         PlaneNode,
         PythonCallbackObject,
         RenderState,
+        Shader,
         Texture,
         TransformState,
         WindowProperties,
@@ -399,13 +457,30 @@ framebuffer-srgb false""",
     app.disableMouse()
     app.setBackgroundColor(0.045, 0.051, 0.16)
     aspect = W / H
-    app.camLens.setFov(math.degrees(2 * math.atan(aspect * math.tan(math.pi / 6))), 60)
+    fov_v_deg = 0.0
+
+    def _set_fov(vertical_deg: float) -> None:
+        nonlocal fov_v_deg
+        if vertical_deg != fov_v_deg:
+            fov_v_deg = vertical_deg
+            across = 2 * math.atan(aspect * math.tan(math.radians(vertical_deg) / 2))
+            app.camLens.setFov(math.degrees(across), vertical_deg)
+
+    _set_fov(60.0)
     app.camLens.setNearFar(NEAR_M, FAR_M)
+
+    def _projection() -> dict[str, float]:
+        """Report the near and far planes that the camera really uses."""
+        return {"near_m": app.camLens.getNear(), "far_m": app.camLens.getFar()}
 
     color_tex = None
     depth_buf = None
     depth_tex = None
     depth_cam = None
+    depth_shared_mode = False
+    linear_buf = None
+    linear_tex = None
+    linear_quad = None
     clip_node = None
     clip_np = None
 
@@ -473,7 +548,7 @@ framebuffer-srgb false""",
         obj.setColor(*(int(color[i : i + 2], 16) / 255 for i in (0, 2, 4)), 1)
         return anchor
 
-    box(0, -0.1, 15, 55, 0.19, 30, "182458")
+    ground = box(0, -0.1, 15, 55, 0.19, 30, "182458")
     for x in range(-6, 7):
         box(x, 0, 14, 0.017, 0.015, 28, "537ee8")
     for z in range(1, 29):
@@ -504,10 +579,77 @@ framebuffer-srgb false""",
         rings.append(ring)
     gems = [box(x, 1, 6 + abs(x), 0.48, 0.48, 0.48, "ffac41") for x in (-1.8, 0, 1.8)]
 
+    def _add_sky(color: tuple[float, float, float]) -> None:
+        """Add a sky: a small box around the camera, drawn first and without depth."""
+        sky = cube.copyTo(app.camera)
+        sky.setScale(2)
+        sky.setPos(-1, -1, -1)
+        sky.setTextureOff(1)
+        sky.setColor(*color, 1)
+        sky.setLightOff()
+        sky.setTwoSided(True)
+        sky.setBin("background", 0)
+        sky.setDepthTest(False)
+        sky.setDepthWrite(False)
+        # The box stands between the camera and the doorway, so the exit clip plane would remove it.
+        sky.setClipPlaneOff()
+
+    def _clear_doorway() -> None:
+        """Make room around a doorway that does not stand at the edge of this scene.
+
+        There is floor on both sides of it, and none of the scene's own objects stand behind it.
+        """
+        for obj in app.render.findAllMatches("block"):
+            if obj != ground and obj not in gems and obj.getY(door) > 0.01:
+                obj.hide()  # Not removed: the world may still animate it.
+        ground.setSy(2)
+        ground.setY(0)
+
+    # The objects of the variants are described from the doorway, whose pose the host sends.
+    door = app.render.attachNewNode("doorway")
+    door_x, door_y, door_z, door_yaw = json.loads(os.environ.get("RELAY_SCENE_DOORWAY") or "[0, 0, 0, 0]")
+    door.setPosHpr(door_x, -door_z, door_y, -math.degrees(door_yaw), 0, 0)
+
+    known_variants: list[str] = []
+    for variant in os.environ.get("RELAY_SCENE_VARIANT", "").split("+") if v02_mode else ():
+        if variant == FOREGROUND_PILLAR:
+            box(0.7, 1.3, 2.0, 0.4, 2.6, 0.4, "f2b33d").reparentTo(door)
+        elif variant == EXIT_WALL:
+            for unlit in (
+                box(0, 1.8, -0.8, 6, 3.6, 0.1, "ff00ff"),
+                box(-0.9, 1.0, 0.06, 1, 1, 0.1, "ffff00"),
+                box(0, 16, 35, 12, 10, 1, "00ffff"),
+            ):
+                unlit.setLightOff()
+                unlit.reparentTo(door)
+            _add_sky((0, 0, 1))
+        elif variant == AXIS_MARKERS:
+            for unlit in (
+                box(1.2, 1.6, 2.0, 0.5, 0.5, 0.5, "ff0000"),
+                box(0, 2.5, 2.0, 0.5, 0.5, 0.5, "00ff00"),
+                box(0, 1.6, 1.5, 0.5, 0.7, 0.5, "0000ff"),
+            ):
+                unlit.setLightOff()
+                unlit.reparentTo(door)
+        elif variant == CLEAR_DOORWAY:
+            _clear_doorway()
+        else:
+            continue
+        known_variants.append(variant)
+    scene_variant = "+".join(known_variants)
+    frame_clock = ClockObject.getGlobalClock()  # the engine counts every frame that it draws
+
     def _tick_scene(
-        x: float, z: float, yaw: float, t: float, active: bool, score: int, pitch: float = 0.0
+        x: float,
+        z: float,
+        yaw: float,
+        t: float,
+        active: bool,
+        score: int,
+        pitch: float = 0.0,
+        y: float = 1.6,
     ) -> int:
-        app.camera.setPos(x, -z, 1.6)
+        app.camera.setPos(x, -z, y)
         app.camera.setHpr(-math.degrees(yaw), math.degrees(pitch), 0)
         for j, ring in enumerate(rings):
             ring.setHpr(28 * math.sin(t + j), 18 * math.cos(t + j), t * 23)
@@ -532,39 +674,104 @@ framebuffer-srgb false""",
         TransformState.garbageCollect()
         RenderState.garbageCollect()
 
-    def _ensure_depth_buffer() -> None:
-        nonlocal depth_buf, depth_tex, depth_cam
+    def _make_offscreen(name: str, sort: int, fb: Any) -> Any:
+        return app.graphicsEngine.makeOutput(
+            app.pipe,
+            name,
+            sort,
+            fb,
+            WindowProperties.size(W, H),
+            GraphicsPipe.BFRefuseWindow,
+            app.win.getGsg(),
+            app.win,
+        )
+
+    def _ensure_depth_buffer(shared: bool = False) -> None:
+        """Make the pass that renders the depth: into RAM, or with ``shared`` into a texture on the GPU."""
+        nonlocal depth_buf, depth_tex, depth_cam, depth_shared_mode
         if depth_buf is not None:
+            if shared != depth_shared_mode:
+                depth_shared_mode = shared
+                depth_buf.clearRenderTextures()
+                _attach_depth_texture()
             return
+        depth_shared_mode = shared
         # Panda3D glxGraphicsBuffer returns cleared 1.0 depth for RTMCopyRam on app.win;
         # attach RTPDepth to a dedicated offscreen GraphicsBuffer sharing app.camLens/app.camera.
-        wp = WindowProperties.size(W, H)
         for rgb_color in (False, True):
             fb = FrameBufferProperties()
             fb.setRgbColor(rgb_color)
             if not rgb_color:
                 fb.setAlphaBits(0)
             fb.setDepthBits(24)
-            buf = app.graphicsEngine.makeOutput(
-                app.pipe,
-                "depth_buf",
-                -2,
-                fb,
-                wp,
-                GraphicsPipe.BFRefuseWindow,
-                app.win.getGsg(),
-                app.win,
-            )
+            buf = _make_offscreen("depth_buf", -2, fb)
             if buf is not None:
                 depth_buf = buf
                 break
         if depth_buf is None:
-            raise RuntimeError("Failed to create offscreen depth buffer for R32_SFLOAT readback")
-        depth_tex = Texture()
-        depth_tex.setFormat(Texture.F_depth_component24)
-        depth_buf.addRenderTexture(depth_tex, GraphicsOutput.RTMCopyRam, GraphicsOutput.RTPDepth)
+            raise RuntimeError("Failed to create the offscreen buffer for the depth plane")
         depth_cam = app.makeCamera(depth_buf, lens=app.camLens)
         depth_cam.reparentTo(app.camera)
+        _attach_depth_texture()
+
+    def _attach_depth_texture() -> None:
+        nonlocal depth_tex
+        depth_tex = Texture()
+        depth_tex.setFormat(Texture.F_depth_component24)
+        mode = GraphicsOutput.RTMBindOrCopy if depth_shared_mode else GraphicsOutput.RTMCopyRam
+        depth_buf.addRenderTexture(depth_tex, mode, GraphicsOutput.RTPDepth)
+        if linear_quad is not None:
+            linear_quad.setShaderInput("depth", depth_tex)
+
+    def _ensure_linear_depth() -> None:
+        """Make the pass that turns the depth texture into metres, in an R32F texture on the GPU."""
+        nonlocal linear_buf, linear_tex, linear_quad
+        if linear_buf is not None:
+            return
+        fb = FrameBufferProperties()
+        fb.setFloatColor(True)
+        fb.setRgbaBits(32, 0, 0, 0)
+        buf = _make_offscreen("linear_depth_buf", -1, fb)  # After the depth pass, before the window.
+        if buf is None:
+            raise RuntimeError("Failed to create the R32F offscreen buffer for the shared depth plane")
+        linear_buf = buf
+        linear_tex = Texture("linear_depth")
+        linear_tex.setFormat(Texture.F_r32)
+        linear_tex.setComponentType(Texture.T_float)
+        buf.addRenderTexture(linear_tex, GraphicsOutput.RTMBindOrCopy, GraphicsOutput.RTPColor)
+        card = CardMaker("linear_depth_quad")
+        card.setFrameFullscreenQuad()
+        scene = NodePath("linear_depth_scene")
+        linear_quad = scene.attachNewNode(card.generate())
+        linear_quad.setShader(Shader.make(Shader.SL_GLSL, _LINEAR_DEPTH_VERTEX, _LINEAR_DEPTH_FRAGMENT))
+        linear_quad.setDepthTest(False)
+        linear_quad.setDepthWrite(False)
+        if depth_tex is not None:
+            linear_quad.setShaderInput("depth", depth_tex)
+        camera = Camera("linear_depth_camera", OrthographicLens())
+        camera.getLens().setFilmSize(2, 2)
+        camera.getLens().setNearFar(-1, 1)
+        region = buf.makeDisplayRegion()
+        region.setCamera(scene.attachNewNode(camera))
+
+    def _set_depth_passes(depth: bool, linear: bool) -> None:
+        """Choose the passes that the next frame draws besides the window."""
+        if depth:
+            _ensure_depth_buffer(shared=linear)
+        if linear:
+            _ensure_linear_depth()
+            linear_quad.setShaderInput("near_far", app.camLens.getNear(), app.camLens.getFar())
+        for buf, wanted in ((depth_buf, depth), (linear_buf, linear)):
+            if buf is not None:
+                buf.setActive(wanted)
+
+    def _linear_depth_gl_texture() -> int:
+        """The GL name of the texture with this frame's metres. Call it in the GL context."""
+        gsg = app.win.getGsg()
+        name = linear_tex.prepareNow(0, gsg.getPreparedObjects(), gsg).getNativeId()
+        if not name:
+            raise RuntimeError("Panda3D has no GL texture for the linear depth")
+        return int(name)
 
     def _read_depth_r32f() -> bytes:
         import numpy as np
@@ -594,7 +801,7 @@ framebuffer-srgb false""",
             )
         # Sampled depth is already in [0, 1]; never apply d * 0.5 + 0.5.
         d_norm = np.clip(d_norm, 0.0, 1.0)
-        z_m = linearize_depth_std(d_norm, near_m=NEAR_M, far_m=FAR_M)
+        z_m = linearize_depth_std(d_norm, app.camLens.getNear(), app.camLens.getFar())
         return np.ascontiguousarray(z_m, dtype=np.float32).tobytes()
 
     def _apply_oblique_clip(plane_vals: Any) -> None:
@@ -663,9 +870,10 @@ framebuffer-srgb false""",
                 if other != dr:
                     prev_active.append((other, bool(other.isActive())))
                     other.setActive(False)
-            prev_depth_active = bool(depth_buf.isActive()) if depth_buf is not None else False
-            if depth_buf is not None:
-                depth_buf.setActive(False)
+            for buf in (depth_buf, linear_buf):
+                if buf is not None:
+                    prev_active.append((buf, bool(buf.isActive())))
+                    buf.setActive(False)
             pending_gl_out.clear()
             pending_gl_fn.clear()
             pending_gl_fn.append(fn)
@@ -675,8 +883,6 @@ framebuffer-srgb false""",
                 pending_gl_fn.clear()
                 for other, was_active in prev_active:
                     other.setActive(was_active)
-                if depth_buf is not None:
-                    depth_buf.setActive(prev_depth_active)
             err = pending_gl_out.get("error")
             if err is not None:
                 raise err
@@ -715,6 +921,7 @@ framebuffer-srgb false""",
                 "colorspace": "srgb_encoded_unorm",
                 "depth_plane": True,
                 "depth_formats": ["R32_SFLOAT"],
+                "depth_shared": gpu_capable,
                 "oblique_clip": ["clip_plane"],
                 "control_mode": "host_locomotion",
                 "platforms": ["windows", "linux"],
@@ -724,6 +931,8 @@ framebuffer-srgb false""",
         }
         if adapter_luid is not None:
             hello_msg["adapter_luid"] = adapter_luid
+        if scene_variant:
+            hello_msg["scene_variant"] = scene_variant
 
         gpu_producer = Win32GpuProducer()
         sock = socket.create_connection((host, port))
@@ -734,6 +943,9 @@ framebuffer-srgb false""",
             if not ack or not ack.get("accepted"):
                 sys.exit(1)
 
+            projection = ack.get("projection")
+            if projection is not None:
+                app.camLens.setNearFar(float(projection["near_m"]), float(projection["far_m"]))
             selected_transport = ack.get("selected_transport", "cpu_rgb8_tcp")
             if selected_transport != "gpu_win32_nt":
                 _ensure_cpu_color_texture()
@@ -761,7 +973,20 @@ framebuffer-srgb false""",
                     )
                     continue
                 if mtype == "surface_init":
-                    ack_msg = _run_standalone_gl_op(lambda m=msg: gpu_producer.handle_surface_init(m))
+                    def _open_surface(m: dict[str, Any] = msg) -> dict[str, Any]:
+                        return gpu_producer.handle_surface_init(m)
+
+                    ack_msg = _run_standalone_gl_op(_open_surface)
+                    if ack_msg.get("ok") and msg.get("plane") == "depth":
+                        # Everything that can fail is made before the host hears that the plane works.
+                        try:
+                            _set_depth_passes(True, True)
+                            app.graphicsEngine.renderFrame()
+                            _run_standalone_gl_op(_linear_depth_gl_texture)
+                        except Exception as exc:
+                            _run_standalone_gl_op(lambda m=msg: gpu_producer.handle_surface_teardown(m))
+                            ack_msg.update(ok=False, error=f"Failed to set up the linear depth pass: {exc}")
+                        _set_depth_passes(False, False)
                     if ack_msg.get("ok") and state_gl_procs is None and sys.platform == "win32":
                         try:
                             state_gl_procs = _run_standalone_gl_op(_resolve_win32_state_gl_procs)
@@ -799,15 +1024,16 @@ framebuffer-srgb false""",
                 skip_render = bool(msg.get("skip_render", False))
                 cam = msg.get("camera", {})
                 x = float(cam.get("x", 0.0))
+                y = float(cam.get("y", 1.6))
                 z = float(cam.get("z", 0.0))
                 yaw = float(cam.get("yaw", 0.0))
                 pitch = float(cam.get("pitch", 0.0))
+                _set_fov(float(cam.get("fov_v_deg", 60.0)))
 
-                score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch)
+                score = _tick_scene(x, z, yaw, sim_t, active, score, pitch=pitch, y=y)
 
                 if skip_render:
-                    if depth_buf is not None:
-                        depth_buf.setActive(False)
+                    _set_depth_passes(False, False)
                     _send_v02(
                         sock,
                         {
@@ -823,17 +1049,18 @@ framebuffer-srgb false""",
 
                 request_depth = bool(msg.get("request_depth", False))
                 _apply_oblique_clip(msg.get("oblique_clip_plane"))
-                if request_depth:
-                    _ensure_depth_buffer()
-                    depth_buf.setActive(True)
-                elif depth_buf is not None:
-                    depth_buf.setActive(False)
-
                 use_gpu = (
                     gpu_producer.active
                     and "surface_slot" in msg
                     and msg["surface_slot"] is not None
                 )
+                share_depth = (
+                    use_gpu
+                    and request_depth
+                    and gpu_producer.depth_surface_id is not None
+                    and msg.get("depth_surface_id") == gpu_producer.depth_surface_id
+                )
+                _set_depth_passes(request_depth, share_depth)
                 if use_gpu:
                     slot_idx = int(msg["surface_slot"])
                     want_barcode = bool(msg.get("debug_barcode", False))
@@ -887,6 +1114,7 @@ framebuffer-srgb false""",
                                 events=[],
                                 barcode_fn=barcode_cb,
                                 after_flush_fn=_restore_fbos,
+                                depth_texture=_linear_depth_gl_texture() if share_depth else None,
                                 send_fn=lambda resp: deferred_resp.update(resp),
                             )
                         except BaseException:
@@ -909,18 +1137,24 @@ framebuffer-srgb false""",
 
                     t_after_gpu = t_render_end[0] or time.perf_counter_ns()
                     payload = b""
-                    if request_depth:
+                    t_depth = time.perf_counter_ns()
+                    if request_depth and not share_depth:
                         depth_bytes = _read_depth_r32f()
                         deferred_resp["inline_planes"] = [
                             {"plane": "depth", "format": "R32_SFLOAT", "byte_len": len(depth_bytes)}
                         ]
                         payload = depth_bytes
+                    if request_depth:
+                        deferred_resp["projection"] = _projection()
                     if msg.get("telemetry"):
                         deferred_resp["telemetry"] = {
                             "render_us": (t_after_gpu - t0) // 1000,
-                            "readback_us": 0,
+                            "readback_us": (
+                                (time.perf_counter_ns() - t_depth) // 1000 if payload else 0
+                            ),
                             "convert_us": 0,
                             "ipc_send_us": last_ipc_send_us,
+                            "frames_drawn": frame_clock.getFrameCount(),
                         }
                     t4 = time.perf_counter_ns()
                     _send_v02(sock, deferred_resp, payload)
@@ -960,12 +1194,15 @@ framebuffer-srgb false""",
                     "events": [],
                     "inline_planes": inline_planes,
                 }
+                if request_depth:
+                    resp["projection"] = _projection()
                 if msg.get("telemetry"):
                     resp["telemetry"] = {
                         "render_us": (t1 - t0) // 1000,
                         "readback_us": (t2 - t1) // 1000,
                         "convert_us": (t3 - t2) // 1000,
                         "ipc_send_us": last_ipc_send_us,
+                        "frames_drawn": frame_clock.getFrameCount(),
                     }
                 t4 = time.perf_counter_ns()
                 _send_v02(sock, resp, payload)

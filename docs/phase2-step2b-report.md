@@ -1,6 +1,262 @@
 # Relay Phase 2 Step 2B Hardware Verification Report
 
-## Current run (commit `04e5a01`)
+## Current run (commit `2caa418`)
+
+> Archived unchanged from the local Windows run `.\run-local-windows.bat -VerifyPhase2B` on commit `2caa418` (clean tree).
+>
+> **Reading this run**
+> - **All 9 gates pass** on the merged Phase 2 and Phase 3 code. Sun drew exactly 10,000 frames for 10,000 requests.
+> - **Presented `p50` is `3.363` / `3.542` / `3.815 ms`** at 360p / 720p / 1080p, against `6.473` / `25.533` / `63.845 ms` over the CPU transport. On `04e5a01` it was `4.615` / `5.585` / `6.188 ms`; Sun then still drew nonstop (ADR-022).
+> - **These times are without occlusion.** At this commit depth still went through the CPU and cost far more; since `fdffaa0` it is shared on the GPU: see [`phase3-report.md`](phase3-report.md).
+
+- **Provenance:** `[HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71]`
+- **Commit:** `2caa418e657ed3cfc7a73c3ab25c040968d981085dbd3e0bb1f4702ac60d16ce (clean tree)`
+- **Overall Result:** `PASS`
+- **Resolutions:** `640x360, 1280x720, 1920x1080`
+- **DXGI AdapterLuid:** `0x00000000_0x0000e3b8`
+
+| Gate | Status | Key Metrics |
+| :--- | :---: | :--- |
+| Same-backend dual-GPU parity (forward_plus CPU vs gpu_win32_nt) | **PASS** | worst MAE=0.001/255, worst p99=0.000/255, min SSIM=0.99995, gpu_bytes_rx=0; not gated: default engine backends (Godot gl_compatibility) vs forward_plus, both on the CPU transport: worst MAE=0.541/255, worst p99=9.000/255, min SSIM=0.99831 |
+| 500-frame dual-GPU barcode integrity sweep | **PASS** | checked=1000/1000, tearing=0, stale=0, bytes_rx=0 |
+| 10000-frame handle, memory and VRAM leak soak (host + sun + moon) | **PASS** | host: handles -3 (719->716), private +1.2 MB (516.3->516.8), VRAM +0.0 MB (66.7->66.7); sun: handles +1 (622->623), private +0.1 MB (414.1->414.1), VRAM +0.0 MB (153.2->153.2); moon: handles -13 (2697->2684), private +0.1 MB (435.6->435.4), VRAM +0.0 MB (8.5->8.5); presented=10000, readbacks=0, sun drew 10000 frames for 10000 requests; max=16.7 ms, frames>100ms=0 |
+| Mid-frame adapter kill / bounded watchdog test (sun) | **PASS** | killed=sun, recovery=40.75 ms (< 500 ms, sealed in frame 1 after the kill), peer_state=SEALED_FALLBACK, survivor_state=ACTIVE after 60 more frames, stale=0 (barcode checks after the kill=60), handle_delta=-86 |
+| Direct GPU present equals the surface output, without a CPU readback | **PASS** | window vs surface output: max diff=0/255 in 10 pictures, presented=120/120, readbacks=0; OpenGL window on NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, vsync requested off, swap interval 0 |
+| 500-frame dual-GPU barcode sweep in a presented session | **PASS** | checked=1000/1000, tearing=0, stale=0, missed=0, presented=500/500, readbacks=0, GPU still busy when the host moved on in 220 frames, results up to 1 frames late; max=5.6 ms, frames>100ms=0 |
+| Adapter kill in a presented session (sun) | **PASS** | killed=sun, recovery=40.52 ms (< 500 ms), sun=SEALED_FALLBACK, moon=ACTIVE after 60 more frames, presented=60, readbacks=0 |
+| Playable build walkthrough (--transport gpu and cpu) | **PASS** | gpu: 78 frames, two crossings, scores kept, cpu: 78 frames, two crossings, scores kept, presented play: 120 frames, readbacks=0 (OpenGL window on NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, vsync requested on, swap interval 1) |
+| Multi-resolution dual-GPU benchmark (640x360, 1280x720, 1920x1080) | **PASS** | [HW: NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2, GL 4.6.0 NVIDIA 595.71] 640x360: gpu presented p50=3.363 ms (p95=3.996, p99=4.555, max=5.0 ms, frames>100ms=0, 500 frames), cpu presented p50=6.473 ms (p95=7.295, p99=8.295, max=9.2 ms, frames>100ms=0, 200 frames), 1.92x vs CPU transport, gpu composited p50=3.623 ms (p95=4.267, p99=4.763, max=5.3 ms, frames>100ms=0, 500 frames), cpu composited p50=6.680 ms (p95=7.808, p99=9.086, max=14.0 ms, frames>100ms=0, 200 frames), 1.84x vs CPU transport, 11.51x vs Phase 1 (presented, 640x360 baseline), 1.78x vs Step 2A (composited, 640x360 baseline); 1280x720: gpu presented p50=3.542 ms (p95=4.318, p99=5.007, max=5.3 ms, frames>100ms=0, 500 frames), cpu presented p50=25.533 ms (p95=30.827, p99=37.545, max=48.7 ms, frames>100ms=0, 200 frames), 7.21x vs CPU transport, gpu composited p50=5.770 ms (p95=6.903, p99=8.160, max=10.0 ms, frames>100ms=0, 500 frames), cpu composited p50=28.078 ms (p95=38.085, p99=41.767, max=48.2 ms, frames>100ms=0, 200 frames), 4.87x vs CPU transport; 1920x1080: gpu presented p50=3.815 ms (p95=4.642, p99=5.490, max=6.2 ms, frames>100ms=0, 500 frames), cpu presented p50=63.845 ms (p95=76.467, p99=85.273, max=90.9 ms, frames>100ms=0, 200 frames), 16.74x vs CPU transport, gpu composited p50=8.969 ms (p95=11.834, p99=12.760, max=14.8 ms, frames>100ms=0, 500 frames), cpu composited p50=69.495 ms (p95=82.309, p99=85.416, max=90.6 ms, frames>100ms=0, 200 frames), 7.75x vs CPU transport |
+
+### Benchmark: GPU transport vs CPU transport
+
+Same engine rendering backends, host compositor and pose mix; only the frame transport differs. End-to-end frame times in ms.
+
+`presented` ends when the buffer swap has returned and the GPU has finished the frame; the time until the screen shows it is not measured. Swap interval is what the driver reports: 0 means no vsync, anything else that the times are capped. A driver control panel can force vsync without it showing here. `composited` ends when the picture has been read back, without any display, like the reports up to commit `4b013cd`.
+
+| Resolution | Transport | Ends at | Swap interval | Frames | p50 | p95 | p99 | Max | p50 speedup vs CPU |
+| ---: | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640x360 | gpu | presented | 0 | 500 | 3.363 | 3.996 | 4.555 | 5.0 | 1.92x |
+| 640x360 | cpu | presented | 0 | 200 | 6.473 | 7.295 | 8.295 | 9.2 | - |
+| 640x360 | gpu | composited | - | 500 | 3.623 | 4.267 | 4.763 | 5.3 | 1.84x |
+| 640x360 | cpu | composited | - | 200 | 6.680 | 7.808 | 9.086 | 14.0 | - |
+| 1280x720 | gpu | presented | 0 | 500 | 3.542 | 4.318 | 5.007 | 5.3 | 7.21x |
+| 1280x720 | cpu | presented | 0 | 200 | 25.533 | 30.827 | 37.545 | 48.7 | - |
+| 1280x720 | gpu | composited | - | 500 | 5.770 | 6.903 | 8.160 | 10.0 | 4.87x |
+| 1280x720 | cpu | composited | - | 200 | 28.078 | 38.085 | 41.767 | 48.2 | - |
+| 1920x1080 | gpu | presented | 0 | 500 | 3.815 | 4.642 | 5.490 | 6.2 | 16.74x |
+| 1920x1080 | cpu | presented | 0 | 200 | 63.845 | 76.467 | 85.273 | 90.9 | - |
+| 1920x1080 | gpu | composited | - | 500 | 8.969 | 11.834 | 12.760 | 14.8 | 7.75x |
+| 1920x1080 | cpu | composited | - | 200 | 69.495 | 82.309 | 85.416 | 90.6 | - |
+
+### Resource growth: 10000-frame handle, memory and VRAM leak soak (host + sun + moon)
+
+Limits: handles +16, private memory +64 MB, dedicated VRAM < +16 MB. Growth is judged by the highest later sample minus the first. Adapters are measured as whole process trees. If only the handle limit is exceeded, a second block of as many frames runs, and no process may gain more than the limit within it.
+
+| Process | PIDs | Handles | Private memory | Dedicated VRAM |
+| :--- | :--- | :--- | :--- | :--- |
+| host | 60164 | -3 (719->716) | +1.2 MB (516.3->516.8) | +0.0 MB (66.7->66.7) |
+| sun | 68748 | +1 (622->623) | +0.1 MB (414.1->414.1) | +0.0 MB (153.2->153.2) |
+| moon | 81772, 36116 | -13 (2697->2684) | +0.1 MB (435.6->435.4) | +0.0 MB (8.5->8.5) |
+
+Handles / private memory in MB / dedicated VRAM in MB after each block of measured frames:
+
+| Frame | host | sun | moon |
+| ---: | ---: | ---: | ---: |
+| 0 | 719 / 516.3 / 66.7 | 622 / 414.1 / 153.2 | 2697 / 435.6 / 8.5 |
+| 1000 | 719 / 515.0 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 2000 | 719 / 515.2 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 3000 | 719 / 515.2 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 4000 | 719 / 517.3 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 5000 | 719 / 517.5 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 6000 | 716 / 516.8 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 7000 | 716 / 516.8 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.6 / 8.5 |
+| 8000 | 716 / 516.8 / 66.7 | 623 / 414.2 / 153.2 | 2697 / 435.7 / 8.5 |
+| 9000 | 716 / 517.5 / 66.7 | 623 / 414.1 / 153.2 | 2684 / 435.4 / 8.5 |
+| 10000 | 716 / 516.8 / 66.7 | 623 / 414.1 / 153.2 | 2684 / 435.4 / 8.5 |
+
+Handles by object type (diagnostic, never a reason to fail):
+
+- host, change from frame 0 to 10000: ALPC Port -1, Event -1, Thread -1
+  - frame 0: ALPC Port 20, Desktop 1, Directory 2, EtwRegistration 181, Event 145, File 44, IRTimer 6, IoCompletion 11, IoCompletionReserve 1, Job 1, Key 79, Mutant 58, Process 3, Section 31, Semaphore 69, Thread 34, Timer 9, TpWorkerFactory 3, WaitCompletionPacket 19, WindowStation 2
+  - frame 10000: ALPC Port 19, Desktop 1, Directory 2, EtwRegistration 181, Event 144, File 44, IRTimer 6, IoCompletion 11, IoCompletionReserve 1, Job 1, Key 79, Mutant 58, Process 3, Section 31, Semaphore 69, Thread 33, Timer 9, TpWorkerFactory 3, WaitCompletionPacket 19, WindowStation 2
+- sun, change from frame 0 to 10000: Event +1
+  - frame 0: ALPC Port 18, Desktop 1, Directory 2, DxgkCompositionObject 1, DxgkSharedResource 3, DxgkSharedSyncObject 1, EtwRegistration 155, Event 165, File 29, IRTimer 8, IoCompletion 9, IoCompletionReserve 2, Key 38, Mutant 19, PowerRequest 1, Section 24, Semaphore 37, Thread 54, Timer 22, TpWorkerFactory 4, WaitCompletionPacket 27, WindowStation 2
+  - frame 10000: ALPC Port 18, Desktop 1, Directory 2, DxgkCompositionObject 1, DxgkSharedResource 3, DxgkSharedSyncObject 1, EtwRegistration 155, Event 166, File 29, IRTimer 8, IoCompletion 9, IoCompletionReserve 2, Key 38, Mutant 19, PowerRequest 1, Section 24, Semaphore 37, Thread 54, Timer 22, TpWorkerFactory 4, WaitCompletionPacket 27, WindowStation 2
+- moon, change from frame 0 to 10000: ALPC Port -2, Event -7, IoCompletion -1, Key -1, Section -1, Thread -1
+  - frame 0: ALPC Port 11, Desktop 1, Directory 4, EtwRegistration 164, Event 2294, File 32, IRTimer 8, IoCompletion 11, Job 1, Key 29, Mutant 18, Process 1, Section 13, Semaphore 67, Thread 24, TpWorkerFactory 4, WaitCompletionPacket 13, WindowStation 2
+  - frame 10000: ALPC Port 9, Desktop 1, Directory 4, EtwRegistration 164, Event 2287, File 32, IRTimer 8, IoCompletion 10, Job 1, Key 28, Mutant 18, Process 1, Section 12, Semaphore 67, Thread 23, TpWorkerFactory 4, WaitCompletionPacket 13, WindowStation 2
+
+### Slowest frames: 10000-frame handle, memory and VRAM leak soak (host + sun + moon)
+
+10000 frames, p50 3.3 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3185 | 16.7 | moon | 1.8 / 12.2 | sun=0.0, moon=0.0 | sun=1.1, moon=4.9 | 0.0 | 0.3 | 0.2 | 0.0 | 0.1 | 0.1 / 0.0 | 2.1 |
+| 9805 | 13.1 | moon | 1.3 / 10.2 | sun=0.0, moon=0.0 | sun=0.8, moon=2.5 | 0.0 | 0.1 | 0.1 | 0.0 | 0.0 | 0.1 / 0.0 | 1.2 |
+| 9603 | 13.1 | moon | 1.5 / 10.1 | sun=0.1, moon=0.0 | sun=0.9, moon=7.8 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.1 / 0.0 | 1.1 |
+| 7036 | 9.6 | moon | 2.7 / 5.2 | sun=0.0, moon=0.0 | sun=1.9, moon=1.2 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.0 / 0.0 | 1.3 |
+| 9587 | 9.0 | moon | 1.6 / 2.6 | sun=0.3, moon=0.0 | sun=0.9, moon=2.2 | 0.0 | 0.2 | 0.2 | 0.0 | 0.1 | 0.1 / 0.0 | 4.3 |
+
+### Slowest frames: 500-frame dual-GPU barcode sweep in a presented session
+
+500 frames, p50 3.5 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 420 | 5.6 | moon | 1.6 / 1.7 | sun=0.0, moon=0.0 | sun=1.0, moon=2.4 | 0.0 | 0.6 | 0.1 | 0.0 | 0.0 | 0.0 / 0.0 | 1.3 |
+| 401 | 5.4 | moon | 1.5 / 1.9 | sun=0.0, moon=0.0 | sun=1.1, moon=2.8 | 0.0 | 1.0 | 0.1 | 0.0 | 0.0 | 0.0 / 0.0 | 0.8 |
+| 291 | 5.3 | moon | 1.0 / 2.7 | sun=0.0, moon=0.0 | sun=0.8, moon=1.8 | 0.0 | 0.5 | 0.1 | 0.0 | 0.0 | 0.0 / 0.0 | 0.9 |
+| 20 | 5.3 | moon | 1.2 / 1.9 | sun=0.0, moon=0.0 | sun=0.9, moon=2.2 | 0.0 | 0.5 | 0.1 | 0.0 | 0.1 | 0.0 / 0.0 | 1.4 |
+| 173 | 5.2 | moon | 3.1 / 0.1 | sun=1.0, moon=0.0 | sun=1.6, moon=2.0 | 0.0 | 0.8 | 0.1 | 0.0 | 0.0 | 0.0 / 0.0 | 0.9 |
+
+### Slowest frames: benchmark 640x360 gpu
+
+500 frames, p50 3.4 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 305 | 5.0 | moon | 1.1 / 2.5 | sun=0.0, moon=0.0 | sun=0.8, moon=1.7 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.0 / 0.3 | 0.7 |
+| 346 | 4.6 | moon | 1.0 / 2.1 | sun=0.0, moon=1.1 | sun=0.6, moon=1.6 | 0.0 | 0.1 | 0.1 | 0.0 | 0.0 | 0.0 / 0.4 | 0.9 |
+| 473 | 4.6 | moon | 1.0 / 2.2 | sun=0.0, moon=1.0 | sun=0.6, moon=1.7 | 0.0 | 0.1 | 0.1 | 0.0 | 0.0 | 0.0 / 0.4 | 0.7 |
+| 379 | 4.6 | moon | 1.4 / 1.6 | sun=0.0, moon=0.0 | sun=0.8, moon=2.3 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.1 / 0.4 | 0.9 |
+| 350 | 4.6 | moon | 1.4 / 1.2 | sun=0.0, moon=0.0 | sun=0.8, moon=2.1 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.0 / 0.9 | 0.8 |
+
+### Slowest frames: benchmark 640x360 cpu
+
+200 frames, p50 6.5 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 175 | 9.2 | moon | 5.1 / 1.7 | - | sun=1.4, moon=3.9 | 0.0 | 0.3 | 0.6 | 0.0 | 0.0 | 0.1 / 1.0 | 0.5 |
+| 181 | 8.3 | moon | 4.7 / 1.3 | - | sun=1.2, moon=3.2 | 0.0 | 0.3 | 0.7 | 0.0 | 0.0 | 0.0 / 0.8 | 0.5 |
+| 180 | 8.3 | moon | 4.2 / 1.3 | - | sun=1.0, moon=2.9 | 0.0 | 0.2 | 0.8 | 0.0 | 0.0 | 0.0 / 1.0 | 0.6 |
+| 176 | 8.1 | moon | 3.7 / 2.2 | - | sun=0.9, moon=3.3 | 0.0 | 0.3 | 0.5 | 0.0 | 0.0 | 0.1 / 0.9 | 0.5 |
+| 179 | 8.1 | moon | 4.3 / 1.5 | - | sun=1.1, moon=3.2 | 0.0 | 0.2 | 0.7 | 0.0 | 0.0 | 0.1 / 0.9 | 0.5 |
+
+### Slowest frames: benchmark 640x360 gpu composited
+
+500 frames, p50 3.6 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 437 | 5.3 | moon | 1.2 / 1.0 | sun=0.0, moon=0.1 | sun=0.9, moon=1.8 | 0.0 | 0.1 | 0.1 | 0.5 | - | - / - | 2.3 |
+| 291 | 5.2 | moon | 1.0 / 1.0 | sun=0.0, moon=0.1 | sun=0.8, moon=1.7 | 0.0 | 0.1 | 0.2 | 2.0 | - | - / - | 0.8 |
+| 305 | 5.1 | moon | 1.0 / 2.5 | sun=0.0, moon=0.0 | sun=0.7, moon=1.7 | 0.0 | 0.1 | 0.1 | 0.5 | - | - / - | 0.8 |
+| 74 | 5.0 | sun | 1.7 / 0.3 | moon=0.2, sun=0.1 | sun=1.4, moon=0.8 | 0.0 | 0.3 | 0.4 | 0.7 | - | - / - | 1.7 |
+| 75 | 4.8 | sun | 1.5 / 0.5 | moon=0.2, sun=0.0 | sun=1.4, moon=0.7 | 0.0 | 0.2 | 0.2 | 1.4 | - | - / - | 1.0 |
+
+### Slowest frames: benchmark 640x360 cpu composited
+
+200 frames, p50 6.7 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 217 | 14.0 | moon | 4.1 / 6.6 | - | sun=1.1, moon=7.8 | 0.0 | 0.2 | 1.0 | 1.2 | - | - / - | 0.8 |
+| 218 | 9.7 | moon | 3.9 / 2.8 | - | sun=1.0, moon=4.1 | 0.0 | 0.3 | 1.0 | 1.2 | - | - / - | 0.5 |
+| 220 | 9.1 | moon | 4.9 / 1.3 | - | sun=0.8, moon=2.9 | 0.0 | 0.2 | 0.9 | 1.2 | - | - / - | 0.5 |
+| 219 | 8.9 | moon | 4.8 / 1.2 | - | sun=1.1, moon=2.8 | 0.0 | 0.2 | 0.9 | 1.2 | - | - / - | 0.5 |
+| 177 | 8.5 | moon | 3.1 / 2.1 | - | sun=0.8, moon=2.6 | 0.0 | 0.2 | 0.7 | 2.0 | - | - / - | 0.5 |
+
+### Slowest frames: benchmark 1280x720 gpu
+
+500 frames, p50 3.5 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 140 | 5.3 | sun | 3.4 / 0.1 | moon=2.0, sun=0.0 | sun=1.3, moon=0.8 | 0.0 | 0.2 | 0.1 | 0.0 | 0.1 | 0.1 / 0.6 | 0.8 |
+| 351 | 5.3 | moon | 2.4 / 0.4 | sun=1.0, moon=0.3 | sun=1.0, moon=2.0 | 0.0 | 0.2 | 0.1 | 0.0 | 0.2 | 0.0 / 0.6 | 1.3 |
+| 305 | 5.3 | moon | 0.9 / 2.7 | sun=0.0, moon=0.0 | sun=0.6, moon=1.6 | 0.0 | 0.1 | 0.1 | 0.0 | 0.0 | 0.0 / 0.4 | 1.0 |
+| 353 | 5.2 | moon | 1.3 / 1.7 | sun=0.0, moon=0.0 | sun=0.9, moon=2.4 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.1 / 0.5 | 1.3 |
+| 266 | 5.2 | moon | 1.3 / 1.8 | sun=0.0, moon=0.1 | sun=0.9, moon=2.7 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.0 / 0.7 | 1.0 |
+
+### Slowest frames: benchmark 1280x720 cpu
+
+200 frames, p50 25.5 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 211 | 48.7 | moon | 20.4 / 23.3 | - | sun=0.8, moon=12.4 | 0.0 | 0.2 | 1.6 | 0.0 | 0.0 | 0.0 / 2.5 | 0.6 |
+| 209 | 37.7 | moon | 14.6 / 18.2 | - | sun=0.7, moon=7.3 | 0.0 | 0.2 | 1.6 | 0.0 | 0.0 | 0.0 / 2.5 | 0.5 |
+| 215 | 37.5 | moon | 17.9 / 8.5 | - | sun=0.8, moon=10.2 | 0.0 | 0.2 | 2.3 | 0.0 | 0.0 | 0.0 / 7.8 | 0.7 |
+| 214 | 33.5 | moon | 15.8 / 7.6 | - | sun=0.7, moon=4.9 | 0.0 | 0.2 | 1.7 | 0.0 | 0.0 | 0.0 / 7.5 | 0.5 |
+| 217 | 33.3 | moon | 15.3 / 7.8 | - | sun=0.7, moon=4.9 | 0.0 | 0.2 | 1.8 | 0.0 | 0.0 | 0.0 / 7.6 | 0.5 |
+
+### Slowest frames: benchmark 1280x720 gpu composited
+
+500 frames, p50 5.8 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 483 | 10.0 | moon | 1.8 / 1.9 | sun=0.0, moon=0.1 | sun=1.2, moon=2.8 | 0.0 | 0.3 | 0.3 | 3.4 | - | - / - | 2.5 |
+| 484 | 9.7 | moon | 2.0 / 1.7 | sun=0.0, moon=0.2 | sun=1.3, moon=3.0 | 0.0 | 0.3 | 0.2 | 3.2 | - | - / - | 2.2 |
+| 524 | 9.4 | moon | 3.1 / 0.2 | sun=2.0, moon=0.1 | sun=0.9, moon=1.8 | 0.0 | 0.2 | 0.3 | 4.1 | - | - / - | 1.5 |
+| 500 | 9.2 | moon | 1.2 / 2.8 | sun=0.1, moon=1.1 | sun=0.8, moon=2.4 | 0.0 | 0.2 | 0.2 | 2.7 | - | - / - | 2.0 |
+| 437 | 8.9 | moon | 1.2 / 1.4 | sun=0.1, moon=0.3 | sun=0.7, moon=1.9 | 0.0 | 0.2 | 0.2 | 2.6 | - | - / - | 3.4 |
+
+### Slowest frames: benchmark 1280x720 cpu composited
+
+200 frames, p50 28.1 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 48.2 | moon | 24.9 / 8.3 | - | sun=1.1, moon=17.4 | 0.0 | 0.2 | 3.0 | 11.0 | - | - / - | 0.8 |
+| 130 | 43.2 | moon | 23.8 / 5.4 | - | sun=0.9, moon=7.9 | 0.0 | 0.2 | 2.2 | 10.6 | - | - / - | 0.9 |
+| 129 | 41.8 | sun | 27.8 / 2.3 | - | sun=0.8, moon=6.5 | 0.0 | 0.2 | 2.4 | 8.2 | - | - / - | 0.8 |
+| 109 | 41.6 | moon | 23.1 / 6.6 | - | sun=1.1, moon=12.0 | 0.0 | 0.2 | 2.0 | 9.1 | - | - / - | 0.6 |
+| 204 | 41.2 | moon | 24.5 / 9.5 | - | sun=1.6, moon=6.1 | 0.0 | 0.3 | 1.8 | 4.2 | - | - / - | 0.9 |
+
+### Slowest frames: benchmark 1920x1080 gpu
+
+500 frames, p50 3.8 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 305 | 6.2 | moon | 1.5 / 2.6 | sun=0.1, moon=0.0 | sun=1.0, moon=2.1 | 0.0 | 0.3 | 0.1 | 0.0 | 0.0 | 0.0 / 0.5 | 1.0 |
+| 320 | 5.8 | moon | 1.3 / 1.0 | sun=0.0, moon=0.1 | sun=1.0, moon=1.9 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.1 / 2.0 | 1.1 |
+| 333 | 5.6 | moon | 2.8 / 0.3 | sun=1.4, moon=0.2 | sun=1.0, moon=2.1 | 0.0 | 0.1 | 0.1 | 0.0 | 0.0 | 0.0 / 0.9 | 1.2 |
+| 515 | 5.6 | moon | 2.7 / 1.1 | sun=1.6, moon=1.0 | sun=0.8, moon=1.9 | 0.0 | 0.2 | 0.1 | 0.0 | 0.0 | 0.0 / 0.4 | 1.0 |
+| 321 | 5.6 | moon | 1.4 / 1.5 | sun=0.0, moon=0.0 | sun=1.0, moon=2.2 | 0.0 | 0.3 | 0.1 | 0.0 | 0.3 | 0.1 / 0.5 | 1.3 |
+
+### Slowest frames: benchmark 1920x1080 cpu
+
+200 frames, p50 63.8 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 195 | 90.9 | moon | 42.5 / 34.5 | - | sun=0.8, moon=21.0 | 0.0 | 0.3 | 3.4 | 0.0 | 0.0 | 0.0 / 9.3 | 0.8 |
+| 75 | 85.7 | moon | 50.7 / 19.7 | - | sun=1.1, moon=22.2 | 0.0 | 0.2 | 3.6 | 0.0 | 0.0 | 0.0 / 11.2 | 0.3 |
+| 77 | 85.3 | sun | 46.1 / 23.0 | - | sun=1.1, moon=4.3 | 0.0 | 0.2 | 5.6 | 0.0 | 0.0 | 0.0 / 9.9 | 0.4 |
+| 74 | 80.4 | sun | 55.1 / 13.1 | - | sun=1.0, moon=4.7 | 0.0 | 0.2 | 3.8 | 0.0 | 0.0 | 0.0 / 7.8 | 0.3 |
+| 231 | 80.3 | moon | 37.6 / 30.3 | - | sun=0.7, moon=11.5 | 0.0 | 0.2 | 5.7 | 0.0 | 0.4 | 0.0 / 3.7 | 2.2 |
+
+### Slowest frames: benchmark 1920x1080 gpu composited
+
+500 frames, p50 9.0 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 429 | 14.8 | moon | 7.6 / 0.1 | sun=6.5, moon=0.0 | sun=0.8, moon=1.9 | 0.0 | 0.2 | 0.2 | 4.6 | - | - / - | 2.1 |
+| 409 | 13.6 | moon | 7.1 / 0.1 | sun=6.1, moon=0.0 | sun=0.7, moon=1.9 | 0.0 | 0.1 | 0.2 | 4.0 | - | - / - | 2.0 |
+| 528 | 13.4 | moon | 6.3 / 0.1 | sun=5.2, moon=0.0 | sun=0.7, moon=1.9 | 0.0 | 0.1 | 0.2 | 4.8 | - | - / - | 1.8 |
+| 348 | 13.0 | moon | 3.9 / 0.1 | sun=2.7, moon=0.0 | sun=0.9, moon=1.9 | 0.0 | 0.2 | 0.3 | 5.8 | - | - / - | 2.7 |
+| 442 | 13.0 | moon | 5.9 / 0.1 | sun=4.8, moon=0.0 | sun=0.8, moon=1.9 | 0.0 | 0.1 | 0.2 | 4.5 | - | - / - | 2.0 |
+
+### Slowest frames: benchmark 1920x1080 cpu composited
+
+200 frames, p50 69.5 ms, 0 over 100 ms. All times in ms. Composite, scale and swap are the CPU time to issue the work; the GPU's time shows up in readback (which includes the copy into a surface), in the GPU wait or, before the next request, in the release wait. Rest is the time in no other column.
+
+| Frame | End to end | Straggler | Host wait 1st / 2nd | Fence wait | Render | Release wait | Dispatch | Composite | Readback | Scale | Swap / GPU wait | Rest |
+| ---: | ---: | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 81 | 90.6 | moon | 58.5 / 17.0 | - | sun=1.2, moon=18.1 | 0.0 | 0.2 | 3.9 | 10.1 | - | - / - | 0.9 |
+| 59 | 89.4 | sun | 59.9 / 9.1 | - | sun=1.0, moon=4.2 | 0.0 | 0.3 | 4.9 | 14.3 | - | - / - | 0.9 |
+| 115 | 85.4 | moon | 52.8 / 14.9 | - | sun=1.0, moon=17.8 | 0.0 | 0.2 | 3.7 | 12.9 | - | - / - | 0.9 |
+| 214 | 85.2 | moon | 52.6 / 12.8 | - | sun=0.7, moon=13.0 | 0.0 | 0.2 | 3.9 | 14.5 | - | - / - | 1.2 |
+| 80 | 85.0 | moon | 58.5 / 7.8 | - | sun=1.0, moon=6.5 | 0.0 | 0.2 | 4.8 | 12.9 | - | - / - | 0.9 |
+
+---
+
+## Superseded run (commit `04e5a01`)
 
 > Archived unchanged from the local Windows run `.\run-local-windows.bat -VerifyPhase2B` on commit `04e5a01` (clean tree).
 

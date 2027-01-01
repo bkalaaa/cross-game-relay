@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import math
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
 from relay.portal.depth import compute_visible_aperture
-from relay.portal.geometry import HALF, H, W, Player, facade, make_grid, mask
+from relay.portal.geometry import H, W, Player, door_view, image_keys, make_grid
+from relay.portal.theme import PortalTheme
+from relay.portal.transforms import PortalProjector
 
 
 class CpuRgbCompositor:
@@ -19,6 +20,9 @@ class CpuRgbCompositor:
         self.width = int(width)
         self.height = int(height)
         self.f, self.u, self.v = make_grid(self.width, self.height)
+        self.projector = PortalProjector(self.width, self.height)
+        # The doorway colours of each world; a world without an entry gets the neutral ones.
+        self.themes: dict[str, PortalTheme] = {}
 
     def normalize_buffer(self, raw: bytes, *, bottom_up: bool = False) -> np.ndarray:
         """View raw packed RGB8 bytes as an (H, W, 3) uint8 array, flipping vertically if needed."""
@@ -27,7 +31,7 @@ class CpuRgbCompositor:
 
     def composite(
         self,
-        images: dict[int, np.ndarray],
+        images: Mapping[int | str, np.ndarray],
         p: Player,
         z_local_m: np.ndarray | None = None,
         z_portal_hit_m: np.ndarray | None = None,
@@ -35,7 +39,11 @@ class CpuRgbCompositor:
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Composite active and remote RGB8 views with optional planar -z depth occlusion."""
         t0 = time.perf_counter_ns()
-        aperture, trim = mask(p, self.u, self.v)
+        view = door_view(p)
+        hits = self.projector.hits(view)
+        aperture = hits.aperture(view)
+        trim = hits.trim(view, aperture)
+        wall = hits.wall(view)
         visible_aperture = aperture
         occluded_facade: np.ndarray | None = None
 
@@ -45,20 +53,7 @@ class CpuRgbCompositor:
             if z_local.shape != expected:
                 raise ValueError(f"Expected z_local_m shape {expected}, got {z_local.shape}")
 
-            c, s = math.cos(p.yaw), math.sin(p.yaw)
-            fwd = c - self.u * s
-            dist = p.z / np.maximum(fwd, 1e-9)
-            hit_x = p.x + dist * (s + self.u * c)
-            hit_y = 1.6 + self.v[:, None] * dist
-            wall = (
-                (fwd[None, :] > 0.0)
-                & (hit_y >= 0.0)
-                & ((np.abs(hit_x[None, :]) > HALF) | (hit_y >= 3.5))
-            )
-            plane_z = np.broadcast_to(
-                np.where(fwd > 0.0, dist, np.inf).astype(np.float32)[None, :],
-                expected,
-            )
+            plane_z = self.projector.plane_depth(hits)
             if z_portal_hit_m is not None:
                 z_hit = np.asarray(z_portal_hit_m, dtype=np.float32)
                 if z_hit.shape != expected:
@@ -76,13 +71,15 @@ class CpuRgbCompositor:
             occluded_facade = (trim & occluded_trim) | (wall & ~trim & occluded_wall)
         t_after_mask = time.perf_counter_ns()
 
-        active = images[p.side]
+        active_key, remote_key = image_keys(p, images)
+        active = images[active_key]
         out = active.copy()
-        np.copyto(out, images[1 - p.side], where=visible_aperture[:, :, None])
+        np.copyto(out, images[remote_key], where=visible_aperture[:, :, None])
         t_after_blend = time.perf_counter_ns()
 
-        facade(out, p, self.u, self.v)
-        out[trim] = (255, 247, 178) if p.side else (101, 255, 240)
+        theme = self.themes.get(p.world_id, PortalTheme())
+        hits.paint_wall(out, view, theme, wall)
+        out[trim] = theme.trim
         if occluded_facade is not None:
             np.copyto(out, active, where=occluded_facade[:, :, None])
         t_after_facade = time.perf_counter_ns()

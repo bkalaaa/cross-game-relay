@@ -1,6 +1,9 @@
 """Portal geometry, rigid SE(3) transforms, oblique clipping, and depth helpers."""
 
 from relay.portal.depth import (
+    DEFAULT_FAR_M,
+    DEFAULT_NEAR_M,
+    ProjectionRange,
     compute_visible_aperture,
     linearize_depth,
     linearize_depth_rev_finite,
@@ -20,6 +23,7 @@ from relay.portal.geometry import (
     mask,
 )
 from relay.portal.oblique import (
+    exit_clip_plane,
     frustum_straddle_distance,
     oblique_projection,
     perspective_gl,
@@ -28,11 +32,14 @@ from relay.portal.oblique import (
     should_disable_oblique_clip,
     view_space_portal_plane,
 )
+from relay.portal.theme import PortalTheme
 from relay.portal.transforms import (
     CameraPose,
     PortalFrame,
     PortalLink,
     PortalProjector,
+    RoomBounds,
+    move_through_doorways,
     swept_portal_crossing,
 )
 
@@ -51,14 +58,21 @@ __all__ = [
     "PortalFrame",
     "PortalLink",
     "PortalProjector",
+    "PortalTheme",
+    "RoomBounds",
+    "move_through_doorways",
     "swept_portal_crossing",
     "perspective_gl",
     "perspective_vk_d3d_std",
     "perspective_rev_z",
     "view_space_portal_plane",
+    "exit_clip_plane",
     "oblique_projection",
     "frustum_straddle_distance",
     "should_disable_oblique_clip",
+    "DEFAULT_NEAR_M",
+    "DEFAULT_FAR_M",
+    "ProjectionRange",
     "linearize_depth_std",
     "linearize_depth_rev_finite",
     "linearize_depth_rev_inf",

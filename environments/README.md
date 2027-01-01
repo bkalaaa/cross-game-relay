@@ -11,10 +11,15 @@ Relay separates its testing environments into **Windows** and **Linux** so cross
 | **Godot 4.8** | `Sol` (`sun/`) | Active (`Xvfb` + Mesa `llvmpipe`) | Active (Windows binary) | Runs on both OSes |
 | **Panda3D 1.10** | `Lune` (`moon.py`) | Active (offscreen GL) | Active (offscreen GL) | Runs on both OSes |
 | **Unity** | `Vespera` (`adapters/unity/`) | Ready (Linux runner) | Ready (Windows runner) | Auto-activates when `adapters/unity/` + `UNITY_LICENSE` exist |
+| **Every adapter with a manifest** | `tools/check_adapters.py` | Active (template, mock, Node.js test adapter, `Sol`, `Lune`) | Active (template, mock, Node.js test adapter) | Found by manifest; the reference worlds are left out on Windows CI, which has no OpenGL |
 | **Win32 / DXGI / D3D12** | `tests/windows/` | Excluded (Windows-only) | Active (`windows-only-engines`) | Runs only on Windows |
 | **Moddable PC Game / Windows-Only Engines** | Phase 5 (`adapters/windows_game/`) | Excluded (Windows-only) | Ready (`windows-only-engines`) | Runs only on Windows |
 
 > **Hardware vs. Software Provenance:** GitHub-hosted CI runners execute under software rendering (`[SW]`) and validate **correctness**, not 1080p60 GPU performance. Authoritative `[HW: RTX 3060 Ti]` frame-time benchmarks run locally on Windows using `environments/windows/run-tests.ps1` (or via an optional self-hosted Windows GPU runner).
+
+### Adding an adapter to CI
+
+Put it in `adapters/<name>/adapter.json`. Nothing else changes: both workflows run `python tools/check_adapters.py`, which finds it and runs the conformance checks on the operating systems in its `platforms`. An adapter for Windows only runs in the `windows-only-engines` job and is skipped on Linux, and the other way round. `--list` shows what would run and why something would not. The optional `conformance` object in the manifest is explained in [`sdk/adapter_template/README.md`](../sdk/adapter_template/README.md). Adapters outside `adapters/` are listed under `conformance` in [`engines.json`](engines.json).
 
 ---
 

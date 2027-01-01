@@ -6,9 +6,11 @@ import math
 
 import numpy as np
 
+from relay.portal.depth import ProjectionRange
 from relay.portal.transforms import CameraPose, PortalFrame
 
 VALID_OBLIQUE_CONVENTIONS = frozenset({"opengl", "vk_d3d_std", "rev_z"})
+_MIN_CLIP_DENOM = 1e-4
 
 
 def _validate_persp_args(
@@ -115,6 +117,13 @@ def _sgn(val: float) -> float:
     return 0.0
 
 
+def _far_corner_dot(proj: np.ndarray, c_view: np.ndarray, far_z_clip: float) -> float:
+    """Return C' . Q_clip, with Q_clip the far frustum corner that lies deepest behind the plane."""
+    c_clip = np.linalg.inv(proj).T @ c_view
+    q_clip = np.array([_sgn(float(c_clip[0])), _sgn(float(c_clip[1])), far_z_clip, 1.0], dtype=np.float64)
+    return float(np.dot(c_clip, q_clip))
+
+
 def oblique_projection(
     M: np.ndarray,
     C_view: np.ndarray,
@@ -132,10 +141,7 @@ def oblique_projection(
     if c_view.shape != (4,):
         raise ValueError(f"Expected 4-element plane vector, got {c_view.shape}")
 
-    c_clip = np.linalg.inv(proj).T @ c_view
-    far_z_clip = 0.0 if convention == "rev_z" else 1.0
-    q_clip = np.array([_sgn(float(c_clip[0])), _sgn(float(c_clip[1])), far_z_clip, 1.0], dtype=np.float64)
-    denom = float(np.dot(c_clip, q_clip))
+    denom = _far_corner_dot(proj, c_view, 0.0 if convention == "rev_z" else 1.0)
     if abs(denom) < 1e-12:
         raise ValueError(f"Degenerate oblique clip plane denominator: {denom}")
 
@@ -166,7 +172,33 @@ def should_disable_oblique_clip(
     denom: float,
 ) -> bool:
     """Return True when the oblique clip plane is degenerate or pierced by a near-plane corner."""
-    if abs(denom) < 1e-4:
+    if abs(denom) < _MIN_CLIP_DENOM:
         return True
     signed_dist = portal.signed_distance(cam.pos())
     return abs(signed_dist) < frustum_straddle_distance(near_m, fov_x_rad, fov_y_rad)
+
+
+def exit_clip_plane(
+    exit_portal: PortalFrame,
+    cam: CameraPose,
+    projection: ProjectionRange,
+    fov_x_rad: float,
+    fov_y_rad: float,
+) -> list[float] | None:
+    """Return the view-space clip plane for a camera that looks out through ``exit_portal``.
+
+    The plane hides what stands between the camera and the doorway. The result is None where the view
+    must stay unclipped: when the straddle guard applies, when the camera is not behind the doorway, and
+    when nothing beyond the doorway is in view.
+    """
+    if exit_portal.signed_distance(cam.pos()) >= 0.0:
+        return None
+    plane = view_space_portal_plane(exit_portal, cam)
+    aspect = math.tan(fov_x_rad * 0.5) / math.tan(fov_y_rad * 0.5)
+    proj = perspective_gl(fov_y_rad, aspect, projection.near_m, projection.far_m)
+    denom = _far_corner_dot(proj, plane, 1.0)
+    if denom < _MIN_CLIP_DENOM or should_disable_oblique_clip(
+        cam, exit_portal, projection.near_m, fov_x_rad, fov_y_rad, denom
+    ):
+        return None
+    return [float(c) for c in plane]

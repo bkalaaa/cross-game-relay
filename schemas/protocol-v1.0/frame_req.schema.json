@@ -20,20 +20,25 @@
     },
     "frame_id": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "description": "Rises by one per request. The reply carries the same number."
     },
     "sim_time_s": {
-      "type": "number"
+      "type": "number",
+      "description": "The world's time. Use it instead of a clock of your own."
     },
     "dt_s": {
       "type": "number",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Time since the last request, 0 in the first."
     },
     "active": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "The player is in this world."
     },
     "skip_render": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Advance the world but draw and send no picture."
     },
     "camera": {
       "type": "object",
@@ -59,6 +64,39 @@
         },
         "pitch": {
           "type": "number"
+        },
+        "rot_quat": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number"
+          },
+          "description": "The same orientation as yaw and pitch, as a unit quaternion (qx, qy, qz, qw) from camera to world space."
+        },
+        "vel": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          },
+          "description": "Linear velocity in world space, in m/s."
+        },
+        "ang_vel": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          },
+          "description": "Angular velocity in world space, in rad/s, right-handed."
+        },
+        "fov_v_deg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 180,
+          "description": "Vertical field of view in degrees; 60 if absent."
         }
       },
       "additionalProperties": true
@@ -69,20 +107,33 @@
       "maxItems": 4,
       "items": {
         "type": "number"
-      }
+      },
+      "description": "[a, b, c, d] in view space: draw only what has a*x + b*y + c*z + d >= 0. Absent: do not clip this frame."
     },
     "surface_slot": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "GPU sessions: the slot to draw into. Always sent together with surface_id."
     },
     "request_depth": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Also send R32_SFLOAT depth: planar camera-space -z in metres, in the negotiated row order. Inline, or in the slot if depth_surface_id is there."
+    },
+    "depth_surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Only with request_depth and surface_slot: write the depth into the same slot of this ring instead of sending it inline."
     },
     "telemetry": {
       "type": "boolean"
     },
     "debug_barcode": {
       "type": "boolean"
+    },
+    "surface_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "GPU sessions: the ring that surface_slot belongs to."
     }
   },
   "additionalProperties": true

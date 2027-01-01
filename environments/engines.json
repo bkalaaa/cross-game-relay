@@ -17,6 +17,13 @@
       "render_provenance_local": "[HW: RTX 3060 Ti]"
     }
   },
+  "conformance": [
+    {"manifest": "sdk/adapter_template/adapter.json", "checks": ["all"]},
+    {"manifest": "tests/mock_lh_adapter.json", "checks": ["all"]},
+    {"manifest": "tests/node_adapter/adapter.json", "checks": ["all"], "requires_program": "node"},
+    {"manifest": "adapters.json", "id": "sun", "platforms": ["linux"], "checks": ["all"]},
+    {"manifest": "adapters.json", "id": "moon", "platforms": ["linux"], "checks": ["all"]}
+  ],
   "engines": [
     {
       "id": "godot",

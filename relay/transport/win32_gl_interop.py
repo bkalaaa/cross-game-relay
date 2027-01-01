@@ -19,6 +19,7 @@ GL_LAYOUT_GENERAL_EXT = 0x958D
 GL_LAYOUT_SHADER_READ_ONLY_EXT = 0x958E
 
 GL_RGBA8 = 0x8058
+GL_R32F = 0x822E
 GL_TEXTURE_2D = 0x0DE1
 GL_READ_FRAMEBUFFER = 0x8CA8
 GL_DRAW_FRAMEBUFFER = 0x8CA9
@@ -344,6 +345,15 @@ def clear_gl_errors(get_error: Callable[[], int], limit: int = 16) -> list[int]:
     return errors
 
 
+class _Plane:
+    """The GL objects of one plane of the ring, by slot."""
+
+    def __init__(self) -> None:
+        self.memory_objects: list[int] = []
+        self.textures: list[int] = []
+        self.fbos: list[int] = []
+
+
 class Win32GLSharedRing:
     """OpenGL importer/synchronizer for a host-allocated D3D12 shared texture ring."""
 
@@ -361,9 +371,9 @@ class Win32GLSharedRing:
         self._gl: Any = gl_api
         self._close_fn: Callable[[int], None] = close_fn or close_win32_handle
 
-        self.memory_objects: list[int] = []
-        self.textures: list[int] = []
-        self.fbos: list[int] = []
+        self.color = _Plane()
+        self.depth = _Plane()  # Empty unless import_depth() was called.
+        self._depth_source_fbo = 0  # Made by blit_depth_from_texture().
         self.semaphore: int = 0
         self.width: int = 0
         self.height: int = 0
@@ -372,6 +382,18 @@ class Win32GLSharedRing:
         self.dedicated_allocation: bool = False
         self._imported: bool = False
         self._closed: bool = False
+
+    @property
+    def textures(self) -> list[int]:
+        return self.color.textures
+
+    @property
+    def fbos(self) -> list[int]:
+        return self.color.fbos
+
+    @property
+    def memory_objects(self) -> list[int]:
+        return self.color.memory_objects
 
     def _check_gl_error(self, op: str) -> None:
         err = int(self._gl.glGetError())
@@ -423,45 +445,7 @@ class Win32GLSharedRing:
             if earlier:
                 codes = ", ".join(f"0x{err:04X}" for err in earlier)
                 print(f"[relay] OpenGL errors from before the import: {codes}", file=sys.stderr)
-            for entry, handle in zip(ordered_slots, slot_handles):
-                mem = int(self._gl.glCreateMemoryObjectsEXT(1)[0])
-                self.memory_objects.append(mem)
-                if desc.dedicated_allocation:
-                    self._gl.glMemoryObjectParameterivEXT(mem, GL_DEDICATED_MEMORY_OBJECT_EXT, 1)
-                self._gl.glImportMemoryWin32HandleEXT(
-                    mem,
-                    desc.allocation_size_bytes,
-                    GL_HANDLE_TYPE_D3D12_RESOURCE_EXT,
-                    handle,
-                )
-                self._check_gl_error(f"glImportMemoryWin32HandleEXT(slot={entry.slot})")
-
-                tex = int(self._gl.glGenTextures(1)[0])
-                self.textures.append(tex)
-                self._gl.glBindTexture(GL_TEXTURE_2D, tex)
-                self._gl.glTexStorageMem2DEXT(
-                    GL_TEXTURE_2D,
-                    1,
-                    GL_RGBA8,
-                    desc.width,
-                    desc.height,
-                    mem,
-                    entry.offset_bytes,
-                )
-                self._check_gl_error(f"glTexStorageMem2DEXT(slot={entry.slot})")
-                self._gl.glBindTexture(GL_TEXTURE_2D, 0)
-
-                fbo = int(self._gl.glGenFramebuffers(1)[0])
-                self.fbos.append(fbo)
-                self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo)
-                self._gl.glFramebufferTexture2D(
-                    GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0
-                )
-                self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
-
-                if close_handles_after_import:
-                    self._close_fn(handle)
-                    unclosed_handles.remove(handle)
+            self._import_slots(desc, GL_RGBA8, self.color, close_handles_after_import, unclosed_handles)
 
             sem = int(self._gl.glGenSemaphoresEXT(1)[0])
             self.semaphore = sem
@@ -484,6 +468,107 @@ class Win32GLSharedRing:
             self.close()
             raise
 
+    def _import_slots(
+        self,
+        desc: SharedSurfaceDesc,
+        internal_format: int,
+        into: _Plane,
+        close_handles_after_import: bool,
+        unclosed: list[int],
+    ) -> None:
+        for entry in sorted(desc.slots, key=lambda slot: slot.slot):
+            handle = _parse_win32_handle(entry.handle)
+            mem = int(self._gl.glCreateMemoryObjectsEXT(1)[0])
+            into.memory_objects.append(mem)
+            if desc.dedicated_allocation:
+                self._gl.glMemoryObjectParameterivEXT(mem, GL_DEDICATED_MEMORY_OBJECT_EXT, 1)
+            self._gl.glImportMemoryWin32HandleEXT(
+                mem,
+                desc.allocation_size_bytes,
+                GL_HANDLE_TYPE_D3D12_RESOURCE_EXT,
+                handle,
+            )
+            self._check_gl_error(f"glImportMemoryWin32HandleEXT(slot={entry.slot})")
+
+            tex = int(self._gl.glGenTextures(1)[0])
+            into.textures.append(tex)
+            self._gl.glBindTexture(GL_TEXTURE_2D, tex)
+            self._gl.glTexStorageMem2DEXT(
+                GL_TEXTURE_2D,
+                1,
+                internal_format,
+                desc.width,
+                desc.height,
+                mem,
+                entry.offset_bytes,
+            )
+            self._check_gl_error(f"glTexStorageMem2DEXT(slot={entry.slot})")
+            self._gl.glBindTexture(GL_TEXTURE_2D, 0)
+
+            fbo = int(self._gl.glGenFramebuffers(1)[0])
+            into.fbos.append(fbo)
+            self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo)
+            self._gl.glFramebufferTexture2D(
+                GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0
+            )
+            self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
+
+            if close_handles_after_import:
+                self._close_fn(handle)
+                unclosed.remove(handle)
+
+    def import_depth(self, desc_dict: dict[str, Any], close_handles_after_import: bool = True) -> None:
+        """Import the depth plane of the colour ring imported before. It has no fence of its own.
+
+        From then on, waits and signals cover both textures of a slot. If this fails, the colour ring
+        stays usable.
+        """
+        self._require_ready(0)
+        if self.depth.textures:
+            raise RuntimeError("Win32GLSharedRing has already imported a depth plane")
+        desc = SharedSurfaceDesc.from_wire(desc_dict)
+        if desc.plane != "depth":
+            raise ValueError(f"Expected a depth surface, got plane {desc.plane!r}")
+        unclosed = [_parse_win32_handle(entry.handle) for entry in desc.slots]
+        try:
+            if (desc.width, desc.height, desc.slot_count) != (self.width, self.height, self.slot_count):
+                raise ValueError(
+                    f"Depth surface of {desc.width}x{desc.height} with {desc.slot_count} slots does not "
+                    f"match its colour surface of {self.width}x{self.height} with {self.slot_count}"
+                )
+            clear_gl_errors(self._gl.glGetError)
+            self._import_slots(desc, GL_R32F, self.depth, close_handles_after_import, unclosed)
+        except BaseException:
+            if close_handles_after_import:
+                for handle in unclosed:
+                    try:
+                        self._close_fn(handle)
+                    except Exception:
+                        pass
+            self.close_depth()
+            raise
+
+    def close_depth(self) -> None:
+        """Idempotently delete the depth plane alone."""
+        self._delete_plane(self.depth)
+        if self._depth_source_fbo:
+            self._gl.glDeleteFramebuffers([self._depth_source_fbo])
+            self._depth_source_fbo = 0
+
+    def _delete_plane(self, plane: _Plane) -> None:
+        if plane.fbos:
+            self._gl.glDeleteFramebuffers(list(plane.fbos))
+            plane.fbos.clear()
+        if plane.textures:
+            self._gl.glDeleteTextures(list(plane.textures))
+            plane.textures.clear()
+        if plane.memory_objects:
+            self._gl.glDeleteMemoryObjectsEXT(list(plane.memory_objects))
+            plane.memory_objects.clear()
+
+    def _slot_textures(self, slot: int) -> list[int]:
+        return [plane.textures[slot] for plane in (self.color, self.depth) if plane.textures]
+
     def wait_slot(
         self,
         slot: int,
@@ -497,19 +582,34 @@ class Win32GLSharedRing:
         self._gl.glSemaphoreParameterui64vEXT(
             self.semaphore, GL_D3D12_FENCE_VALUE_EXT, fence_value
         )
-        self._gl.glWaitSemaphoreEXT(
-            self.semaphore, [self.textures[slot]], [int(src_layout)]
-        )
+        textures = self._slot_textures(slot)
+        self._gl.glWaitSemaphoreEXT(self.semaphore, textures, [int(src_layout)] * len(textures))
 
     def blit_from_fbo(self, src_fbo: int, slot: int, width: int, height: int) -> None:
         """Execute 1 VRAM-to-VRAM glBlitFramebuffer copy from src_fbo into ring slot."""
         self._require_ready(slot)
+        self._blit(src_fbo, self.fbos[slot], width, height)
+
+    def blit_depth_from_texture(self, src_texture: int, slot: int, width: int, height: int) -> None:
+        """Blit linear metres from an R32F colour texture into the slot's depth texture."""
+        self._require_ready(slot)
+        if not self.depth.fbos:
+            raise RuntimeError("Win32GLSharedRing has no depth plane")
+        if not self._depth_source_fbo:
+            self._depth_source_fbo = int(self._gl.glGenFramebuffers(1)[0])
+        self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self._depth_source_fbo)
+        self._gl.glFramebufferTexture2D(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, int(src_texture), 0
+        )
+        self._blit(self._depth_source_fbo, self.depth.fbos[slot], width, height)
+
+    def _blit(self, src_fbo: int, dst_fbo: int, width: int, height: int) -> None:
         w = int(width)
         h = int(height)
         if w < 1 or h < 1:
             raise ValueError(f"Invalid blit dimensions: {w}x{h}")
         self._gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, int(src_fbo))
-        self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.fbos[slot])
+        self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo)
         self._gl.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST)
         self._gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0)
         self._gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
@@ -527,9 +627,8 @@ class Win32GLSharedRing:
         self._gl.glSemaphoreParameterui64vEXT(
             self.semaphore, GL_D3D12_FENCE_VALUE_EXT, fence_value
         )
-        self._gl.glSignalSemaphoreEXT(
-            self.semaphore, [self.textures[slot]], [int(dst_layout)]
-        )
+        textures = self._slot_textures(slot)
+        self._gl.glSignalSemaphoreEXT(self.semaphore, textures, [int(dst_layout)] * len(textures))
         self._gl.glFlush()
 
     def close(self) -> None:
@@ -538,15 +637,8 @@ class Win32GLSharedRing:
             return
         self._closed = True
 
-        if self.fbos:
-            self._gl.glDeleteFramebuffers(list(self.fbos))
-            self.fbos.clear()
-        if self.textures:
-            self._gl.glDeleteTextures(list(self.textures))
-            self.textures.clear()
-        if self.memory_objects:
-            self._gl.glDeleteMemoryObjectsEXT(list(self.memory_objects))
-            self.memory_objects.clear()
+        self.close_depth()
+        self._delete_plane(self.color)
         if self.semaphore:
             self._gl.glDeleteSemaphoresEXT([self.semaphore])
             self.semaphore = 0

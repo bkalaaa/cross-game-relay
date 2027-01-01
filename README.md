@@ -57,9 +57,52 @@ python relay.py --protocol v0.2 --transport auto --compositor gpu
 ### Controls
 
 - `W A S D` — Move / strafe
-- `Left / Right Arrow` or `Left Mouse Drag` — Turn
+- `Arrow keys` — Look around. Looking up and down needs protocol `v0.2` or newer, the default when you play
+- `Left click` — Look around with the mouse; the cursor disappears
 - `R` — Recenter without resetting score
-- `Esc` — Exit
+- `Esc` — Free the mouse. If it is already free: exit
+
+Switching to another window also frees the mouse. You can look up and down by at most 80°, and walking speed does not depend on it.
+
+### Foreground occlusion (on by default)
+
+```bash
+python relay.py --scene-variant foreground_pillar
+python relay.py --no-occlusion
+```
+
+Objects in front of the doorway hide it: the worlds' own columns and crystals, and the test pillar that `--scene-variant foreground_pillar` adds. This needs protocol `v0.2` or newer. `--protocol v0.1` still works, without occlusion.
+
+**Occlusion costs frame time.** Without a GPU transport, the world you stand in sends its depth through the CPU: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. With `--transport gpu` both worlds share their depth on the GPU instead, and nothing is copied back. Measured with `--transport gpu` on an RTX 3060 Ti, shared depth makes a frame about `0.3 ms` longer, at the default `640x360` and at 1080p; depth through the CPU makes it about `1 ms` and `13 ms` longer. Sun needs its extension rebuilt for it (`.\run-local-windows.bat -BuildGdext`); with an older build it says so and sends its depth as before. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`).
+
+`--check`, `--bench` and `--barcode-sweep` do not change their defaults: protocol `v0.1`, occlusion off. That keeps results comparable with earlier runs. Add `--protocol v0.2 --occlusion` to include it. Every run says whether occlusion is on, and the benchmark and barcode files record it.
+
+### Exit clipping (optional)
+
+```bash
+python relay.py --exit-clip --scene-variant exit_wall
+```
+
+`--exit-clip` hides whatever stands behind the exit doorway in the world you look into. `--scene-variant exit_wall` puts a magenta wall there to try it with: without `--exit-clip` it blocks the view. It works together with occlusion: `--exit-clip --scene-variant foreground_pillar+exit_wall`.
+
+### Another pair of worlds (optional)
+
+```bash
+python relay.py --config tests/pair_template_mock.json
+python relay.py --config configs/pair_sol_lune.json
+```
+
+`--config` runs the two worlds and the doorway of a portal graph file instead of `adapters.json`, so any two adapters can be paired without changing Relay. The doorway can have any place, height and turn inside the room that the player walks in. That room reaches from `-3` to `3 m` in `x` and from `0` to `11 m` in `z` unless the file sets `bounds` for the world. [`sdk/adapter_template/README.md`](sdk/adapter_template/README.md) explains the file and how to write an adapter. The first example joins two small test scenes, the second is the default pair. With `--check`, `--bench` or `--barcode-sweep`, add `--protocol v1.0`.
+
+A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` is Lune, and a new game has the `id` from its `adapter.json`. Relay finds them in `adapters/<name>/` next to the graph file or in this repository, so a new game needs a folder there and no other change. If its command has a placeholder such as `{game}`, give the value with `--var game=PATH`. [`docs/protocol-v1.0.md`](docs/protocol-v1.0.md) describes everything that an adapter sends and receives.
+
+### A doorway in a side wall (optional)
+
+```bash
+python relay.py --config configs/doorway_90.json
+```
+
+Sol's doorway stands in the right-hand wall and leads to one in Lune that faces another way: walk towards `+X` and you come out towards `+Z`. Add `--exit-clip` to clip there too.
 
 ## Tests
 
@@ -68,8 +111,12 @@ python test_geometry.py
 python relay.py --check
 ```
 
+On a Windows PC with an NVIDIA GPU, `.\run-local-windows.bat -VerifyPhase3` checks occlusion, the shared depth plane, exit clipping, both doorways and frame times on the GPU path in a few minutes. It prints one line per check and writes `report.md` to `%TEMP%\relay-phase3`.
+
 ## Documentation & Agent Guardrails
 
+- [Write an adapter for your game or engine](sdk/adapter_template/README.md)
+- [Adapter Protocol 1.0](docs/protocol-v1.0.md)
 - [Original Handoff (v0.1)](docs/handoff-v0.1.md)
 - [Detailed Roadmap](ROADMAP.md)
 - [Visual System Design](docs/SYSTEM_DESIGN.md)

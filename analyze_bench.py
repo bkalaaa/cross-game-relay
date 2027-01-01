@@ -13,17 +13,25 @@ from typing import Any
 import numpy as np
 
 SEGMENTS = ("hidden", "partial", "fullscreen")
+# What adapters report about their engine and renderer in env_<world_id>.json.
+_ENV_FIELDS = {
+    "engine_version": "engine",
+    "pipe_interface": "pipe",
+    "rendering_method": "method",
+    "video_adapter_name": "adapter",
+    "video_adapter_vendor": "vendor",
+    "video_adapter_api_version": "API",
+    "driver_renderer": "renderer",
+    "driver_vendor": "vendor",
+    "driver_version": "driver",
+    "rendering_device_available": "RD",
+    "vsync_mode": "vsync",
+}
+ADAPTER_STAGES = ("render_ms", "readback_ms", "convert_ms", "ipc_send_ms")
 STAGES = (
     "release_wait_ms",
     "dispatch_ms",
-    "sun_render_ms",
-    "sun_readback_ms",
-    "sun_convert_ms",
-    "sun_ipc_send_ms",
-    "moon_render_ms",
-    "moon_readback_ms",
-    "moon_convert_ms",
-    "moon_ipc_send_ms",
+    # Here the tables list ADAPTER_STAGES of each world.
     "host_wait_first_ms",
     "host_wait_second_ms",
     "ipc_overhead_ms",
@@ -35,6 +43,26 @@ STAGES = (
     "present_ms",
     "e2e_frame_ms",
 )
+
+
+def bench_worlds(fieldnames: list[str]) -> list[str]:
+    """Return the ids of the worlds that a benchmark file has timing columns for."""
+    return [name.removesuffix("_render_ms") for name in fieldnames if name.endswith("_render_ms")]
+
+
+def _stages(worlds: list[str]) -> tuple[str, ...]:
+    """The timing columns of a file with these worlds, in the order of the tables."""
+    at = STAGES.index("host_wait_first_ms")
+    return (*STAGES[:at], *(f"{w}_{stage}" for w in worlds for stage in ADAPTER_STAGES), *STAGES[at:])
+
+
+def _total(row: dict[str, Any], world: str, stages: tuple[str, ...]) -> float:
+    return sum(row[f"{world}_{stage}"] for stage in stages)
+
+
+def _renderer(env: dict[str, Any] | None) -> str:
+    """The renderer an adapter reported in its env_<world_id>.json, under either of its usual names."""
+    return (env or {}).get("video_adapter_name") or (env or {}).get("driver_renderer") or ""
 
 
 def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -67,14 +95,13 @@ def _build_provenance_tag(
     renderer_kinds: list[str],
     resolutions: list[str],
     env_host: dict[str, Any] | None,
-    env_sun: dict[str, Any] | None,
-    env_moon: dict[str, Any] | None,
+    env_worlds: dict[str, dict[str, Any] | None],
 ) -> tuple[str, bool]:
     res_label = ", ".join(resolutions) if resolutions else "unknown"
     kind_set = set(renderer_kinds)
 
-    sun_name = (env_sun or {}).get("video_adapter_name") or ""
-    moon_name = (env_moon or {}).get("driver_renderer") or ""
+    names = {w: _renderer(env) for w, env in env_worlds.items() if _renderer(env)}
+    first_name = next(iter(names.values()), "")
     host_nvsmi = ((env_host or {}).get("nvidia_smi") or "").splitlines()
     nvsmi_gpu = ""
     nvsmi_drv = ""
@@ -88,7 +115,7 @@ def _build_provenance_tag(
     host_gpu = nvsmi_gpu or (display_adapters[0] if display_adapters else "")
 
     if kind_set == {"hardware"}:
-        gpu = sun_name or moon_name or host_gpu or "unknown GPU"
+        gpu = first_name or host_gpu or "unknown GPU"
         drv = ""
         if nvsmi_drv and nvsmi_gpu and (
             nvsmi_gpu.lower() in gpu.lower() or gpu.lower() in nvsmi_gpu.lower()
@@ -97,25 +124,21 @@ def _build_provenance_tag(
         extras = [p for p in (gpu, drv, res_label) if p]
         return f"[HW: {', '.join(extras)}]", True
     if kind_set == {"software"}:
-        sw = sun_name or moon_name or "software renderer"
+        sw = first_name or "software renderer"
         return f"[SW: {sw}, {res_label}]", False
-    mixed_parts = []
-    if sun_name:
-        mixed_parts.append(f"sun={sun_name}")
-    if moon_name:
-        mixed_parts.append(f"moon={moon_name}")
+    mixed_parts = [f"{w}={name}" for w, name in names.items()]
     if not mixed_parts:
         mixed_parts.append(f"kinds={','.join(sorted(kind_set)) or 'unknown'}")
     mixed_parts.append(res_label)
     return f"[SW/MIXED: {', '.join(mixed_parts)}]", False
 
 
-def _stage_table_md(rows: list[dict[str, Any]]) -> list[str]:
+def _stage_table_md(rows: list[dict[str, Any]], stages: tuple[str, ...]) -> list[str]:
     lines = [
         "| Stage | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | IQR (ms) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for stage in STAGES:
+    for stage in stages:
         if stage not in rows[0]:
             continue
         s = _stats([r[stage] for r in rows])
@@ -133,8 +156,6 @@ def analyze_csv(csv_path: Path) -> str:
 
     env_dir = csv_path.parent
     env_host = _load_json_if_exists(env_dir / "env_host.json")
-    env_sun = _load_json_if_exists(env_dir / "env_sun.json")
-    env_moon = _load_json_if_exists(env_dir / "env_moon.json")
 
     total_rows = 0
     warmup_rows = 0
@@ -144,6 +165,10 @@ def analyze_csv(csv_path: Path) -> str:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
             raise ValueError(f"CSV file is empty or missing header: {csv_path}")
+        worlds = bench_worlds(list(reader.fieldnames))
+        if len(worlds) != 2:
+            raise ValueError(f"Expected the timing columns of 2 worlds in {csv_path}, found {worlds}")
+        stages = _stages(worlds)
         for raw in reader:
             total_rows += 1
             if int(raw["is_warmup"]) == 1:
@@ -162,7 +187,7 @@ def analyze_csv(csv_path: Path) -> str:
                 "bytes_rx_total": int(raw["bytes_rx_total"]),
                 "notes": (raw.get("notes") or "").strip(),
             }
-            for stage in STAGES:
+            for stage in stages:
                 if stage in raw or stage != "release_wait_ms":  # older files lack it
                     parsed[stage] = float(raw[stage])
             rows.append(parsed)
@@ -176,9 +201,9 @@ def analyze_csv(csv_path: Path) -> str:
     is_1080p = any(res == "1920x1080" for res in resolutions)
     is_360p = any(res == "640x360" for res in resolutions)
 
-    prov_tag, is_hardware = _build_provenance_tag(
-        renderer_kinds, resolutions, env_host, env_sun, env_moon
-    )
+    first, second = worlds
+    env_worlds = {w: _load_json_if_exists(env_dir / f"env_{w}.json") for w in worlds}
+    prov_tag, is_hardware = _build_provenance_tag(renderer_kinds, resolutions, env_host, env_worlds)
 
     lines: list[str] = []
     lines.append(f"# Relay Phase 1 Benchmark Summary — {prov_tag}")
@@ -207,13 +232,13 @@ def analyze_csv(csv_path: Path) -> str:
     if notes_set:
         lines.append(f"- **Notes:** {', '.join(f'`{n}`' for n in notes_set)}")
     lines.append(
-        "- **Telemetry note:** Adapter-reported `sun_ipc_send_ms` and `moon_ipc_send_ms` lag by 1 frame "
+        f"- **Telemetry note:** Adapter-reported `{first}_ipc_send_ms` and `{second}_ipc_send_ms` lag by 1 frame "
         "(each reply header carries the previous frame's send duration)."
     )
     lines.append("")
 
     # Environment details from sibling env_*.json
-    if env_host or env_sun or env_moon:
+    if env_host or any(env_worlds.values()):
         lines.append("## Captured Environment Metadata")
         lines.append("")
         if env_host:
@@ -228,24 +253,14 @@ def analyze_csv(csv_path: Path) -> str:
                 lines.append(f"  - `nvidia-smi`: `{env_host['nvidia_smi']}`")
             if env_host.get("display_adapters"):
                 lines.append(f"  - `display_adapters`: `{env_host['display_adapters']}`")
-        if env_sun:
-            lines.append(
-                f"- **Sun (`env_sun.json`):** Godot `{env_sun.get('engine_version', 'unknown')}`, "
-                f"method `{env_sun.get('rendering_method', 'unknown')}`, "
-                f"adapter `{env_sun.get('video_adapter_name', 'unknown')}` "
-                f"({env_sun.get('video_adapter_vendor', 'unknown')}), "
-                f"API `{env_sun.get('video_adapter_api_version', 'unknown')}`, "
-                f"RD `{env_sun.get('rendering_device_available', 'unknown')}`, "
-                f"vsync `{env_sun.get('vsync_mode', 'unknown')}`"
+        for world, env in env_worlds.items():
+            if not env:
+                continue
+            details = ", ".join(
+                f"{label} `{env[key]}`" for key, label in _ENV_FIELDS.items() if env.get(key) not in (None, "")
             )
-        if env_moon:
-            lines.append(
-                f"- **Moon (`env_moon.json`):** Panda3D pipe `{env_moon.get('pipe_interface', 'unknown')}`, "
-                f"renderer `{env_moon.get('driver_renderer', 'unknown')}` "
-                f"({env_moon.get('driver_vendor', 'unknown')}), "
-                f"driver `{env_moon.get('driver_version', 'unknown')}`"
-            )
-            exts = env_moon.get("interop_extensions")
+            lines.append(f"- **`{world}` (`env_{world}.json`):** {details}")
+            exts = env.get("interop_extensions")
             if isinstance(exts, dict) and exts:
                 present = [k for k, v in exts.items() if v]
                 absent = [k for k, v in exts.items() if not v]
@@ -256,7 +271,7 @@ def analyze_csv(csv_path: Path) -> str:
     # Overall stage breakdown
     lines.append("## Overall Stage Timings (Non-Warmup)")
     lines.append("")
-    lines.extend(_stage_table_md(rows))
+    lines.extend(_stage_table_md(rows, stages))
     lines.append("")
 
     # Per-regime breakdowns
@@ -277,24 +292,15 @@ def analyze_csv(csv_path: Path) -> str:
             f"p50 coverage = {ap_frac['p50']:.1f}%)"
         )
         lines.append("")
-        lines.extend(_stage_table_md(seg_rows))
+        lines.extend(_stage_table_md(seg_rows, stages))
         lines.append("")
 
     # Overlapping critical path check
-    sun_totals = [
-        r["sun_render_ms"] + r["sun_readback_ms"] + r["sun_convert_ms"] + r["sun_ipc_send_ms"]
-        for r in rows
-    ]
-    moon_totals = [
-        r["moon_render_ms"] + r["moon_readback_ms"] + r["moon_convert_ms"] + r["moon_ipc_send_ms"]
-        for r in rows
-    ]
-    max_totals = [max(s, m) for s, m in zip(sun_totals, moon_totals)]
-    sum_totals = [s + m for s, m in zip(sun_totals, moon_totals)]
+    first_totals, second_totals = ([_total(r, w, ADAPTER_STAGES) for r in rows] for w in worlds)
+    max_totals = [max(a, b) for a, b in zip(first_totals, second_totals)]
+    sum_totals = [a + b for a, b in zip(first_totals, second_totals)]
     host_wait_totals = [r["host_wait_first_ms"] + r["host_wait_second_ms"] for r in rows]
 
-    s_sun = _stats(sun_totals)
-    s_moon = _stats(moon_totals)
     s_max = _stats(max_totals)
     s_sum = _stats(sum_totals)
     s_wait = _stats(host_wait_totals)
@@ -304,10 +310,10 @@ def analyze_csv(csv_path: Path) -> str:
     lines.append("| Metric | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | IQR (ms) |")
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for label, st in (
-        ("`sun_total`", s_sun),
-        ("`moon_total`", s_moon),
-        ("`max(sun_total, moon_total)`", s_max),
-        ("`sum(sun_total, moon_total)`", s_sum),
+        (f"`{first}_total`", _stats(first_totals)),
+        (f"`{second}_total`", _stats(second_totals)),
+        (f"`max({first}_total, {second}_total)`", s_max),
+        (f"`sum({first}_total, {second}_total)`", s_sum),
         ("`host_wait_total` (`first + second`)", s_wait),
     ):
         lines.append(
@@ -322,12 +328,14 @@ def analyze_csv(csv_path: Path) -> str:
         diff_max = abs(s_wait["p50"] - s_max["p50"])
         diff_sum = abs(s_wait["p50"] - s_sum["p50"])
         if diff_max <= diff_sum:
-            verdict = "OVERLAPPED (tracks `max(sun_total, moon_total)`)"
+            verdict = f"OVERLAPPED (tracks `max({first}_total, {second}_total)`)"
         else:
-            verdict = "WARNING: SERIALIZED or high IPC stall (closer to `sum(sun_total, moon_total)`)"
+            verdict = (
+                f"WARNING: SERIALIZED or high IPC stall (closer to `sum({first}_total, {second}_total)`)"
+            )
         lines.append(
-            f"- **Wait / `max(sun, moon)` (p50):** `{ratio_max:.2f}x` | "
-            f"**Wait / `sum(sun, moon)` (p50):** `{ratio_sum:.2f}x` -> **{verdict}**"
+            f"- **Wait / `max({first}, {second})` (p50):** `{ratio_max:.2f}x` | "
+            f"**Wait / `sum({first}, {second})` (p50):** `{ratio_sum:.2f}x` -> **{verdict}**"
         )
     else:
         lines.append(
@@ -350,28 +358,21 @@ def analyze_csv(csv_path: Path) -> str:
     e2e_s = _stats([r["e2e_frame_ms"] for r in rows])
     e2e_p50 = e2e_s["p50"]
 
-    sun_xfer = [
-        r["sun_readback_ms"] + r["sun_convert_ms"] + r["sun_ipc_send_ms"] for r in rows
+    crit_xfer = [
+        max(_total(r, w, ADAPTER_STAGES[1:]) for w in worlds) + r["ipc_overhead_ms"] for r in rows
     ]
-    moon_xfer = [
-        r["moon_readback_ms"] + r["moon_convert_ms"] + r["moon_ipc_send_ms"] for r in rows
-    ]
-    crit_xfer = [max(sx, mx) + r["ipc_overhead_ms"] for sx, mx, r in zip(sun_xfer, moon_xfer, rows)]
     xfer_p50 = _stats(crit_xfer)["p50"]
     xfer_share = (xfer_p50 / e2e_p50) if e2e_p50 > 0.0 else 0.0
     gate1_hit = (xfer_share >= 0.45) or (is_1080p and xfer_p50 > 8.0)
 
-    sun_ren_p50 = _stats([r["sun_render_ms"] for r in rows])["p50"]
-    moon_ren_p50 = _stats([r["moon_render_ms"] for r in rows])["p50"]
-    if sun_ren_p50 > 0.0 and moon_ren_p50 > 0.0:
-        if sun_ren_p50 >= moon_ren_p50:
-            asym_ratio = sun_ren_p50 / moon_ren_p50
-            asym_slower = "sun"
-        else:
-            asym_ratio = moon_ren_p50 / sun_ren_p50
-            asym_slower = "moon"
+    ren_p50 = {w: _stats([r[f"{w}_render_ms"] for r in rows])["p50"] for w in worlds}
+    first_ren_p50 = ren_p50[first]
+    ren_obs = ", ".join(f"`{w}={p50:.3f} ms`" for w, p50 in ren_p50.items())
+    if min(ren_p50.values()) > 0.0:
+        asym_ratio = max(ren_p50.values()) / min(ren_p50.values())
+        asym_slower = max(worlds, key=ren_p50.__getitem__)
         gate2_hit = asym_ratio > 2.0
-        gate2_obs = f"`sun={sun_ren_p50:.3f} ms`, `moon={moon_ren_p50:.3f} ms` ({asym_slower} {asym_ratio:.2f}x slower)"
+        gate2_obs = f"{ren_obs} ({asym_slower} {asym_ratio:.2f}x slower)"
         gate2_rec = (
             f"Profile `{asym_slower}` first; prototype Phase 2A with `{asym_slower}` producer."
             if gate2_hit
@@ -379,7 +380,7 @@ def analyze_csv(csv_path: Path) -> str:
         )
     else:
         gate2_hit = False
-        gate2_obs = f"`sun={sun_ren_p50:.3f} ms`, `moon={moon_ren_p50:.3f} ms` (missing telemetry)"
+        gate2_obs = f"{ren_obs} (missing telemetry)"
         gate2_rec = "Re-run with adapter telemetry enabled."
 
     if "hidden" in seg_rows_map and "fullscreen" in seg_rows_map:
@@ -406,22 +407,22 @@ def analyze_csv(csv_path: Path) -> str:
     comp_share = (comp_p50 / e2e_p50) if e2e_p50 > 0.0 else 0.0
     gate4_hit = comp_share >= 0.30
 
-    gate5_hit = is_hardware and is_360p and sun_ren_p50 > 10.0
+    gate5_hit = is_hardware and is_360p and first_ren_p50 > 10.0
     if not is_hardware:
         gate5_status = "N/A (SW)"
-        gate5_obs = f"`sun_render_ms={sun_ren_p50:.3f} ms` [SW]"
+        gate5_obs = f"`{first}_render_ms={first_ren_p50:.3f} ms` [SW]"
         gate5_rec = "Re-evaluate on `[HW: RTX 3060 Ti]` at `640x360`."
     elif not is_360p:
         gate5_status = "N/A (res)"
-        gate5_obs = f"`sun_render_ms={sun_ren_p50:.3f} ms` at `{','.join(resolutions)}`"
+        gate5_obs = f"`{first}_render_ms={first_ren_p50:.3f} ms` at `{','.join(resolutions)}`"
         gate5_rec = "Check `640x360` baseline run directly."
     else:
         gate5_status = "TRIGGERED" if gate5_hit else "CLEAR"
-        gate5_obs = f"`sun_render_ms={sun_ren_p50:.3f} ms` @ 640x360"
+        gate5_obs = f"`{first}_render_ms={first_ren_p50:.3f} ms` @ 640x360"
         gate5_rec = (
-            "Verify renderer string (`env_sun.json`), power plan, and `vsync_mode=0`."
+            f"Verify renderer string (`env_{first}.json`), power plan, and `vsync_mode=0`."
             if gate5_hit
-            else "Godot 360p render time within expected range."
+            else f"`{first}` 360p render time within expected range."
         )
 
     jitter_ratio = (e2e_s["p95"] / e2e_p50) if e2e_p50 > 0.0 else 0.0
@@ -463,7 +464,7 @@ def analyze_csv(csv_path: Path) -> str:
         + " |"
     )
     lines.append(
-        f"| `sun_render_ms` > 10 ms @ 360p (HW) | {gate5_obs} | {gate5_status} | {gate5_rec} |"
+        f"| `{first}_render_ms` > 10 ms @ 360p (HW) | {gate5_obs} | {gate5_status} | {gate5_rec} |"
     )
     lines.append(
         f"| Frame pacing jitter `p95 / p50 > 2.0` | "

@@ -30,8 +30,10 @@ from relay.portal.geometry import (
 _FACADE_EXPORTS = frozenset(
     {
         "BENCH_COLUMNS",
+        "bench_columns",
         "Session",
         "detect_renderer_kind",
+        "load_pair",
         "write_host_metadata",
         "play",
         "check",
@@ -56,7 +58,9 @@ __all__ = [
     "facade",
     "Session",
     "BENCH_COLUMNS",
+    "bench_columns",
     "detect_renderer_kind",
+    "load_pair",
     "write_host_metadata",
     "play",
     "check",
