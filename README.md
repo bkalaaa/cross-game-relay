@@ -73,7 +73,7 @@ python relay.py --no-occlusion
 
 Objects in front of the doorway hide it: the worlds' own columns and crystals, and the test pillar that `--scene-variant foreground_pillar` adds. This needs protocol `v0.2` or newer. `--protocol v0.1` still works, without occlusion.
 
-**Occlusion costs frame time.** The world you stand in sends its depth through the CPU, also with `--transport gpu`: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. The cost on a real GPU is not measured yet. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`). A depth plane shared on the GPU is planned to remove this copy.
+**Occlusion costs frame time.** The world you stand in sends its depth through the CPU, also with `--transport gpu`: `width × height × 4` bytes per frame (`8.3 MB` at 1080p), and the GPU has to wait for the copy. On an RTX 3060 Ti with `--transport gpu` that adds about `5 ms` to a frame at the default `640x360`, but `72 ms` at 1080p, which leaves about 13 frames per second. If the game runs too slowly, turn occlusion off with `--no-occlusion` (`.\run-local-windows.bat -Play -NoOcclusion`). A depth plane shared on the GPU is planned to remove this copy.
 
 `--check`, `--bench` and `--barcode-sweep` do not change their defaults: protocol `v0.1`, occlusion off. That keeps results comparable with earlier runs. Add `--protocol v0.2 --occlusion` to include it. Every run says whether occlusion is on, and the benchmark and barcode files record it.
 
