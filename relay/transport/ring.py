@@ -8,6 +8,10 @@ from typing import Any
 
 from relay.transport.framing import ERR_FORMAT_UNSUPPORTED, ProtocolError
 
+# Interactive `frame_timeout_ms` (docs/SYSTEM_DESIGN_AGENTS.md Section 3.5): total budget per frame
+# for a GPU peer to reply and complete its fence. A hitch shorter than this never seals a peer.
+DEFAULT_FRAME_TIMEOUT_MS = 2000.0
+
 VALID_SYNC_KINDS = frozenset({"d3d12_fence", "timeline_fence", "binary_semaphore_pair"})
 VALID_ORIGINS = frozenset({"top_left", "bottom_left"})
 VALID_HANDOFF_LAYOUTS = frozenset({"GENERAL", "SHADER_READ_ONLY_OPTIMAL"})

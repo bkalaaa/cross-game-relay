@@ -12,11 +12,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pygame as pg
 
+from relay.compositor.present import GlWindowPresenter, Label, PresentError
+from relay.compositor.registry import WindowCompositorError
 from relay.portal.geometry import (
     F,
     H,
@@ -30,6 +32,7 @@ from relay.portal.geometry import (
     mask,
 )
 from relay.session.session import Session as _CoreSession
+from relay.transport.ring import DEFAULT_FRAME_TIMEOUT_MS
 
 ROOT = Path(__file__).resolve().parent
 ADAPTERS = json.loads((ROOT / "adapters.json").read_text(encoding="utf-8"))
@@ -44,6 +47,7 @@ BENCH_COLUMNS = [
     "side",
     "aperture_px",
     "aperture_frac",
+    "release_wait_ms",
     "dispatch_ms",
     "sun_render_ms",
     "sun_readback_ms",
@@ -68,6 +72,9 @@ BENCH_COLUMNS = [
     "notes",
 ]
 
+WINDOW_SIZE = (1152, 648)
+PLAY_CAPTION = "RELAY    /    Sol + Lune"
+
 _SW_KEYWORDS = ("llvmpipe", "softpipe", "swrast", "swiftshader", "basic render", "warp", "gdi generic")
 
 
@@ -91,8 +98,9 @@ class Session(_CoreSession):
         request_depth: bool = False,
         gpu_ring_factory: Any = None,
         host_gl_ring_factory: Any = None,
-        gpu_watchdog_timeout_ms: float = 100.0,
+        gpu_watchdog_timeout_ms: float = DEFAULT_FRAME_TIMEOUT_MS,
         platform_name: str | None = None,
+        presenter: Any = None,
     ) -> None:
         super().__init__(
             width=width,
@@ -112,6 +120,7 @@ class Session(_CoreSession):
             host_gl_ring_factory=host_gl_ring_factory,
             gpu_watchdog_timeout_ms=gpu_watchdog_timeout_ms,
             platform_name=platform_name,
+            presenter=presenter,
         )
 
     def launch(
@@ -241,17 +250,111 @@ def _parse_dump_frame(raw: list[str] | tuple[str, str] | None) -> tuple[int, Pat
 
 def _maybe_dump_frame(
     session: Session,
-    surf: pg.Surface,
+    surf: pg.Surface | None,
     dump_frame: tuple[int, Path] | None,
 ) -> bool:
+    """Save the session's own picture (not the scaled window); a presented one is read back for it."""
     if dump_frame is None:
         return False
     target_id, target_path = dump_frame
     if session.serial != target_id:
         return False
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    pg.image.save(surf, str(target_path))
+    pg.image.save(surf if surf is not None else session.read_surface(), str(target_path))
     return True
+
+
+def label_font(size: int) -> Callable[[str], pg.Surface]:
+    """The HUD text renderer of both display paths."""
+    font = pg.font.Font(None, size)
+    return lambda text: font.render(text, True, "#f1ffff", "#14203a")
+
+
+def _use_cpu_window(compositor: str) -> None:
+    """Keep SDL from drawing the ``pygame`` window with OpenGL next to a GPU compositor (Linux).
+
+    SDL assumes that its own context is still current. With a compositor created after the window it
+    drew in the compositor's context and broke its texture uploads (wrong picture or crash).
+    """
+    if compositor != "cpu":
+        os.environ.setdefault("SDL_FRAMEBUFFER_ACCELERATION", "0")
+
+
+def open_presenter(
+    mode: str,
+    compositor: str,
+    *,
+    caption: str,
+    vsync: bool,
+    font_size: int = 26,
+) -> GlWindowPresenter | None:
+    """Open a window that presents from the GPU, or return None to use the CPU display path.
+
+    ``auto`` presents from the GPU whenever the compositor runs there, and falls back with a message.
+    """
+    if mode == "cpu" or (mode == "auto" and compositor == "cpu"):
+        _use_cpu_window(compositor)
+        return None
+    if compositor == "cpu":
+        raise PresentError("the CPU compositor has no picture on the GPU")
+    pg.font.init()
+    try:
+        return GlWindowPresenter(
+            WINDOW_SIZE, caption=caption, vsync=vsync, render_label=label_font(font_size)
+        )
+    except PresentError as exc:
+        if mode == "gpu":
+            raise
+        print(
+            f"[relay] Direct GPU present unavailable ({exc}); using the CPU display path instead",
+            file=sys.stderr,
+        )
+        _use_cpu_window(compositor)
+        return None
+
+
+def new_session(presenter: GlWindowPresenter | None, present: str, **kwargs: Any) -> Session:
+    """Create a session that presents with ``presenter``; read ``session.presenter`` afterwards.
+
+    With ``--compositor auto`` a GPU compositor that fails in the window is replaced by the CPU
+    compositor and display path. An explicit ``--compositor gpu`` or ``--present gpu`` fails instead.
+    """
+    try:
+        return Session(presenter=presenter, **kwargs)
+    except WindowCompositorError as exc:
+        assert presenter is not None
+        presenter.close()
+        if present == "gpu":
+            raise PresentError(str(exc)) from exc
+        if kwargs["compositor"] != "auto":
+            raise
+        print(f"[relay] {exc}; using the CPU compositor and display path instead", file=sys.stderr)
+        return Session(**{**kwargs, "compositor": "cpu"})
+
+
+def show_frame(
+    session: Session,
+    surf: pg.Surface | None,
+    window: pg.Surface | None,
+    render_label: Callable[[str], pg.Surface],
+    labels: list[Label],
+    *,
+    wait_complete: bool = False,
+) -> None:
+    """Scale the frame to the window with its HUD and show it; adds the times to ``last_metrics``."""
+    if window is None:
+        session.present(labels, wait_complete=wait_complete)
+        return
+    t0 = time.perf_counter_ns()
+    pg.transform.scale(surf.convert(window), window.get_size(), window)
+    t1 = time.perf_counter_ns()
+    for pos, text in labels:
+        window.blit(render_label(text), pos)
+    pg.display.flip()
+    t2 = time.perf_counter_ns()
+    session.last_metrics.update(
+        scale_ms=(t1 - t0) / 1e6, present_ms=(t2 - t1) / 1e6, gpu_wait_ms=0.0
+    )
 
 
 def play(
@@ -259,12 +362,17 @@ def play(
     frame_limit: int | None = None,
     dump_frame: tuple[int, Path] | None = None,
 ) -> None:
-    window = pg.display.set_mode((1152, 648))
-    pg.display.set_caption("RELAY    /    Sol + Lune")
+    window = None
+    if session.presenter is not None:
+        session.presenter.show()
+    else:
+        window = pg.display.set_mode(WINDOW_SIZE)
+        pg.display.set_caption(PLAY_CAPTION)
     clock = pg.time.Clock()
-    font = pg.font.Font(None, 26)
+    render_label = label_font(26)
     p = Player()
-    start = time.monotonic()
+    # Not time.monotonic(): it ticks in 15.6 ms steps on Windows before Python 3.13.
+    start = time.perf_counter()
     while True:
         dt = min(clock.tick(60) / 1000, 0.08)
         for e in pg.event.get():
@@ -282,24 +390,22 @@ def play(
         c, s = math.cos(p.yaw), math.sin(p.yaw)
         p.vx, p.vz = speed * (r * c + f * s), speed * (r * s - f * c)
         p.move(dt)
-        surf = session.frame(p, time.monotonic() - start)
+        surf = session.frame(p, time.perf_counter() - start)
         _maybe_dump_frame(session, surf, dump_frame)
-        pg.transform.scale(surf.convert(window), window.get_size(), window)
         label = session.adapters[p.side]["title"]
         score = sum(_current_scores(session))
-        for pos, text in [
-            ((22, 22), label),
+        labels = [
+            ((22, 22), f" {label} "),
             (
                 (22, 605),
-                "WASD   Move      Arrows / drag   Turn      R   Recenter      Esc   Exit",
+                " WASD   Move      Arrows / drag   Turn      R   Recenter      Esc   Exit ",
             ),
             (
                 (940, 22),
-                f"  SHARDS   {score} / 6  " if score < 6 else "  LINK COMPLETE  ",
+                f"   SHARDS   {score} / 6   " if score < 6 else "   LINK COMPLETE   ",
             ),
-        ]:
-            window.blit(font.render(" " + text + " ", True, "#f1ffff", "#14203a"), pos)
-        pg.display.flip()
+        ]
+        show_frame(session, surf, window, render_label, labels)
         if frame_limit and session.serial >= frame_limit:
             return
 
@@ -486,19 +592,34 @@ def run_benchmark(args: argparse.Namespace) -> None:
     debug_barcode = bool(getattr(args, "debug_frame_barcode", False))
     dump_frame = _parse_dump_frame(getattr(args, "dump_frame", None))
 
-    pg.display.init()
     pg.font.init()
-    window = pg.display.set_mode((1152, 648))
-    pg.display.set_caption(f"RELAY BENCH ({resolution})")
+    caption = f"RELAY BENCH ({resolution})"
+    presenter = open_presenter(
+        getattr(args, "present", "auto"),
+        compositor,
+        caption=caption,
+        vsync=not args.uncapped,
+        font_size=24,
+    )
+
+    def _cpu_window() -> pg.Surface:
+        pg.display.init()
+        opened = pg.display.set_mode(WINDOW_SIZE)
+        pg.display.set_caption(caption)
+        return opened
+
+    window = _cpu_window() if presenter is None else None
     clock = pg.time.Clock()
-    font = pg.font.Font(None, 24)
+    render_label = label_font(24)
 
     rows: list[dict[str, Any]] = []
     detected_kind = args.renderer_kind
 
     try:
         for run_id in range(1, runs + 1):
-            session = Session(
+            session = new_session(
+                presenter,
+                getattr(args, "present", "auto"),
                 width=args.width,
                 height=args.height,
                 out_dir=out_dir,
@@ -510,7 +631,21 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 debug_barcode=debug_barcode,
             )
             try:
+                if presenter is not None and session.presenter is None:
+                    presenter, compositor, window = None, "cpu", _cpu_window()
+                if presenter is not None and run_id == 1:
+                    print(f"[relay] Presenting from the GPU: {presenter.describe()}")
+                    if args.uncapped and presenter.swap_interval != 0:
+                        print(
+                            "[relay] WARNING: vsync may be in effect, so --uncapped times may be capped",
+                            file=sys.stderr,
+                        )
+                notes = ("uncapped;" if args.uncapped else "") + (
+                    f"present={'cpu' if presenter is None else 'gpu'}"
+                )
                 session.launch(args.godot)
+                if presenter is not None:
+                    presenter.show()
                 detected_kind, _ = detect_renderer_kind(out_dir, override=args.renderer_kind)
 
                 # Build full deterministic frame sequence: warmup + 3 regimes
@@ -537,19 +672,16 @@ def run_benchmark(args: argparse.Namespace) -> None:
                     sun_t = adapter_tel.get("sun", {})
                     moon_t = adapter_tel.get("moon", {})
 
-                    t_up_start = time.perf_counter_ns()
-                    pg.transform.scale(surf.convert(window), window.get_size(), window)
-                    t_up_end = time.perf_counter_ns()
-
-                    t_pres_start = t_up_end
                     hud = f"RUN {run_id}/{runs}  {segment.upper()}  {resolution}  [{detected_kind}]"
-                    window.blit(font.render(hud, True, "#f1ffff", "#14203a"), (16, 16))
-                    pg.display.flip()
-                    t_pres_end = time.perf_counter_ns()
+                    # Ends when the GPU is done, so a frame cannot hide its cost in the next one.
+                    show_frame(
+                        session, surf, window, render_label, [((16, 16), hud)], wait_complete=True
+                    )
+                    t_end = time.perf_counter_ns()
 
-                    upload_scale_ms = m["surf_ms"] + (t_up_end - t_up_start) / 1e6
-                    present_ms = (t_pres_end - t_pres_start) / 1e6
-                    e2e_frame_ms = (t_pres_end - m["t_frame_start_ns"]) / 1e6
+                    upload_scale_ms = m["surf_ms"] + m["scale_ms"]
+                    present_ms = m["present_ms"] + m["gpu_wait_ms"]
+                    e2e_frame_ms = (t_end - m["t_frame_start_ns"]) / 1e6
 
                     rows.append(
                         {
@@ -562,6 +694,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                             "side": m["side"],
                             "aperture_px": m["aperture_px"],
                             "aperture_frac": f"{m['aperture_frac']:.6f}",
+                            "release_wait_ms": f"{m['release_wait_ms']:.4f}",
                             "dispatch_ms": f"{m['dispatch_ms']:.4f}",
                             "sun_render_ms": f"{sun_t.get('render_ms', 0.0):.4f}",
                             "sun_readback_ms": f"{sun_t.get('readback_ms', 0.0):.4f}",
@@ -583,12 +716,14 @@ def run_benchmark(args: argparse.Namespace) -> None:
                             "upload_scale_ms": f"{upload_scale_ms:.4f}",
                             "present_ms": f"{present_ms:.4f}",
                             "e2e_frame_ms": f"{e2e_frame_ms:.4f}",
-                            "notes": "uncapped" if args.uncapped else "",
+                            "notes": notes,
                         }
                     )
             finally:
                 session.close()
     finally:
+        if presenter is not None:
+            presenter.close()
         pg.quit()
 
     with open(csv_path, "w", newline="", encoding="utf-8") as fh:
@@ -616,6 +751,14 @@ def main() -> None:
         choices=["auto", "gpu", "cpu"],
         default=None,
         help="Compositor backend (default: gpu when --transport gpu, else cpu for deterministic --check)",
+    )
+    parser.add_argument(
+        "--present",
+        choices=["auto", "gpu", "cpu"],
+        default="auto",
+        help="How the window gets the picture: gpu draws it from the GPU compositor without a CPU "
+        "readback, cpu uses the pygame reference path, auto (default) is gpu when the compositor is "
+        "on the GPU and falls back to cpu. --check and --barcode-sweep always use surfaces",
     )
     parser.add_argument(
         "--skip-hidden-render",
@@ -671,25 +814,51 @@ def main() -> None:
     if args.debug_frame_barcode and args.protocol not in ("v0.2", "v1.0"):
         parser.error("--debug-frame-barcode requires --protocol v0.2 or v1.0")
 
+    if args.present == "gpu":
+        if args.compositor == "cpu":
+            parser.error("--present gpu requires --compositor gpu or auto")
+        if not args.bench and (args.check or args.barcode_sweep):
+            parser.error("--present gpu does not apply to --check or --barcode-sweep")
+
     if args.bench:
         if not args.out_dir:
             args.out_dir = "artifacts/phase1"
-        run_benchmark(args)
+        try:
+            run_benchmark(args)
+        except PresentError as exc:
+            parser.exit(1, f"--present gpu: {exc}\n")
         return
 
     out_dir = Path(args.out_dir) if args.out_dir else None
     debug_barcode = bool(args.debug_frame_barcode or args.barcode_sweep)
-    session = Session(
-        width=args.width,
-        height=args.height,
-        out_dir=out_dir,
-        telemetry=args.telemetry,
-        protocol=args.protocol,
-        transport=args.transport,
-        compositor=args.compositor,
-        skip_hidden_render=args.skip_hidden_render,
-        debug_barcode=debug_barcode,
-    )
+    presenter = None
+    if not (args.check or args.barcode_sweep):
+        try:
+            # vsync smooths the 60 fps clock that play() keeps in any case.
+            presenter = open_presenter(
+                args.present, args.compositor, caption=PLAY_CAPTION, vsync=not args.uncapped
+            )
+        except PresentError as exc:
+            parser.exit(1, f"--present gpu: {exc}\n")
+    try:
+        session = new_session(
+            presenter,
+            args.present,
+            width=args.width,
+            height=args.height,
+            out_dir=out_dir,
+            telemetry=args.telemetry,
+            protocol=args.protocol,
+            transport=args.transport,
+            compositor=args.compositor,
+            skip_hidden_render=args.skip_hidden_render,
+            debug_barcode=debug_barcode,
+        )
+    except PresentError as exc:
+        parser.exit(1, f"--present gpu: {exc}\n")
+    presenter = session.presenter
+    if presenter is not None:
+        print(f"[relay] Presenting from the GPU: {presenter.describe()}")
     try:
         session.launch(args.godot)
         if args.barcode_sweep:
@@ -709,6 +878,8 @@ def main() -> None:
             play(session, dump_frame=dump_frame)
     finally:
         session.close()
+        if presenter is not None:
+            presenter.close()
         pg.quit()
 
 
@@ -727,6 +898,9 @@ __all__ = [
     "BENCH_COLUMNS",
     "detect_renderer_kind",
     "write_host_metadata",
+    "label_font",
+    "open_presenter",
+    "show_frame",
     "play",
     "check",
     "run_barcode_sweep",

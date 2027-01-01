@@ -185,6 +185,11 @@ class FrameDecoder:
     def buffered_bytes(self) -> int:
         return len(self._buf)
 
+    @property
+    def mid_frame(self) -> bool:
+        """True if a partly received frame is held. Only meaningful after ``pop_frame()`` returned None."""
+        return self._state != self._STATE_HEADER or bool(self._buf)
+
     def feed(self, chunk: bytes | bytearray | memoryview) -> None:
         if self._error is not None:
             return

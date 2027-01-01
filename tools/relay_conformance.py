@@ -26,6 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from relay.portal.geometry import Player
 from relay.session.handshake import (
     load_adapter_manifest,
     negotiate_hello,
@@ -33,6 +34,7 @@ from relay.session.handshake import (
 )
 from relay.session.supervision import ProcessSupervisor, SocketBuffer
 from relay.transport.framing import FrameChannel, ProtocolError
+from tools._process_metrics import process_private_bytes, process_tree
 
 _CHECK_NAMES = (
     "manifest",
@@ -40,8 +42,21 @@ _CHECK_NAMES = (
     "heartbeat",
     "axis_markers",
     "skip_render",
+    "render_on_request",
+    "memory_growth",
     "clean_shutdown",
 )
+
+# A per-frame leak grows in every window. Everything else has a window that does not: a one-off
+# allocation (cache, pool) shows up in only one, and a garbage-collected heap (JVM, .NET, Unity) stops
+# growing or shrinks once it is collected. So the check passes at the first window within the limit and
+# fails only if none is. The limit is 55 KB per frame: this short check finds gross leaks only, and the
+# 10,000-frame soak of the hardware verifiers finds smaller ones.
+RENDER_CHECK_IDLE_S = 0.25  # long enough for a free-running engine to draw several frames
+MEMORY_WARMUP_FRAMES = 60
+MEMORY_WINDOW_FRAMES = 150
+MEMORY_MAX_WINDOWS = 10
+MEMORY_MAX_WINDOW_GROWTH_MB = 8.0
 
 
 def _write_rgb_png(path: Path, rgb: np.ndarray) -> None:
@@ -132,6 +147,7 @@ def _request_frame(
     dt_s: float = 1.0 / 60.0,
     active: bool = True,
     skip_render: bool = False,
+    telemetry: bool = False,
     timeout_s: float = 10.0,
 ) -> tuple[dict[str, Any], list[bytes]]:
     channel.send_frame(
@@ -142,6 +158,7 @@ def _request_frame(
             "dt_s": dt_s,
             "active": active,
             "skip_render": skip_render,
+            **({"telemetry": True} if telemetry else {}),
             "camera": {
                 "x": x,
                 "y": y,
@@ -467,7 +484,75 @@ def run_conformance(
         except Exception as exc:
             results["skip_render"] = {"passed": False, "detail": str(exc)}
 
-        # Check 6: clean_shutdown
+        # Check 6: render_on_request (ADR-022). Only an adapter that reports its engine's own frame count
+        # can be checked. CPU use would not do: some engines have to poll for requests.
+        frame_id = 4
+        try:
+            drawn: list[Any] = []
+            for skip in (False, True, False, False):
+                frame_id += 1
+                msg, _ = _request_frame(
+                    channel, frame_id, sim_time_s=frame_id / 60.0, skip_render=skip, telemetry=True
+                )
+                if not skip:
+                    drawn.append((msg.get("telemetry") or {}).get("frames_drawn"))
+                time.sleep(RENDER_CHECK_IDLE_S)
+            if all(n is None for n in drawn):
+                detail = "not checked: the adapter does not report telemetry.frames_drawn"
+            elif drawn != [drawn[0], drawn[0] + 1, drawn[0] + 2]:
+                raise AssertionError(
+                    f"the engine draws frames nobody requested: telemetry.frames_drawn went {drawn} over "
+                    "3 rendered requests with a skipped one and pauses between them (expected +1 each)"
+                )
+            else:
+                detail = "one engine frame per rendered request, none for skipped ones or in pauses"
+            results["render_on_request"] = {"passed": True, "detail": detail}
+        except Exception as exc:
+            results["render_on_request"] = {"passed": False, "detail": str(exc)}
+
+        # Check 7: memory_growth (rendered and skipped frames, over the adapter's process tree)
+        try:
+            assert proc is not None
+
+            def _private_mb_after(frames: int) -> float:
+                nonlocal frame_id
+                for _ in range(frames):
+                    frame_id += 1
+                    # Alternate the visitor's view and the view through the doorway: each can face an
+                    # empty part of the world, where an engine does little work and leaks little.
+                    visitor = Player(z=4.3, yaw=0.3 * float(np.sin(frame_id / 10.0)))
+                    _request_frame(
+                        channel,
+                        frame_id,
+                        **visitor.view(frame_id % 2),
+                        sim_time_s=frame_id / 60.0,
+                        skip_render=frame_id % 4 == 0,
+                    )
+                return sum(process_private_bytes(pid) for pid in process_tree(proc.pid)) / 2**20
+
+            growth: list[float] = []
+            before = _private_mb_after(MEMORY_WARMUP_FRAMES)
+            while len(growth) < MEMORY_MAX_WINDOWS:
+                after = _private_mb_after(MEMORY_WINDOW_FRAMES)
+                growth.append(after - before)
+                before = after
+                if growth[-1] <= MEMORY_MAX_WINDOW_GROWTH_MB:
+                    break
+            detail = (
+                f"private memory per {MEMORY_WINDOW_FRAMES} frames: "
+                f"{', '.join(f'{mb:+.1f}' for mb in growth)} MB"
+            )
+            if growth[-1] > MEMORY_MAX_WINDOW_GROWTH_MB:
+                raise AssertionError(
+                    f"possible leak: {detail} (more than {MEMORY_MAX_WINDOW_GROWTH_MB:.0f} MB in every "
+                    "window). Check per-frame allocations and the engine's per-frame housekeeping, or "
+                    "whether a managed heap simply was not collected yet"
+                )
+            results["memory_growth"] = {"passed": True, "detail": detail}
+        except Exception as exc:
+            results["memory_growth"] = {"passed": False, "detail": str(exc)}
+
+        # Check 8: clean_shutdown
         try:
             channel.send_frame(
                 {"type": "shutdown", "reason": "conformance_complete"},

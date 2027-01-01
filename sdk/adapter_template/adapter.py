@@ -172,6 +172,7 @@ def main() -> int:
     sock = socket.create_connection((host, port), timeout=5.0)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sim_ticks = 0
+    frames_drawn = 0
     try:
         _send_frame(
             sock,
@@ -251,6 +252,7 @@ def main() -> int:
                     sim_time_s,
                     include_depth=include_depth,
                 )
+                frames_drawn += 1  # in an engine: its own frame counter, not the number of requests
                 t1 = time.perf_counter_ns()
 
                 inline_meta = [{"plane": "color", "format": "RGB8", "byte_len": len(color_bytes)}]
@@ -274,6 +276,7 @@ def main() -> int:
                             "readback_us": 0,
                             "convert_us": 0,
                             "ipc_send_us": 0,
+                            "frames_drawn": frames_drawn,
                         },
                         "inline_planes": inline_meta,
                     },

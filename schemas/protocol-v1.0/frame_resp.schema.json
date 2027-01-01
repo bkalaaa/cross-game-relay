@@ -64,6 +64,11 @@
         "ipc_send_us": {
           "type": "integer",
           "minimum": 0
+        },
+        "frames_drawn": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional. Frames in which the engine has drawn its world so far, this one included."
         }
       },
       "additionalProperties": true

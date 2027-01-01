@@ -1,7 +1,8 @@
 param(
     [string]$GodotExe = "",
     [string]$OutDll = "",
-    [string]$BuildDir = ""
+    [string]$BuildDir = "",
+    [switch]$WarpTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -90,14 +91,17 @@ $ClArgs = @(
     "/IMPLIB:$ImplibPath"
 )
 
-$ClCmd = Get-Command cl.exe -ErrorAction SilentlyContinue
-if ($ClCmd) {
-    Write-Host "[gdext] Compiling with cl.exe on PATH..."
-    & $ClCmd.Source @ClArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cl.exe compilation failed with exit code $LASTEXITCODE"
+# Runs cl.exe from PATH, or inside the VsDevCmd.bat x64 environment when it is not on PATH.
+function Invoke-MsvcCl([string[]]$CompilerArgs) {
+    $ClCmd = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($ClCmd) {
+        Write-Host "[gdext] Compiling with cl.exe on PATH..."
+        & $ClCmd.Source @CompilerArgs | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "cl.exe compilation failed with exit code $LASTEXITCODE"
+        }
+        return
     }
-} else {
     $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $VsWhere)) {
         throw "cl.exe not on PATH and vswhere.exe not found at $VsWhere. Install Visual Studio Build Tools with C++ workload."
@@ -112,22 +116,51 @@ if ($ClCmd) {
     }
     Write-Host "[gdext] Initializing MSVC x64 environment from $VsDevCmd..."
     $BuildCmdFile = Join-Path $BuildDir "build.cmd"
+    $QuotedArgs = ($CompilerArgs | ForEach-Object { "`"$_`"" }) -join " "
     $CmdLines = @(
         "@echo off",
         "call `"$VsDevCmd`" -no_logo -arch=amd64 -host_arch=amd64",
         "if errorlevel 1 exit /b %errorlevel%",
-        "cl.exe /nologo /O2 /LD /std:c++17 /EHsc /W3 /I`"$BuildDir`" `"$SrcFile`" /Fo:`"$ObjPath`" /Fe:`"$OutDll`" /link d3d12.lib dxgi.lib ole32.lib /IMPLIB:`"$ImplibPath`"",
+        "cl.exe $QuotedArgs",
         "exit /b %errorlevel%"
     )
     $CmdLines | Set-Content -Path $BuildCmdFile -Encoding Ascii
-    & cmd.exe /d /s /c "`"$BuildCmdFile`""
+    & cmd.exe /d /s /c "`"$BuildCmdFile`"" | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "MSVC compilation failed with exit code $LASTEXITCODE"
     }
 }
 
+Invoke-MsvcCl $ClArgs
+
 if (-not (Test-Path $OutDll)) {
     throw "Compilation reported success but output DLL is missing: $OutDll"
+}
+
+if ($WarpTest) {
+    # Test program and all its by-products stay in $BuildDir, never in sun\bin.
+    $WarpExe = Join-Path $BuildDir "test_interop_warp.exe"
+    Invoke-MsvcCl @(
+        "/nologo",
+        "/O2",
+        "/std:c++17",
+        "/EHsc",
+        "/W3",
+        "/I$BuildDir",
+        (Join-Path $ScriptDir "test_interop_warp.cpp"),
+        "/Fo:$(Join-Path $BuildDir 'test_interop_warp.obj')",
+        "/Fe:$WarpExe",
+        "/link",
+        "d3d12.lib",
+        "dxgi.lib",
+        "ole32.lib",
+        "/IMPLIB:$(Join-Path $BuildDir 'test_interop_warp.lib')"
+    )
+    Write-Host "[gdext] Running D3D12 WARP interop test..."
+    & $WarpExe | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "WARP interop test failed with exit code $LASTEXITCODE"
+    }
 }
 
 $GodotMetaDir = Join-Path $SunDir ".godot"

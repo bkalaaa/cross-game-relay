@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -25,6 +28,17 @@ from relay.session.session import Session
 from relay.transport.gpu_win32 import Win32SharedSurfaceChannel
 from relay.transport.ring import SlotState
 from tests.diff_frames import compare_arrays
+from tests.verifier_stubs import (
+    STUB_ADAPTERS,
+    StubPresenter,
+    StubVerifySession,
+    assert_runner_guards_the_console,
+    fake_process_metrics,
+    follows,
+    grows_by,
+    load_root_cli,
+    stub_label,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 RELAY_PKG_DIR = ROOT / "relay"
@@ -751,8 +765,6 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
         if not gpu_is_available():
             self.skipTest("moderngl standalone OpenGL 3.3+ context unavailable")
 
-        import time
-
         w, h = 32, 18
         rgba = bytes([50, 90, 140, 255]) * (w * h)
         with tempfile.TemporaryDirectory() as tmp:
@@ -801,7 +813,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 session_t.close()
             self.assertEqual(closed_t, [0x1001, 0x1002, 0x1003, 0x1010])
 
-            # Case 2: Mid-frame disconnect on frame 2 -> SEALED_FALLBACK in < 500 ms.
+            # Case 2: Mid-frame disconnect on frame 2 -> SEALED_FALLBACK in < 500 ms. With the
+            # default 2000 ms budget this must come from EOF, not from the timeout.
             closed_k: list[int] = []
             session_k = Session(
                 width=w,
@@ -815,7 +828,6 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 transport="auto",
                 compositor="gpu",
                 platform_name="windows",
-                gpu_watchdog_timeout_ms=100.0,
                 gpu_ring_factory=lambda rw, rh, slots: _FakeD3D12Ring(
                     rw, rh, slots, closed_host_handles=closed_k
                 ),
@@ -829,6 +841,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 0.5)
                 self.assertEqual(session_k.peer_states[1], "SEALED_FALLBACK")
+                self.assertEqual(session_k.gpu_watchdog_timeout_ms, 2000.0)
+                self.assertEqual(session_k.watchdog_timeouts, 0)
             finally:
                 session_k.close()
             self.assertEqual(closed_k, [0x1001, 0x1002, 0x1003, 0x1010])
@@ -930,7 +944,7 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
                 s_gpu_ack.launch()
             self.assertEqual(closed_st, [0x1001, 0x1002, 0x1003, 0x1010])
 
-    def test_watchdog_deadline_crossed_after_fence_ready_seals_fallback(self) -> None:
+    def test_fence_seen_complete_after_the_deadline_is_accepted(self) -> None:
         if not gpu_is_available():
             self.skipTest("moderngl standalone OpenGL 3.3+ context unavailable")
 
@@ -942,10 +956,8 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
         class _LateReadyRing(_FakeD3D12Ring):
             def wait_fence_bounded(self, target_value: int, timeout_ms: float) -> bool:
                 self.wait_calls.append((int(target_value), float(timeout_ms)))
-                # Simulate fence completing strictly after the channel deadline has elapsed.
-                assert self.channel_ref is not None
-                for slot_key in list(self.channel_ref._inflight_deadlines.keys()):
-                    self.channel_ref._inflight_deadlines[slot_key] = -1.0
+                # The host only gets to see the completed fence after the whole budget has passed.
+                time.sleep(0.08)
                 return True
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -975,11 +987,11 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
             try:
                 session.launch()
                 session.frame(Player(x=0.0, z=4.3, yaw=0.0, side=0), 0.1)
-                self.assertEqual(session.watchdog_timeouts, 1)
-                self.assertEqual(session.peer_states[1], "SEALED_FALLBACK")
+                self.assertEqual(session.watchdog_timeouts, 0, session.last_watchdog_error)
+                self.assertEqual(session.peer_states[1], "ACTIVE")
                 assert rings[0].channel_ref is not None
-                self.assertEqual(rings[0].channel_ref.ring.states[0], SlotState.FAULTED)
-                self.assertTrue(rings[0].channel_ref.ring.sealed_fallback)
+                self.assertEqual(rings[0].channel_ref.ring.states[0], SlotState.FREE)
+                self.assertGreaterEqual(session.last_metrics["fence_wait_ms"]["world_b"], 50.0)
             finally:
                 session.close()
             self.assertEqual(closed, [0x1001, 0x1002, 0x1003, 0x1010])
@@ -1033,6 +1045,332 @@ class SessionStep2ARoundTripTests(unittest.TestCase):
             right.close()
 
 
+class Step2AVerifierHonestyTests(unittest.TestCase):
+    """No Step 2A gate may pass once the zero-copy adapter has left the GPU path (ADR-016)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cli = load_root_cli()
+
+    def _run_all_gates(
+        self,
+        *,
+        seal_at_frame: int | None = None,
+        seal_side: int = 1,
+        raise_at_frame: int | None = None,
+        frames_before_death: int = 0,
+        size: tuple[int, int] = (640, 360),
+        knobs: dict[str, Any] | None = None,
+        **process_metrics: Any,
+    ) -> dict[str, dict[str, Any]]:
+        from types import SimpleNamespace
+        from tools import verify_phase2_step2a_win32 as verify_mod
+        from tools._verify_common import run_gate
+
+        sess_cls = type(
+            "_Sess",
+            (StubVerifySession,),
+            {
+                "terminated_pids": [],
+                "seal_at_frame": seal_at_frame,
+                "seal_side": seal_side,
+                "raise_at_frame": raise_at_frame,
+                "frames_before_death": frames_before_death,
+                **(knobs or {}),
+            },
+        )
+        self.stub = sess_cls
+        relay_mod = SimpleNamespace(
+            Session=sess_cls,
+            Player=Player,
+            ADAPTERS=STUB_ADAPTERS,
+            BENCH_COLUMNS=self.cli.BENCH_COLUMNS,
+            run_barcode_sweep=self.cli.run_barcode_sweep,
+            open_presenter=StubPresenter.open,
+            label_font=lambda _size: stub_label,
+        )
+        args = SimpleNamespace(
+            godot="godot", width=size[0], height=size[1], barcode_frames=6, soak_frames=4,
+            bench_frames=6, bench_cpu_frames=3, watchdog_timeout_ms=2000.0, out_dir="unused",
+        )
+        specs = {g["id"]: g for g in verify_mod._build_plan(args)["gates"]}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            fake_process_metrics(
+                verify_mod, terminated_pids=sess_cls.terminated_pids, **process_metrics
+            ),
+        ):
+            out = Path(tmp)
+            fns = {
+                "parity": lambda: verify_mod._run_gate_parity(relay_mod, args, out),
+                "barcode": lambda: verify_mod._run_gate_barcode(relay_mod, args, out, "software"),
+                "handle_soak": lambda: verify_mod._run_gate_handle_soak(relay_mod, args, out),
+                "benchmark": lambda: verify_mod._run_gate_benchmark(
+                    relay_mod, args, out, "[SW: stub]", "software"
+                ),
+                "present": lambda: verify_mod._run_gate_present(relay_mod, args, out),
+                "present_barcode": lambda: verify_mod._run_gate_present_barcode(relay_mod, args, out),
+                "present_kill": lambda: verify_mod._run_gate_present_kill(relay_mod, args, out),
+                "watchdog_kill": lambda: verify_mod._run_gate_watchdog_kill(relay_mod, args, out),
+            }
+            self.assertEqual(set(fns), set(specs))
+            return {gid: run_gate(specs[gid], fn) for gid, fn in fns.items()}
+
+    def test_gates_pass_and_report_frame_times_while_every_adapter_is_active(self) -> None:
+        results = self._run_all_gates()
+        self.assertEqual({g: r["passed"] for g, r in results.items()}, dict.fromkeys(results, True), results)
+        soak = results["handle_soak"]
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], 4)
+        entry = results["benchmark"]["metrics"]["resolutions"]["640x360"]
+        self.assertEqual(
+            {run: (entry[run]["frames"], entry[run]["ends_at"]) for run in entry["frame_timings"]},
+            {"gpu": (6, "presented"), "cpu": (3, "presented"), "gpu_composited": (6, "composited")},
+        )
+        for gate in (soak, results["benchmark"]):
+            self.assertRegex(gate["summary"], r"max=[\d.]+ ms, frames>100ms=\d+")
+
+    def test_every_gate_fails_when_the_zero_copy_adapter_is_sealed(self) -> None:
+        for gid, gate in self._run_all_gates(seal_at_frame=4).items():
+            with self.subTest(gate=gid):
+                self.assertFalse(gate["passed"], gate)
+                self.assertIn("moon=SEALED_FALLBACK", gate["summary"])
+        # Past the 50-frame warmup, the soak still reports the frame times it measured.
+        soak = self._run_all_gates(seal_at_frame=52)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertEqual(soak["metrics"]["frame_timing"]["frames"], 4)
+
+    def test_kill_gate_requires_the_survivor_to_stay_active_after_the_kill(self) -> None:
+        kill = self._run_all_gates()["watchdog_kill"]
+        self.assertEqual(kill["metrics"]["survivor_states"], {"sun": "ACTIVE"})
+        # First post-kill frame plus a sustained run with the dead peer sealed.
+        self.assertGreaterEqual(self.stub.frames_after_kill, 60)
+        # 5 frames run before the kill: seal the survivor with the first frame after it, and later.
+        for frame in (6, 30):
+            with self.subTest(sealed_at_frame=frame):
+                kill = self._run_all_gates(seal_at_frame=frame, seal_side=0)["watchdog_kill"]
+                self.assertFalse(kill["passed"], kill)
+                self.assertEqual(kill["metrics"]["peer_state"], "SEALED_FALLBACK")
+                self.assertIn("survivors=sun=SEALED_FALLBACK", kill["summary"])
+
+    def test_every_session_keeps_the_other_adapter_on_cpu_when_its_interop_is_built(self) -> None:
+        from types import SimpleNamespace
+        from relay.session.handshake import apply_gpu_args
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        passed_adapters: list[Any] = []
+        real_init = StubVerifySession.__init__
+
+        def _spy(self_: Any, *args: Any, **kwargs: Any) -> None:
+            passed_adapters.append(kwargs.get("adapters"))
+            real_init(self_, *args, **kwargs)
+
+        with mock.patch.object(StubVerifySession, "__init__", _spy):
+            self._run_all_gates()
+        # Eight gates; parity also has a CPU reference, and the benchmark three runs.
+        self.assertEqual(len(passed_adapters), 11)
+        for adapters in passed_adapters:
+            self.assertEqual(adapters, [{"id": "sun"}, {"id": "moon"}])
+
+        # The shipped manifest, launched on Windows with the interop library present.
+        shipped = self.cli.ADAPTERS
+        before = json.dumps(shipped)
+        copies = verify_mod._step2a_adapters(SimpleNamespace(ADAPTERS=shipped))
+        self.assertEqual(json.dumps(shipped), before, "the global manifest was mutated")
+        with tempfile.TemporaryDirectory() as tmp:
+            for cfg in shipped:
+                for rel in cfg.get("gpu_requires_file", {}).values():
+                    (Path(tmp) / rel).parent.mkdir(parents=True)
+                    (Path(tmp) / rel).touch()
+
+            def _launch(cfg: dict[str, Any]) -> list[str]:
+                return apply_gpu_args(
+                    cfg["command"],
+                    cfg,
+                    requested_transport="auto",
+                    platform_name="windows",
+                    root_dir=Path(tmp),
+                )
+
+            self.assertIn("d3d12", _launch(shipped[0]))
+            for cfg, original in zip(copies, shipped, strict=True):
+                self.assertEqual(_launch(cfg), original["command"])
+
+    def test_every_gate_fails_if_the_other_adapter_negotiates_gpu(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        with mock.patch.object(verify_mod, "_step2a_adapters", lambda relay_mod: relay_mod.ADAPTERS):
+            for gid, gate in self._run_all_gates().items():
+                with self.subTest(gate=gid):
+                    self.assertFalse(gate["passed"], gate)
+                    self.assertIn("Expected 'sun' on cpu_rgb8_tcp, got 'gpu_win32_nt'", gate["summary"])
+
+    def test_session_crash_keeps_the_frame_times_measured_so_far(self) -> None:
+        results = self._run_all_gates(raise_at_frame=53)  # third measured frame
+        for gid in ("handle_soak", "benchmark"):
+            with self.subTest(gate=gid):
+                self.assertFalse(results[gid]["passed"])
+                self.assertIn("crashed mid-session", results[gid]["summary"])
+                timing = results[gid]["metrics"]["frame_timing"]
+                self.assertEqual(timing["frames"], 2)
+                self.assertEqual({f["frame_id"] for f in timing["slowest_frames"]}, {51, 52})
+
+    def test_markdown_report_names_the_slowest_frames(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        # Also for gates that ended early, which is when the report matters most.
+        for raise_at_frame, frames in ((None, {"soak": 4, "benchmark": 6}), (53, {"soak": 2, "benchmark": 2})):
+            tables = 5 if raise_at_frame is None else 3
+            gates = list(self._run_all_gates(raise_at_frame=raise_at_frame).values())
+            text = verify_mod._render_markdown_report(
+                {
+                    "provenance": "[SW: stub]", "passed": False, "resolution": "640x360", "gates": gates,
+                    "git": {"commit": "abc123", "dirty": True},
+                }
+            )
+            self.assertIn("- **Commit:** `abc123 (uncommitted changes in tracked files)`", text)
+            self.assertEqual(text.count("### Slowest frames: "), tables, text)
+            for word, count in frames.items():
+                self.assertRegex(text, rf"### Slowest frames: .*{word}.*\n\n{count} frames, ")
+            self.assertRegex(text, r"\| 51 \| [\d.]+ \| sun \| 0\.0 / 0\.0 \| - \| sun=0\.0 \|(?: 0\.0 \|){5} 0\.0 / 0\.\d \| [\d.]+ \|")
+
+    def test_soak_fails_on_the_archived_exited_process_handle_counts(self) -> None:
+        # Commit 79fc03a archived moon's handles as "137 -> 0" and passed.
+        reads = grows_by(-30.0, start=137.0)
+        soak = self._run_all_gates(
+            handle_count=lambda pid: max(0, int(reads())) if pid == 3200 else 627
+        )["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("INVALID: moon process had exited (pid 3200)", soak["summary"])
+
+    def test_soak_fails_on_a_leak_in_any_adapter_and_on_unmeasured_vram(self) -> None:
+        for name, pid in (("sun", 3100), ("moon", 3200)):
+            read = grows_by(20.0)
+            soak = self._run_all_gates(private_mb=lambda p: read() if p == pid else 200.0)["handle_soak"]
+            self.assertFalse(soak["passed"], soak)
+            self.assertIn(f"{name} private memory grew by 80.0 MB", soak["summary"])
+        soak = self._run_all_gates(vram_mb=lambda p: None if p == 3200 else 50.0)["handle_soak"]
+        self.assertFalse(soak["passed"], soak)
+        self.assertIn("moon VRAM not measured", soak["summary"])
+
+    def test_soak_confirms_a_handle_step_in_a_second_block(self) -> None:
+        for later, passed in ((140, True), (160, False)):
+            read = follows([120, 120, 140, 140, 140, 140, later, later, later])
+            soak = self._run_all_gates(
+                handle_count=lambda p: read() if p == os.getpid() and self.stub.terminated_pids == [] else 120
+            )["handle_soak"]
+            self.assertEqual(soak["passed"], passed, soak)
+            self.assertEqual(soak["metrics"]["frames"], 8)
+            self.assertIn("host: one step of +20 handles between frames 1 and 2", soak["summary"])
+
+    def test_runner_restores_the_console_after_ctrl_c(self) -> None:
+        from tools import verify_phase2_step2a_win32 as verify_mod
+
+        assert_runner_guards_the_console(self, verify_mod, [])
+
+    def test_kill_gate_times_the_recovery_up_to_the_sealed_frame(self) -> None:
+        kill = self._run_all_gates(frames_before_death=3)["watchdog_kill"]
+        self.assertTrue(kill["passed"], kill)
+        self.assertEqual(kill["metrics"]["frames_until_sealed"], 4)
+        self.assertEqual(kill["metrics"]["killed_pids"], [3200])
+
+    def test_phase1_multiple_is_only_reported_at_the_baseline_resolution(self) -> None:
+        self.assertIn("vs Phase 1 38.707 ms", self._run_all_gates()["benchmark"]["summary"])
+        bench = self._run_all_gates(size=(1280, 720))["benchmark"]
+        self.assertTrue(bench["passed"], bench)
+        self.assertIsNone(bench["metrics"]["speedup_vs_phase1"])
+        self.assertIn("not comparable at 1280x720", bench["summary"])
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and os.environ.get("DISPLAY"), "needs Linux with an X display"
+)
+class MoonMemoryTests(unittest.TestCase):
+    """The real moon.py must not leak: it drives rendering itself, so no engine loop cleans up after it.
+
+    Without the clean-up these 600 frames grow it by about 70 MB (skipped frames: 2.7 MB), with it by 0.
+    """
+
+    SETTLE_FRAMES = 100
+    FRAMES = 600
+    MAX_GROWTH_MB = 1.5
+
+    def _run_moon(self, argv: list[str], extra_env: dict[str, str], serve: Any) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(30.0)
+            port = str(listener.getsockname()[1])
+            env = {k: v for k, v in os.environ.items() if not k.startswith("RELAY_")}
+            env |= {"LP_NUM_THREADS": "1", "RELAY_HOST": "127.0.0.1", "RELAY_PORT": port, **extra_env}
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "moon.py"), port, *argv, "--width", "96", "--height", "54"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                conn, _ = listener.accept()
+                with conn:
+                    request_frame = serve(conn)
+                    self._assert_bounded(proc.pid, request_frame)
+            finally:
+                proc.kill()
+                proc.wait()
+
+    def _assert_bounded(self, pid: int, request_frame: Any) -> None:
+        from tools._process_metrics import process_private_bytes
+
+        used: list[int] = []
+        frame_id = 0
+        for frames in (self.SETTLE_FRAMES, self.FRAMES):
+            for frame_id in range(frame_id + 1, frame_id + 1 + frames):
+                t = frame_id / 60.0
+                # Alternate both sides of the doorway, as a session shows both.
+                view = Player(z=4.3, yaw=0.6 * math.sin(2.0 * t)).view(frame_id % 2)
+                request_frame(frame_id, t, view)
+            used.append(process_private_bytes(pid))
+        growth_mb = (used[1] - used[0]) / 2**20
+        self.assertLess(growth_mb, self.MAX_GROWTH_MB, f"moon.py grew by {growth_mb:.1f} MB in {self.FRAMES} frames")
+
+    def _check_v02(self, **request: Any) -> None:
+        from relay.session.supervision import SocketBuffer
+        from relay.transport.framing import FrameChannel
+        from tools.relay_conformance import _request_frame
+
+        def _serve(conn: socket.socket) -> Any:
+            conn.setblocking(False)
+            channel = FrameChannel(SocketBuffer(conn))
+            hello, _ = channel.recv_frame(timeout_s=10.0)
+            self.assertEqual(hello["type"], "hello")
+            channel.send_frame(
+                {"type": "hello_ack", "accepted": True, "selected_transport": "cpu_rgb8_tcp"}
+            )
+            return lambda frame_id, t, view: _request_frame(
+                channel, frame_id, sim_time_s=t, **view, **request
+            )
+
+        self._run_moon([], {"RELAY_AUTH_TOKEN": "t"}, _serve)
+
+    def test_rendered_frames_do_not_leak(self) -> None:
+        self._check_v02()
+
+    def test_skipped_frames_do_not_leak(self) -> None:
+        self._check_v02(skip_render=True)
+
+    def test_v01_frames_do_not_leak(self) -> None:
+        def _serve(conn: socket.socket) -> Any:
+            stream = conn.makefile("rwb")
+            self.assertEqual(stream.readline(), b"moon token\n")
+
+            def _request(frame_id: int, t: float, view: dict[str, Any]) -> None:
+                stream.write((json.dumps({"id": frame_id, "t": t, **view}) + "\n").encode())
+                stream.flush()
+                size = int(stream.readline().split()[2])
+                self.assertEqual(len(stream.read(size)), size)
+
+            return _request
+
+        self._run_moon(["token"], {}, _serve)
+
+
 class ToolsAndComplianceTests(unittest.TestCase):
     def test_verify_phase2_step2a_help_and_dry_run(self) -> None:
         help_res = subprocess.run(
@@ -1056,7 +1394,10 @@ class ToolsAndComplianceTests(unittest.TestCase):
         gate_ids = [g["id"] for g in payload["plan"]["gates"]]
         self.assertEqual(
             gate_ids,
-            ["parity", "barcode", "handle_soak", "watchdog_kill", "benchmark"],
+            [
+                "parity", "barcode", "handle_soak", "watchdog_kill", "present", "present_barcode",
+                "present_kill", "benchmark",
+            ],
         )
 
     def test_verify_runner_gates_use_supervisor_child_pid(self) -> None:
@@ -1068,7 +1409,10 @@ class ToolsAndComplianceTests(unittest.TestCase):
         terminated_pids: list[int] = []
 
         class _StubSession:
-            def __init__(self, **_kwargs: Any) -> None:
+            readbacks = 0
+
+            def __init__(self, presenter: Any = None, **_kwargs: Any) -> None:
+                self.presenter = presenter
                 self.adapters = [{"id": "world_0"}, {"id": "moon"}]
                 self.negotiated = {
                     0: {"selected_transport": "cpu_rgb8_tcp"},
@@ -1078,6 +1422,7 @@ class ToolsAndComplianceTests(unittest.TestCase):
                     children=[SimpleNamespace(pid=1111), SimpleNamespace(pid=2222)]
                 )
                 self.peer_states = {0: "ACTIVE", 1: "ACTIVE"}
+                self.barcode_stats = {"checked_frames": 0, "tearing_frames": 0, "stale_frames": 0}
                 self.frames = 0
                 self.closed = False
                 created.append(self)
@@ -1087,13 +1432,19 @@ class ToolsAndComplianceTests(unittest.TestCase):
 
             def frame(self, _p: Any, _t: float) -> None:
                 self.frames += 1
+                self.barcode_stats["checked_frames"] += 1
                 if terminated_pids:
                     self.peer_states[1] = "SEALED_FALLBACK"
+
+            def present(self, _labels: Any) -> None:
+                self.presenter.frames += 1
 
             def close(self) -> None:
                 self.closed = True
 
-        stub_relay = SimpleNamespace(Session=_StubSession, Player=Player)
+        stub_relay = SimpleNamespace(
+            Session=_StubSession, Player=Player, ADAPTERS=[], open_presenter=StubPresenter.open
+        )
         args = SimpleNamespace(
             width=32,
             height=18,
@@ -1106,21 +1457,18 @@ class ToolsAndComplianceTests(unittest.TestCase):
             handle_queries.append(int(pid))
             return 100
 
-        def _fake_term(pid: int) -> None:
-            terminated_pids.append(int(pid))
-
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
-            with (
-                mock.patch.object(verify_mod, "_get_process_handle_count", side_effect=_fake_handles),
-                mock.patch.object(verify_mod, "_terminate_process_win32", side_effect=_fake_term),
+            with fake_process_metrics(
+                verify_mod, handle_count=_fake_handles, terminated_pids=terminated_pids
             ):
                 soak_res = verify_mod._run_gate_handle_soak(stub_relay, args, out_dir)
                 kill_res = verify_mod._run_gate_watchdog_kill(stub_relay, args, out_dir)
 
         self.assertTrue(soak_res["passed"], soak_res)
         self.assertTrue(kill_res["passed"], kill_res)
-        self.assertIn(2222, handle_queries)
+        # Every adapter is measured, not only the one under test.
+        self.assertLessEqual({1111, 2222}, set(handle_queries))
         self.assertEqual(terminated_pids, [2222])
         self.assertTrue(all(s.closed for s in created))
 

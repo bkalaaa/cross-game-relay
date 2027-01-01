@@ -15,6 +15,8 @@ from relay import BENCH_COLUMNS
 
 VALID_RENDERER_KINDS = {"hardware", "software", "mixed"}
 REQUIRED_SEGMENTS = ("hidden", "partial", "fullscreen")
+# Added after the first reports were written; older files stay valid without it.
+OPTIONAL_COLUMNS = {"release_wait_ms"}
 TIMING_COLUMNS = tuple(c for c in BENCH_COLUMNS if c.endswith("_ms"))
 _RES_RE = re.compile(r"^[1-9]\d*x[1-9]\d*$")
 
@@ -60,7 +62,7 @@ def validate_csv(csv_path: Path) -> tuple[list[str], dict[str, Any]]:
             if not fieldnames:
                 return ["CSV file is empty or missing header row"], info
 
-            missing = [col for col in BENCH_COLUMNS if col not in fieldnames]
+            missing = [col for col in BENCH_COLUMNS if col not in fieldnames and col not in OPTIONAL_COLUMNS]
             if missing:
                 violations.append(f"Missing required column(s): {', '.join(missing)}")
             if len(fieldnames) != len(set(fieldnames)):
@@ -179,6 +181,8 @@ def validate_csv(csv_path: Path) -> tuple[list[str], dict[str, Any]]:
                             fullscreen_fracs.append(aperture_frac)
 
                 for col in TIMING_COLUMNS:
+                    if col not in fieldnames:
+                        continue
                     try:
                         _parse_nonneg_finite_float(row.get(col))
                     except ValueError as exc:

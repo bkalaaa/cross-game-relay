@@ -25,8 +25,15 @@ Deviating from `ROADMAP.md` or `docs/SYSTEM_DESIGN*.md` is **allowed** when real
 ## 4. Mandatory End-of-Task Check
 Before completing any task that modifies code, adapters, configuration, or CI workflows, you **MUST** activate and execute the **`roadmap-sync`** skill (`.agents/skills/roadmap-sync/SKILL.md`) and include its **Roadmap & Design Sync** summary in your final response.
 
-## 5. Mandatory Neon Implementer + Neon Reviewer Workflow
+## 5. Mandatory Opus 5.6 Implementer + Opus 5.6 Reviewer Workflow
 Whenever implementing code changes in this repository:
-1. Delegate implementation to a **fresh Neon (`Model: "pro"`) subagent**.
-2. After implementation completes, invoke a **separate Neon (`Model: "pro"`) reviewer subagent** to audit the full diff against `docs/SYSTEM_DESIGN_AGENTS.md` and `ROADMAP.md`.
+1. Delegate implementation to a **fresh Opus 5.6 (`model: "opus"`) subagent**.
+2. After implementation completes, invoke a **separate Opus 5.6 (`model: "opus"`) reviewer subagent** to audit the full diff against `docs/SYSTEM_DESIGN_AGENTS.md` and `ROADMAP.md`.
 3. Resolve any blocking review findings and obtain reviewer approval before pushing.
+
+## 6. Commit Messages
+Every commit message MUST end with this trailer, and MUST NOT contain a `Claude-Session` line:
+
+```text
+Co-Authored-By: Brij <155278668+bkalaaa@users.noreply.github.com>
+```

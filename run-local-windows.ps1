@@ -17,6 +17,11 @@
   Sets up the environment (if needed) and launches the interactive playable Relay window.
 
 .EXAMPLE
+  .\run-local-windows.ps1 -Play -Transport gpu
+  Plays with shared GPU textures, the GPU compositor and direct GPU present (needs -BuildGdext once).
+  -Present cpu selects the CPU display path instead; -Present gpu fails rather than falling back to it.
+
+.EXAMPLE
   .\run-local-windows.ps1 -GodotPath "C:\Tools\Godot.exe"
   Uses an existing local Godot 4 executable instead of downloading Godot 4.8-stable.
 
@@ -25,13 +30,13 @@
   Runs benchmark (uncapped by default; pass -Capped for 60 FPS cap) with the GPU shader compositor into artifacts\phase2 (or -OutDir), validates bench_frames.csv, and writes summary.md.
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyPhase2
-  Runs the 5-gate Phase 2 Step 2A RTX 3060 Ti verification runner (tools\verify_phase2_step2a_win32.py).
+  Runs the 8-gate Phase 2 Step 2A RTX 3060 Ti verification runner (tools\verify_phase2_step2a_win32.py).
 .EXAMPLE
   .\run-local-windows.ps1 -BuildGdext
   Builds the Godot 4.8 D3D12 GDExtension DLL into sun\bin\relay_godot_interop.dll via MSVC.
 .EXAMPLE
   .\run-local-windows.ps1 -VerifyPhase2B
-  Runs the 5-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
+  Runs the 9-gate Phase 2 Step 2B dual-GPU RTX 3060 Ti verification runner (tools\verify_phase2_step2b_win32.py).
 #>
 param(
     [string]$GodotPath = "",
@@ -43,6 +48,10 @@ param(
     [string]$Resolutions = "640x360,1280x720,1920x1080",
     [ValidateSet("auto", "gpu", "cpu")]
     [string]$Compositor = "cpu",
+    [ValidateSet("auto", "gpu", "cpu")]
+    [string]$Transport = "cpu",
+    [ValidateSet("auto", "gpu", "cpu")]
+    [string]$Present = "auto",
     [string]$OutDir = "",
     [int]$Width = 640,
     [int]$Height = 360,
@@ -106,13 +115,21 @@ if (-not $SkipSetup) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+# Shared GPU textures need protocol v0.2 and the GPU compositor.
+$PathArgs = @()
+if ($Transport -ne "cpu") {
+    if (-not $PSBoundParameters.ContainsKey("Compositor")) { $Compositor = "gpu" }
+    $PathArgs += @("--protocol", "v0.2")
+}
+$PathArgs += @("--transport", $Transport, "--compositor", $Compositor, "--present", $Present)
+
 # 5. Launch interactive playable mode, Phase 1/2 benchmark, OR full Windows test suite
 if ($Play) {
     $GodotVersion = if ($env:GODOT_VERSION) { $env:GODOT_VERSION } else { "4.8-stable" }
     $GodotExe = if ($env:GODOT) { $env:GODOT } else { Join-Path $RootDir ".tools\windows\Godot_v${GodotVersion}_win64.exe" }
     $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
-    Write-Host "[windows-local] Launching interactive Relay (Sol + Lune, compositor=$Compositor)..." -ForegroundColor Green
-    & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe --compositor $Compositor
+    Write-Host "[windows-local] Launching interactive Relay (Sol + Lune, transport=$Transport, compositor=$Compositor, present=$Present)..." -ForegroundColor Green
+    & $PythonExe (Join-Path $RootDir "relay.py") --godot $GodotExe @PathArgs
     exit $LASTEXITCODE
 }
 
@@ -132,16 +149,16 @@ if ($Bench) {
     $BenchArgs = @(
         (Join-Path $RootDir "relay.py"),
         "--godot", $GodotExe,
-        "--bench",
-        "--compositor", $Compositor
+        "--bench"
     )
+    $BenchArgs += $PathArgs
     if (-not $Capped) {
         $BenchArgs += "--uncapped"
     }
     $BenchArgs += @("--width", "$Width", "--height", "$Height", "--out-dir", $BenchOutDir)
 
     $UncappedFlag = -not $Capped
-    Write-Host "[windows-local] Running benchmark (${Width}x${Height}, uncapped=$UncappedFlag, compositor=$Compositor, out=$BenchOutDir)..." -ForegroundColor Green
+    Write-Host "[windows-local] Running benchmark (${Width}x${Height}, uncapped=$UncappedFlag, transport=$Transport, compositor=$Compositor, present=$Present, out=$BenchOutDir)..." -ForegroundColor Green
     & $PythonExe @BenchArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -142,14 +142,18 @@ bool is_valid_handle(HANDLE h) {
     return h != nullptr && h != INVALID_HANDLE_VALUE;
 }
 
+bool is_rgba8_unorm_family(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+        fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+        fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
 bool is_copy_compatible_format(DXGI_FORMAT src_fmt, DXGI_FORMAT dst_fmt) {
-    if (src_fmt == dst_fmt) {
-        return true;
-    }
-    // Allow UNORM <-> UNORM_SRGB copies within the identical 32-bit RGBA8 layout family.
-    const bool src_rgba8 = (src_fmt == DXGI_FORMAT_R8G8B8A8_UNORM || src_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    const bool dst_rgba8 = (dst_fmt == DXGI_FORMAT_R8G8B8A8_UNORM || dst_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    return src_rgba8 && dst_rgba8;
+    // CopyTextureRegion copies raw bytes between members of one typeless group. Godot's D3D12
+    // driver creates every RGBA8 render target as R8G8B8A8_TYPELESS; the bytes in it are already
+    // sRGB-encoded, so the R8G8B8A8_UNORM ring contract is unchanged. Other formats (including
+    // the SNORM/UINT/SINT members of this group) would be reinterpreted and are rejected.
+    return is_rgba8_unorm_family(src_fmt) && is_rgba8_unorm_family(dst_fmt);
 }
 
 void make_string(OpaqueString &out, const char *utf8) {
@@ -239,6 +243,20 @@ bool resolve_src_state(D3D12_RESOURCE_STATES &out_state) {
     }
     out_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     return true;
+}
+
+// Enhanced-barrier layout equivalent to each state resolve_src_state() can return.
+D3D12_BARRIER_LAYOUT to_barrier_layout(D3D12_RESOURCE_STATES state) {
+    switch (state) {
+        case D3D12_RESOURCE_STATE_COMMON:
+            return D3D12_BARRIER_LAYOUT_COMMON;
+        case D3D12_RESOURCE_STATE_RENDER_TARGET:
+            return D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        case D3D12_RESOURCE_STATE_GENERIC_READ:
+            return D3D12_BARRIER_LAYOUT_GENERIC_READ;
+        default:
+            return D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+    }
 }
 
 bool read_packed_i64_variant(GDExtensionConstVariantPtr src, std::vector<int64_t> &out) {
@@ -424,6 +442,20 @@ public:
             last_error_ = format_hresult("CommandList::Close (init)", hr);
             cleanup_all();
             return false;
+        }
+
+        // Same query as Godot's D3D12 driver, which uses only enhanced barriers when it succeeds.
+        // A texture with an enhanced layout must not be referenced by a legacy ResourceBarrier, so
+        // the source copy has to follow the same barrier model.
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12 = {};
+        hr = device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12));
+        if (SUCCEEDED(hr) && options12.EnhancedBarriersSupported) {
+            hr = cmd_list_->QueryInterface(IID_PPV_ARGS(&cmd_list7_));
+            if (FAILED(hr) || cmd_list7_ == nullptr) {
+                last_error_ = format_hresult("QueryInterface(ID3D12GraphicsCommandList7)", hr);
+                cleanup_all();
+                return false;
+            }
         }
 
         hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&internal_fence_));
@@ -623,10 +655,23 @@ public:
             return false;
         }
         if (static_cast<UINT64>(width) > src_desc.Width ||
-            static_cast<UINT>(height) > src_desc.Height ||
+            static_cast<UINT64>(height) > src_desc.Height ||
             static_cast<UINT64>(width) > dst_desc.Width ||
-            static_cast<UINT>(height) > dst_desc.Height) {
-            last_error_ = "copy_texture_and_signal dimensions exceed source or destination texture";
+            static_cast<UINT64>(height) > dst_desc.Height) {
+            char buf[256] = {};
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "copy_texture_and_signal dimensions exceed source or destination texture: "
+                "requested=%lldx%lld src=%llux%u dst=%llux%u",
+                static_cast<long long>(width),
+                static_cast<long long>(height),
+                static_cast<unsigned long long>(src_desc.Width),
+                static_cast<unsigned int>(src_desc.Height),
+                static_cast<unsigned long long>(dst_desc.Width),
+                static_cast<unsigned int>(dst_desc.Height)
+            );
+            last_error_ = buf;
             return false;
         }
         if (!is_copy_compatible_format(src_desc.Format, dst_desc.Format)) {
@@ -666,24 +711,10 @@ public:
             return false;
         }
 
-        // Shared destination textures are allocated in D3D12_RESOURCE_STATE_COMMON with
-        // ALLOW_SIMULTANEOUS_ACCESS, so D3D12 promotes COMMON -> COPY_DEST implicitly and
-        // decays back to COMMON on ExecuteCommandLists completion. For src_res, emit matched
-        // transition barriers (default PIXEL_SHADER_RESOURCE, overridable via
-        // RELAY_GODOT_SRC_STATE=psr|rt|common|generic_read|none).
-        const bool need_src_barrier = (
-            use_src_barrier_ && src_state_ != D3D12_RESOURCE_STATE_COPY_SOURCE
-        );
-        if (need_src_barrier) {
-            D3D12_RESOURCE_BARRIER pre_barrier = {};
-            pre_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            pre_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            pre_barrier.Transition.pResource = src_res;
-            pre_barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            pre_barrier.Transition.StateBefore = src_state_;
-            pre_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            cmd_list_->ResourceBarrier(1, &pre_barrier);
-        }
+        // Slots are legacy-created in D3D12_RESOURCE_STATE_COMMON with ALLOW_SIMULTANEOUS_ACCESS.
+        // Their layout is immutable (COMMON), so either barrier model may copy into them without a
+        // barrier and they are back in COMMON when ExecuteCommandLists completes.
+        transition_source(src_res, true);
 
         D3D12_TEXTURE_COPY_LOCATION src_loc = {};
         src_loc.pResource = src_res;
@@ -705,16 +736,7 @@ public:
 
         cmd_list_->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &src_box);
 
-        if (need_src_barrier) {
-            D3D12_RESOURCE_BARRIER post_barrier = {};
-            post_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            post_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            post_barrier.Transition.pResource = src_res;
-            post_barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            post_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            post_barrier.Transition.StateAfter = src_state_;
-            cmd_list_->ResourceBarrier(1, &post_barrier);
-        }
+        transition_source(src_res, false);
 
         hr = cmd_list_->Close();
         if (FAILED(hr)) {
@@ -762,7 +784,61 @@ public:
         return last_error_;
     }
 
+    bool uses_enhanced_barriers() const {
+        return cmd_list7_ != nullptr;
+    }
+
+    // Test hook, not registered with Godot: legacy-created sources need the legacy path even on a
+    // device that supports enhanced barriers.
+    void use_legacy_barriers_for_test() {
+        if (cmd_list7_ != nullptr) {
+            cmd_list7_->Release();
+            cmd_list7_ = nullptr;
+        }
+    }
+
 private:
+    // Moves the source into the copy-source layout (to_copy) or back to where Godot left it.
+    // The state defaults to PIXEL_SHADER_RESOURCE / LAYOUT_SHADER_RESOURCE and is overridable via
+    // RELAY_GODOT_SRC_STATE=psr|rt|common|generic_read|none (none: no source barrier).
+    void transition_source(ID3D12Resource *src_res, bool to_copy) {
+        if (!use_src_barrier_) {
+            return;
+        }
+        if (cmd_list7_ != nullptr) {
+            // Godot renders and samples the source in other ExecuteCommandLists scopes, and each
+            // scope ends with a full finish and flush. This list only has to sync its own copy:
+            // the outer side is SYNC_NONE / ACCESS_NO_ACCESS. Only the layout carries over, and it
+            // must be restored because it is LayoutBefore of Godot's next barrier.
+            const D3D12_BARRIER_LAYOUT godot_layout = to_barrier_layout(src_state_);
+            D3D12_TEXTURE_BARRIER barrier = {};
+            barrier.SyncBefore = to_copy ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COPY;
+            barrier.SyncAfter = to_copy ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE;
+            barrier.AccessBefore = to_copy ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            barrier.AccessAfter = to_copy ? D3D12_BARRIER_ACCESS_COPY_SOURCE : D3D12_BARRIER_ACCESS_NO_ACCESS;
+            barrier.LayoutBefore = to_copy ? godot_layout : D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+            barrier.LayoutAfter = to_copy ? D3D12_BARRIER_LAYOUT_COPY_SOURCE : godot_layout;
+            barrier.pResource = src_res;
+            barrier.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+
+            D3D12_BARRIER_GROUP group = {};
+            group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+            group.NumBarriers = 1;
+            group.pTextureBarriers = &barrier;
+            cmd_list7_->Barrier(1, &group);
+            return;
+        }
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.Transition.pResource = src_res;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = to_copy ? src_state_ : D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.StateAfter = to_copy ? D3D12_RESOURCE_STATE_COPY_SOURCE : src_state_;
+        cmd_list_->ResourceBarrier(1, &barrier);
+    }
+
     bool wait_internal_fence(uint64_t target, DWORD timeout_ms) {
         if (target == 0 || internal_fence_ == nullptr || internal_fence_event_ == nullptr) {
             return true;
@@ -799,6 +875,10 @@ private:
 
     void cleanup_all() {
         close_ring();
+        if (cmd_list7_ != nullptr) {
+            cmd_list7_->Release();
+            cmd_list7_ = nullptr;
+        }
         if (cmd_list_ != nullptr) {
             cmd_list_->Release();
             cmd_list_ = nullptr;
@@ -837,6 +917,7 @@ private:
     ID3D12CommandAllocator *cmd_allocs_[kAllocCount] = {};
     uint64_t alloc_fence_[kAllocCount] = {};
     ID3D12GraphicsCommandList *cmd_list_ = nullptr;
+    ID3D12GraphicsCommandList7 *cmd_list7_ = nullptr; // Non-null selects the enhanced barrier model.
     ID3D12Fence *internal_fence_ = nullptr;
     HANDLE internal_fence_event_ = nullptr;
     uint64_t internal_fence_value_ = 0;

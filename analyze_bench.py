@@ -14,6 +14,7 @@ import numpy as np
 
 SEGMENTS = ("hidden", "partial", "fullscreen")
 STAGES = (
+    "release_wait_ms",
     "dispatch_ms",
     "sun_render_ms",
     "sun_readback_ms",
@@ -115,6 +116,8 @@ def _stage_table_md(rows: list[dict[str, Any]]) -> list[str]:
         "| :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for stage in STAGES:
+        if stage not in rows[0]:
+            continue
         s = _stats([r[stage] for r in rows])
         lines.append(
             f"| `{stage}` | {_fmt_ms(s['p50'])} | {_fmt_ms(s['p95'])} | "
@@ -160,7 +163,8 @@ def analyze_csv(csv_path: Path) -> str:
                 "notes": (raw.get("notes") or "").strip(),
             }
             for stage in STAGES:
-                parsed[stage] = float(raw[stage])
+                if stage in raw or stage != "release_wait_ms":  # older files lack it
+                    parsed[stage] = float(raw[stage])
             rows.append(parsed)
 
     if not rows:
