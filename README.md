@@ -6,7 +6,7 @@ A reusable portal runtime connecting separately running game engines. Walk up to
 
 - **Sol** (`sun/`) runs in **Godot 4**
 - **Lune** (`moon.py`) runs in **Panda3D**
-- **Relay Host** (`relay.py`) owns player locomotion, portal traversal, input, and CPU RGB compositing
+- **Relay Host** (`relay.py`) owns player locomotion, portal traversal, input, and compositing (on the GPU, with a CPU reference)
 
 ## Quick Start
 
@@ -48,11 +48,13 @@ bash environments/linux/run-tests.sh
 
 ### Display path
 
-`--present auto` (default) shows the picture straight from the GPU when the GPU compositor is used, and otherwise uses the CPU display path. `--present gpu` fails instead of falling back; `--present cpu` always uses the CPU path. With `--compositor auto`, Relay also switches to the CPU compositor and display path, with a message, if the GPU compositor fails in the window.
+When you play, Relay puts the picture together on the GPU and shows it straight from there. If that does not work on your computer, it uses the CPU instead and says why. You need no option for this (`--compositor auto` and `--present auto` are the defaults).
 
-```bash
-python relay.py --protocol v0.2 --transport auto --compositor gpu
-```
+- `--compositor cpu` always uses the CPU. That is the slower reference that the GPU picture is checked against. `--compositor gpu` fails instead of falling back to it.
+- `--present cpu` shows the picture through the CPU display path. `--present gpu` fails instead of falling back to it.
+- `--transport gpu` also shares the worlds' pictures on the GPU, and needs the GPU compositor.
+
+`--check`, `--bench` and `--barcode-sweep` still use the CPU compositor unless you give `--compositor` or `--transport gpu`, so their results stay comparable with earlier runs.
 
 ### Controls
 
@@ -95,6 +97,23 @@ python relay.py --config configs/pair_sol_lune.json
 `--config` runs the two worlds and the doorway of a portal graph file instead of `adapters.json`, so any two adapters can be paired without changing Relay. The doorway can have any place, height and turn inside the room that the player walks in. That room reaches from `-3` to `3 m` in `x` and from `0` to `11 m` in `z` unless the file sets `bounds` for the world. [`sdk/adapter_template/README.md`](sdk/adapter_template/README.md) explains the file and how to write an adapter. The first example joins two small test scenes, the second is the default pair. With `--check`, `--bench` or `--barcode-sweep`, add `--protocol v1.0`.
 
 A graph file names worlds by the `id` of their adapter: `sun` is Sol and `moon` is Lune, and a new game has the `id` from its `adapter.json`. Relay finds them in `adapters/<name>/` next to the graph file or in this repository, so a new game needs a folder there and no other change. If its command has a placeholder such as `{game}`, give the value with `--var game=PATH`. [`docs/protocol-v1.0.md`](docs/protocol-v1.0.md) describes everything that an adapter sends and receives.
+
+### A Unity world (optional, Windows)
+
+`adapters/unity/` is a third world, Vespera, made with Unity. It needs an installed Unity Editor. It passes its checks with Unity 6000.7 on an RTX 3060 Ti, with its pictures sent through the CPU and with shared GPU textures (`--transport gpu`) ([report](docs/phase4a-unity-report.md)):
+
+```powershell
+.\run-local-windows.bat -BuildUnity
+.\run-local-windows.bat -VerifyUnity
+```
+
+After that you can walk between it and Sol, or Lune with `pair_lune_vespera.json`:
+
+```powershell
+.venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json
+```
+
+[`adapters/unity/README.md`](adapters/unity/README.md) has the details.
 
 ### A doorway in a side wall (optional)
 

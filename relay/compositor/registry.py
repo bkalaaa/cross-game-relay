@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Union
 
 from relay.compositor.cpu_rgb import CpuRgbCompositor
@@ -75,7 +76,9 @@ def select_compositor(
         # compositor_mode == "auto"
         try:
             return GpuShaderCompositor(width=width, height=height)
-        except Exception:
+        except Exception as exc:
+            why = " ".join(str(exc).split())  # A shader error has many lines.
+            print(f"[relay] GPU compositor unavailable ({why}); using the CPU compositor instead", file=sys.stderr)
             return CpuRgbCompositor(width=width, height=height)
 
     if transport == GPU_WIN32_TRANSPORT and compositor_mode in ("gpu", "auto"):

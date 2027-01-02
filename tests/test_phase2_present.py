@@ -445,8 +445,11 @@ class PresentedSessionTests(unittest.TestCase):
             config.write_text(json.dumps(raw), encoding="utf-8")
             argv = ["relay.py", "--protocol", "v0.2", "--compositor", "gpu", "--present", "gpu", "--occlusion",
                     "--exit-clip", "--width", str(W), "--height", str(H), "--config", str(config), *extra]
+            with mock.patch.object(sys, "argv", argv):
+                return _run()
+
+        def _run() -> tuple[int, str]:
             with (
-                mock.patch.object(sys, "argv", argv),
                 mock.patch.object(self.cli, "play", _play),
                 contextlib.redirect_stderr(io.StringIO()) as err,
                 contextlib.redirect_stdout(io.StringIO()),
@@ -460,6 +463,11 @@ class PresentedSessionTests(unittest.TestCase):
         code, err = _main(0.5)
         self.assertEqual(code, 0, err)
         self.assertEqual(seen, [(4, 0, "RELAY    /    Studio + Annex", 0.5)])
+        # The same window opens without any option (ADR-030).
+        with mock.patch.object(sys, "argv", ["relay.py", "--config", str(config)]):
+            code, err = _run()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.pop(), seen[0])
         # A doorway outside the room is a usage error, and no window stays open.
         for extra in ((), ("--bench", "--smoke", "--out-dir", str(self.tmp / "bench"))):
             with self.subTest(extra=extra):
@@ -903,6 +911,7 @@ class PresentedSessionTests(unittest.TestCase):
         base = ["relay.py", "--protocol", "v0.2", "--width", str(W), "--height", str(H)]
         bench = ["--bench", "--smoke", "--out-dir", str(self.tmp / "bench")]
         for extra, fails in (
+            ([], None),  # Playing uses ``auto`` by itself (ADR-030).
             (["--compositor", "auto"], None),
             (["--compositor", "auto", *bench], None),
             (["--compositor", "gpu"], ProtocolError),

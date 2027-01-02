@@ -15,7 +15,7 @@ from typing import Any, Callable
 import numpy as np
 
 from relay.portal.transforms import CameraPose, DoorView, PortalFrame
-from tests.analytic_scene import edge_distance_ok, godot_world, panda_world
+from tests.analytic_scene import edge_distance_ok, godot_world, panda_world, vespera_world
 from tools.analytic_depth import (
     BACKDROP,
     EXIT_MARKER,
@@ -73,7 +73,7 @@ class SceneGeometry:
 
 
 def reference_scenes(session: Any) -> dict[str, SceneGeometry]:
-    """The geometry of Sol and Lune around the doorway of ``session``."""
+    """The geometry of Sol, Lune and Vespera around the doorway of ``session``, for those that are in it."""
     size = (0.95, 1.2, 0.95)
     scenes = {
         "sun": SceneGeometry(
@@ -84,17 +84,30 @@ def reference_scenes(session: Any) -> dict[str, SceneGeometry]:
             panda_world(),
             [*(Box((x, 1.15, 6 + abs(x)), size) for x in (-1.8, 0, 1.8)), Box((0, 3, 15), (7, 7, 6.5))],
         ),
+        "vespera": SceneGeometry(
+            vespera_world(),
+            [
+                *(Box((x, 1.15, z), (0.6, 1.1, 0.6)) for x, z in ((0, 6.5), (-1.8, 8.3), (1.8, 8.3))),
+                Box((0, 3.3, 17), (4.2, 4.2, 4.2)),
+            ],
+        ),
     }
+    scenes = {world: scene for world, scene in scenes.items() if world in session.world_ids}
     if "clear_doorway" in session.scene_variant.split("+"):
         scenes = {w: SceneGeometry(_cleared(s.boxes, doorway_in(session, w)), s.moving) for w, s in scenes.items()}
     return scenes
 
 
 def _cleared(boxes: list[Box], door: PortalFrame) -> list[Box]:
-    """What the scene variant ``clear_doorway`` leaves. The first box is the ground."""
+    """What the scene variant ``clear_doorway`` leaves. The first box is the ground.
+
+    Ground that ends at z = 0 goes on beyond it, as far again. Vespera's reaches behind the doorway anyway.
+    """
     ground = boxes[0]
-    (x, y, _), (width, height, depth) = ground.center, ground.size
-    return [Box((x, y, 0), (width, height, 2 * depth))] + [
+    (x, y, z), (width, height, depth) = ground.center, ground.size
+    if z >= depth / 2:
+        ground = Box((x, y, 0), (width, height, 2 * depth))
+    return [ground] + [
         box for box in boxes[1:] if door.to_local(*box.center)[2] >= -0.01
     ]
 

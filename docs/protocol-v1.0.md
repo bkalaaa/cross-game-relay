@@ -4,7 +4,7 @@ Everything an adapter needs to know to put its game or engine behind a Relay doo
 
 **MUST**, **MUST NOT**, **SHOULD** and **MAY** have their usual meaning (RFC 2119).
 
-**Status: release candidate.** Two reference worlds, the template and a left-handed test adapter speak it. A test fails if a schema changes without a new version number (section 2). It counts as final only once a third real engine has run with it, because that may still show a gap. Until then a correction can need a new version sooner than usual.
+**Status: final.** Two reference worlds, the template and a left-handed test adapter speak it. So does a third real engine, Unity, on Windows, with its pictures sent through the CPU and with the GPU messages (section 9); it needed no change to the protocol. A test fails if a schema changes without a new version number (section 2). What an adapter can rely on in 1.0 does not change any more: corrections that keep right adapters right come with a patch version, optional additions with a minor version, and only a major version can break an adapter that is right.
 
 Contents: [1 Overview](#1-overview) · [2 Versions](#2-versions) · [3 Start](#3-start-of-the-adapter) · [4 Framing](#4-framing) · [5 Handshake](#5-handshake) · [6 Coordinates](#6-coordinates-and-camera) · [7 Frames](#7-frames) · [8 Pictures](#8-pictures) · [9 GPU](#9-shared-textures-on-the-gpu) · [10 Other messages](#10-other-messages-errors-and-timeouts) · [11 Manifest and graph](#11-manifest-and-portal-graph) · [12 Checks](#12-check-your-adapter) · [13 Notes for some engines](#13-notes-for-left-handed-d3d-engines-with-their-own-main-loop) · [14 Not in 1.0](#14-not-in-10)
 
@@ -155,10 +155,10 @@ MUST be the first message, complete within 5 s of the connection. The host serve
 | `oblique_clip` | `matrix`, `clip_plane`, `shader_discard` | `[]` | how you can clip (section 8). The host treats all alike. |
 | `origin` | `top_left`, `bottom_left` | `top_left` | which row of the picture comes first |
 | `colorspace` | `srgb_encoded_unorm` | the same | 8 bits per channel, encoded for display. Nothing else is accepted. |
-| `control_mode` | `host_locomotion`, `native_handoff` | `host_locomotion` | use `host_locomotion`; the other is reserved |
+| `control_mode` | `host_locomotion`, `native_handoff` | `host_locomotion` | use `host_locomotion`. The other is reserved: a host of 1.0 only repeats it in `selected_features`, and that confirms nothing. A later version that hands over control offers and confirms it with a new capability. |
 | `platforms` | `windows`, `linux` | all | where the adapter runs |
 | `native_control_handoff` | boolean | `false` | reserved. MUST be true exactly if `control_mode` is `native_handoff`. |
-| `rigid_body_transfer`, `audio_stream`, `multi_portal` | boolean | `false` | reserved |
+| `rigid_body_transfer`, `audio_stream`, `multi_portal` | boolean | `false` | reserved: leave it out or send `false` |
 | `max_resolution` | `[width, height]` | none | informative |
 
 ### `hello_ack` (host to adapter)
@@ -234,7 +234,7 @@ Convert to your engine's axes like this:
 | **Unity** | `+Y` | `+Z`, left-handed | `(x, y, -z)` | `(-qx, -qy, qz, qw)` | `Euler(-deg(pitch), deg(yaw), 0)` |
 | **Unreal** | `+Z` | `+X`, left-handed, cm | `(-z·100, x·100, y·100)` | `(qz, -qx, -qy, qw)` | `Rotator(pitch, yaw, 0)` in degrees |
 
-`vel` converts like a position. `ang_vel` converts like the first three parts of the quaternion, without the 100 for centimetres. [`basis.py`](../sdk/adapter_template/basis.py) has all of this as code, for other axes too. The rows for Godot and Panda3D are proven by running worlds; those for Unity and Unreal are derived and tested as mathematics only, the Unity row also in a test adapter that renders with it.
+`vel` converts like a position. `ang_vel` converts like the first three parts of the quaternion, without the 100 for centimetres. [`basis.py`](../sdk/adapter_template/basis.py) has all of this as code, for other axes too. The rows for Godot and Panda3D are proven by running worlds. So are the position and quaternion of the Unity row, in `adapters/unity/`; its Euler angles, and the whole row for Unreal, are derived and tested as mathematics only.
 
 A doorway is a rectangle with its origin in the middle of its sill. With yaw 0 it faces `+Z`, which is the side where the player stands. **You do not need to know where it is**: everything you need for a frame is in the request.
 
@@ -548,11 +548,11 @@ It starts your adapter several times and checks the manifest, both ways of endin
 
 The repository's CI runs `tools/check_adapters.py`, which does this for every adapter in `adapters/` on the systems in its `platforms`. The optional manifest field `conformance` adjusts it: `checks` names the checks that must run (`["all"]` for all, optional features included, except `shared_depth`, which must be named), `platforms` leaves out a system whose CI cannot run the adapter, `requires_file` names a file per platform without which the adapter counts as not built, and `requires_program` a program that must be on the `PATH`. There `PARTIAL` is a failure, so a world without the test scenes names the checks it can pass.
 
-On Windows it checks shared depth, and with it the GPU transport, if you offer `depth_shared`. Otherwise it cannot test the GPU transport beyond a failed import. Nor can it test a connection that the host refuses for real reasons. Play a session with another world for that.
+On Windows it checks shared depth, and with it the GPU transport, if you offer `depth_shared`. For this check it starts your adapter with its `gpu_args`. Otherwise it cannot test the GPU transport beyond a failed import. Nor can it test a connection that the host refuses for real reasons. Play a session with another world for that.
 
 ## 13. Notes for left-handed D3D engines with their own main loop
 
-Unity is the next engine planned. Nothing here has been tried with it yet; these are the places where such an engine needs care.
+These are the places where such an engine needs care. [`adapters/unity/`](../adapters/unity/README.md) follows them and runs in Unity, with its pictures sent through the CPU and with shared textures.
 
 - **Threads.** The socket, the simulation and the rendering usually live in three threads. Receive in one, hand the request to the main thread, and send the answer only after the render thread has submitted its work (section 9). One lock around every send.
 - **One frame per request.** The engine's main loop runs on its own. Block it until a request is there, or switch automatic rendering off and draw the camera yourself. V-sync and frame-rate limits must be off.

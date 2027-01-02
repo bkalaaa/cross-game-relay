@@ -1,0 +1,13 @@
+{
+  "worlds": [
+    {"world_id": "moon"},
+    {"world_id": "vespera"}
+  ],
+  "links": [
+    {
+      "link_id": "lune_vespera",
+      "portal_a": {"world_id": "moon", "portal_id": "moon_door", "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0},
+      "portal_b": {"world_id": "vespera", "portal_id": "vespera_door", "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
+    }
+  ]
+}

@@ -21,7 +21,7 @@
     "frame_id": {
       "type": "integer",
       "minimum": 1,
-      "description": "Rises by one per request. The reply carries the same number."
+      "description": "Higher than in every request before. The reply carries the same number."
     },
     "sim_time_s": {
       "type": "number",

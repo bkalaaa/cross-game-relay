@@ -22,6 +22,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 import numpy as np
+import pygame as pg
 
 from relay.compositor.gpu_compositor import is_available as gpu_is_available
 from relay.graph import load_portal_graph
@@ -322,7 +323,7 @@ class MockPairOcclusionTests(_SilhouetteMixin):
 
 
 class CommandLineDefaultTests(unittest.TestCase):
-    """What relay.py does without --protocol or --occlusion, in every mode (ADR-026)."""
+    """What relay.py does without --protocol, --occlusion (ADR-026) or --compositor (ADR-030), in every mode."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -400,6 +401,70 @@ class CommandLineDefaultTests(unittest.TestCase):
             for args in (("--barcode-sweep",), ("--check", *pair)):
                 with self.subTest(args=args):
                     self.assertEqual(self._main(*args, Session=session)[0], 2)
+
+    def test_compositor_in_every_mode(self) -> None:
+        class Created(Exception):
+            pass
+
+        def session(**kwargs: Any) -> Any:
+            raise Created(kwargs["compositor"], kwargs["transport"])
+
+        pair = ("--config", str(_ROOT / "tests" / "pair_template_mock.json"))
+        v2 = ("--protocol", "v0.2")
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = ("--bench", "--smoke", "--out-dir", tmp)
+            for args, want in (
+                # Playing.
+                ((), ("auto", "cpu")),
+                (pair, ("auto", "cpu")),
+                (("--protocol", "v0.1"), ("auto", "cpu")),
+                (("--present", "cpu"), ("auto", "cpu")),
+                (("--transport", "auto"), ("auto", "auto")),
+                (("--transport", "gpu"), ("gpu", "gpu")),
+                # Scripted runs stay comparable with earlier ones.
+                (("--check",), ("cpu", "cpu")),
+                (bench, ("cpu", "cpu")),
+                (("--barcode-sweep", *v2), ("cpu", "cpu")),
+                (("--check", "--transport", "auto"), ("cpu", "auto")),
+                (("--check", "--transport", "gpu"), ("gpu", "gpu")),
+                ((*bench, "--transport", "gpu"), ("gpu", "gpu")),
+                (("--barcode-sweep", *v2, "--transport", "gpu"), ("gpu", "gpu")),
+            ):
+                # An explicit --compositor always wins.
+                for extra, compositor in (((), want[0]), *((("--compositor", c), c) for c in ("cpu", "gpu", "auto"))):
+                    with self.subTest(args=args, extra=extra):
+                        with self.assertRaises(Created) as made:
+                            self._main(*args, *extra, Session=session)
+                        self.assertEqual(made.exception.args, (compositor, want[1]))
+        # Possible now without --compositor, so only the missing OpenGL of this display ends it.
+        code, err = self._main("--present", "gpu", Session=session)
+        self.assertEqual(code, 1)
+        self.assertIn("no OpenGL 3.3 window", err)
+
+    def test_playing_without_opengl_uses_the_cpu_compositor_and_says_why(self) -> None:
+        seen: list[Any] = []
+
+        def play(session: Any, dump_frame: Any) -> None:
+            real_play(session, 2)
+            picture = pg.surfarray.array3d(pg.display.get_surface())
+            seen.append((type(session.compositor).__name__, session.presenter, picture.std() > 10.0))
+
+        real_play = self.cli.play
+        no_gl = mock.patch("moderngl.create_standalone_context", side_effect=RuntimeError("no GL: test"))
+        no_module = mock.patch.dict(sys.modules, {"moderngl": None})
+        for broken, why in ((no_gl, "no GL: test"), (no_module, "import of moderngl halted")):
+            for args, said in (((), 1), (("--present", "cpu"), 1), (("--compositor", "cpu"), 0)):
+                with self.subTest(why=why, args=args), tempfile.TemporaryDirectory() as tmp, broken:
+                    adapters = mock_pair(Path(tmp))
+                    code, err = self._main(
+                        "--width", "160", "--height", "90", *args, play=play,
+                        Session=lambda _real=self.cli.Session, **kw: _real(**{**kw, "adapters": adapters}),
+                    )
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(seen.pop(), ("CpuRgbCompositor", None, True))
+                    lines = [line for line in err.splitlines() if "using the CPU compositor instead" in line]
+                    self.assertEqual(len(lines), said, err)
+                    self.assertTrue(all(why in line for line in lines), err)
 
     def test_playing_says_where_occlusion_is_on(self) -> None:
         no_depth = {'"depth_plane": True': '"depth_plane": False'}
