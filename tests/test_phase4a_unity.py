@@ -32,7 +32,7 @@ from tests import test_phase3_shared_depth as doubles
 from tests.diff_frames import compare_arrays
 from tests.test_phase3_occlusion import _find_godot
 from tests.verifier_stubs import fake_process_metrics
-from tools._phase3_checks import check_shared_depth, picture
+from tools._phase3_checks import check_shared_depth, check_walk, picture
 from tools.analytic_depth import PILLAR_VARIANT
 from tools import _verify_common as common, verify_phase2_step2b_win32 as verify_phase2, verify_unity_win32 as verify
 from tools.check_adapters import find_adapters
@@ -71,6 +71,15 @@ def build_headless(folder: Path) -> Path:
     if build.returncode:
         raise RuntimeError(f"dotnet build failed:\n{build.stdout}{build.stderr}")
     return dll
+
+
+def _short_walk() -> contextlib.AbstractContextManager[Any]:
+    """The walk gate with fewer pixels and frames; software renderers are slow.
+
+    Not for the picture gates: with fewer pixels, rounding decides whether the gap of a few millimetres between the
+    ground of Sol or Lune and the doorway's wall shows the sky, and the analytic picture may round the other way.
+    """
+    return mock.patch.multiple(verify, SIZE=(320, 180), check_walk=functools.partial(check_walk, every=8))
 
 
 def _source(name: str) -> str:
@@ -167,9 +176,8 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual([world["world_id"] for world in graph["worlds"]], [other, "vespera"])
 
 
-@unittest.skipUnless(_DOTNET, "the .NET SDK is not installed")
-class HeadlessTests(unittest.TestCase):
-    """The adapter's own C# with a software renderer instead of Unity."""
+class _Headless(unittest.TestCase):
+    """Builds the adapter's own C# with a software renderer instead of Unity."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -189,6 +197,9 @@ class HeadlessTests(unittest.TestCase):
         cls.manifest = place / "adapter.json"
         cls.manifest.write_text(json.dumps(manifest), encoding="utf-8")
 
+
+@unittest.skipUnless(_DOTNET, "the .NET SDK is not installed")
+class HeadlessTests(_Headless):
     def test_parts(self) -> None:
         run = subprocess.run(
             [_DOTNET, str(self.dll), "--unit"], capture_output=True, text=True, timeout=60
@@ -210,6 +221,82 @@ class HeadlessTests(unittest.TestCase):
         for pair in verify.PAIRS:
             with self.subTest(pair):  # It raises if occlusion or exit clipping was not used.
                 self.assertIn("persistent scores [3, 3]", runner.round_trip(pair)["summary"])
+
+
+@unittest.skipUnless(_DOTNET, "the .NET SDK is not installed")
+@unittest.skipIf(sys.platform == "win32", "needs a software GL renderer, which Windows runners lack")
+@unittest.skipUnless(_find_godot(), "Godot not found: set GODOT")
+class PictureGateTests(_Headless):
+    """The verifier's picture and walk gates on the CPU transport, as for a player without the plugin.
+
+    [SW]. The real Sol and Lune, and the adapter's own C# with a software renderer in Unity's place.
+    """
+
+    def _runner(self) -> Any:
+        args = argparse.Namespace(out_dir=self.folder / self._testMethodName, godot=_find_godot())
+        return verify.Runner(args, self.manifest, self.folder, verify.load_relay(), False)
+
+    def _pass(self, pair: str) -> None:
+        runner = self._runner()
+        pictures = runner.pictures(pair)
+        with _short_walk():
+            walk = runner.walk(pair)
+        self.assertEqual(pictures["problems"] + walk["problems"], [])
+        self.assertIn("CPU transport; occlusion: views=10", pictures["summary"])
+        self.assertEqual(walk["metrics"]["walk"]["crossings"], 4)
+        self.assertEqual(list(runner.out.rglob(f"{verify.WRONG_PICTURE}*")), [])
+
+    def test_with_sol(self) -> None:
+        self._pass("sol")
+
+    def test_with_lune(self) -> None:
+        self._pass("lune")
+
+    def test_doorway_in_a_side_wall(self) -> None:
+        graph = json.loads(self._runner().graph(verify.SIDE).read_text(encoding="utf-8"))
+        self.assertEqual([world["world_id"] for world in graph["worlds"]], ["vespera", "moon"])
+        self.assertAlmostEqual(graph["links"][0]["portal_a"]["yaw"], np.pi / 2)
+        self._pass(verify.SIDE)
+
+    def test_sol_with_lune(self) -> None:
+        runner = self._runner()
+        self.assertEqual(runner.graph(verify.SOL_LUNE), _ROOT / "configs" / "pair_sol_lune.json")
+        self.assertIn("CPU transport; PASS 78 paired frames, two crossings, persistent scores [3, 3]", runner.sol_lune()["summary"])
+        with (
+            mock.patch.object(verify, "ROUND_TRIP", [o for o in verify.ROUND_TRIP if o != "--exit-clip"]),
+            self.assertRaisesRegex(RuntimeError, "not used in moon"),
+        ):
+            runner.sol_lune()
+
+    def test_find_wrong_pictures(self) -> None:
+        turned = ["env", "RELAY_SCENE_DOORWAY=[0, 0, 0, 3.14159265]", _DOTNET, str(self.dll)]
+        cases = [
+            ("mirror", "pictures", "exit clipping: .*the sky's outline is off"),
+            ("turned doorway", "pictures", "occlusion: in 'vespera'.*outline is off"),
+            ("turned doorway", "pictures", "exit clipping: in 'moon'.*marker's outline is off"),
+            ("behind", "pictures", "exit clipping: in 'moon'.*backdrop's outline is off"),
+            ("late", "walk", "walk: .*was not the picture that its pose gives"),
+            ("behind", "walk", "seam: .*changes at the doorway"),
+        ]
+        results: dict[tuple[str, str], dict[str, Any]] = {}
+        for fault, gate, message in cases:
+            with self.subTest(fault, gate=gate, message=message):
+                if (fault, gate) not in results:
+                    manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+                    if fault == "turned doorway":
+                        manifest["command"]["linux"] = turned
+                    runner = self._runner()
+                    runner.manifest = self.manifest.with_name("faulty.json")
+                    runner.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+                    picture_fault = "" if fault == "turned doorway" else fault
+                    small = _short_walk() if gate == "walk" else contextlib.nullcontext()
+                    with small, mock.patch.dict(os.environ, {"RELAY_TEST_PICTURE_FAULT": picture_fault}):
+                        results[fault, gate] = getattr(runner, gate)("lune")
+                    self.assertTrue(list(runner.out.rglob(f"{verify.WRONG_PICTURE}*")) or "seam" in message)
+                result = results[fault, gate]
+                self.assertFalse(result["passed"])
+                self.assertTrue(any(re.search(message, problem) for problem in result["problems"]), result["problems"])
+                self.assertIn("FAILED ", result["summary"])
 
 
 @unittest.skipUnless(_DOTNET, "the .NET SDK is not installed")
@@ -296,38 +383,44 @@ class GpuPathTests(unittest.TestCase):
             self.assertIn("HRESULT 0x887A0005", run.err.getvalue())
             self.assertEqual(session.last_metrics["depth_transport"], "shared", "the other world goes on")
 
-    def test_the_gpu_gates_of_the_verifier(self) -> None:
+    @contextlib.contextmanager
+    def _gates(self, fault: str = "", picture_fault: str = "") -> Any:
+        """The verifier's gates with files in place of shared textures. Needs Godot and Vulkan for Sol."""
         relay = verify.load_relay()
         real_session = relay.Session
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
+            os.environ, {"RELAY_TEST_SHARED_DIR": folder, "RELAY_TEST_GPU_FAULT": fault, "RELAY_TEST_PICTURE_FAULT": ""}
+        ):
+            def session(**kwargs: Any) -> Any:
+                for world in kwargs["adapters"]:
+                    if world["id"] == "vespera":
+                        world["command"] = self.command
+                    elif world["id"] == "sun" and kwargs["transport"] == "cpu":  # Sol itself, as the gate starts it.
+                        world["command"] = [arg.replace("d3d12", "vulkan") for arg in world["command"]]
+                    else:
+                        world["command"] = doubles._command(world["id"], Path(folder))
+                if kwargs["transport"] == "gpu":
+                    os.environ["RELAY_TEST_PICTURE_FAULT"] = picture_fault  # Not in the pictures to compare with.
+                    kwargs.update(
+                        platform_name="windows", gpu_ring_factory=lambda *size: doubles.FileD3D12Ring(Path(folder), *size),
+                        host_gl_ring_factory=lambda: doubles.Win32GLSharedRing(
+                            doubles.FileGL(Path(folder)), close_fn=lambda _handle: None
+                        ),
+                    )
+                return real_session(**kwargs)
 
-        @contextlib.contextmanager
-        def runner(fault: str = "") -> Any:
-            with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
-                os.environ, {"RELAY_TEST_SHARED_DIR": folder, "RELAY_TEST_GPU_FAULT": fault}
-            ):
-                def session(**kwargs: Any) -> Any:
-                    for world in kwargs["adapters"]:
-                        world["command"] = self.command if world["id"] == "vespera" else doubles._command(world["id"], Path(folder))
-                    if kwargs["transport"] == "gpu":
-                        kwargs.update(
-                            platform_name="windows", gpu_ring_factory=lambda *size: doubles.FileD3D12Ring(Path(folder), *size),
-                            host_gl_ring_factory=lambda: doubles.Win32GLSharedRing(
-                                doubles.FileGL(Path(folder)), close_fn=lambda _handle: None
-                            ),
-                        )
-                    return real_session(**kwargs)
+            args = SimpleNamespace(out_dir=Path(folder) / "out", godot=_find_godot() or "", resolutions=["320x180"], soak_frames=20)
+            with mock.patch.object(relay, "Session", session):
+                yield verify.Runner(args, verify.MANIFEST, Path(folder), relay, True)
 
-                args = SimpleNamespace(out_dir=Path(folder) / "out", godot=_find_godot() or "", resolutions=["320x180"], soak_frames=20)
-                with mock.patch.object(relay, "Session", session):
-                    yield verify.Runner(args, verify.MANIFEST, Path(folder), relay, True)
-
-        with runner() as gates:
+    def test_the_gpu_gates_of_the_verifier(self) -> None:
+        with self._gates() as gates:
             self.assertRegex(gates.gpu_round_trip("lune")["summary"], r"PASS 78 paired frames.*'vespera': \{'shared': \d+\}")
             result = gates.parity()
             self.assertTrue(result["passed"], result)
         if _find_godot() and doubles._vulkan():
             fewer = functools.partial(check_shared_depth, frames=14)
-            with runner() as gates, mock.patch.object(verify, "check_shared_depth", fewer), doubles.PATIENT:
+            with self._gates() as gates, mock.patch.object(verify, "check_shared_depth", fewer), doubles.PATIENT:
                 result = gates.late_or_torn()
                 self.assertTrue(result["passed"], result)
                 self.assertIn("judged_frames=4", result["summary"])
@@ -338,8 +431,33 @@ class GpuPathTests(unittest.TestCase):
                 self.assertTrue(result["passed"], result)
                 self.assertIn("readbacks=0", result["summary"])
         for fault, reason in (("color", "refused for a test"), ("depth", "No shared depth plane in vespera"), ("copy", "0x887A0005")):
-            with self.subTest(fault), runner(fault) as gates, self.assertRaisesRegex(Exception, reason):
+            with self.subTest(fault), self._gates(fault) as gates, self.assertRaisesRegex(Exception, reason):
                 gates.gpu_round_trip("lune")
+
+    def test_picture_and_walk_gates_on_the_gpu_transport(self) -> None:
+        with self._gates() as gates:
+            result = gates.pictures("lune")
+            self.assertEqual(result["problems"], [])
+            self.assertIn("GPU transport; occlusion: views=10", result["summary"])
+            with _short_walk():
+                self.assertEqual(gates.walk(verify.SIDE)["problems"], [])
+
+    @unittest.skipUnless(_find_godot() and doubles._vulkan(), "needs Godot and lavapipe")
+    def test_gates_with_sol_on_the_gpu_transport(self) -> None:
+        with self._gates() as gates, doubles.PATIENT:
+            self.assertRegex(gates.sol_lune()["summary"], r"GPU transport; PASS 78 paired.*'sun': \{'shared': \d+\}, 'moon': \{'shared'")
+            for gate in (gates.parity, gates.pictures):
+                result = gate("sol")
+                self.assertTrue(result["passed"], result)
+            with (
+                mock.patch.object(verify, "_adapters_with_windows_gpu_args", lambda adapters: adapters),
+                self.assertRaisesRegex(RuntimeError, "not use the same renderer.*gl_compatibility.*forward_plus"),
+            ):
+                gates.parity("sol")
+        with self._gates(picture_fault="late") as gates, doubles.PATIENT:
+            result = gates.parity("sol")
+            self.assertFalse(result["passed"])
+            self.assertIn("different in ", result["summary"])
 
 
 class VerifierTests(unittest.TestCase):
@@ -444,7 +562,7 @@ class VerifierTests(unittest.TestCase):
 
                 return call
 
-            names = ("conformance", "round_trip", "frame_times", "gpu_round_trip", "parity", "late_or_torn", "soak")
+            names = ("conformance", "round_trip", "frame_times", "gpu_round_trip", "parity", "late_or_torn", "soak", "sol_lune", "pictures", "walk")
             shown = io.StringIO()
             with (
                 tempfile.TemporaryDirectory() as folder,
@@ -464,7 +582,8 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(last, "^OVERALL: CPU ONLY, the GPU path was not checked")
         self.assertIn("**Overall: CPU ONLY", report)
-        self.assertEqual(report.count("| NOT RUN |"), 6)
+        self.assertEqual(report.count("| NOT RUN |"), 7)
+        self.assertEqual(report.count("| Walk with "), 3, "these gates need no plugin")
         code, last, report = run({"gpu_plugin": True})
         self.assertEqual((code, "NOT RUN" in report), (0, False))
         self.assertRegex(last, "^OVERALL: PASS")

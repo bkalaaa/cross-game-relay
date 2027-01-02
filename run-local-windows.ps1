@@ -59,6 +59,7 @@
   .\run-local-windows.ps1 -VerifyUnity
   Checks the built Vespera: conformance, round trips with Sol and Lune, and frame times (tools\verify_unity_win32.py),
   then the GPU path, if the player has the plugin. That part needs Sol's extension (-BuildGdext) too.
+  Last come pictures of the doorway and walks through it in both directions, for both Unity pairs.
   The reports go to %TEMP%\relay-unity unless -OutDir is given.
 #>
 param(

@@ -16,7 +16,10 @@ namespace Relay
                 return Session.ExitFailed;
             }
             var world = new Vespera(options.SceneVariant, options.SceneDoorway);
-            using var session = new Session(options, new SoftwareRenderer(options.Width, options.Height), world, Console.Error.WriteLine);
+            string fault = Environment.GetEnvironmentVariable("RELAY_TEST_PICTURE_FAULT") ?? "";
+            IRenderer renderer = new SoftwareRenderer(options.Width, options.Height);
+            if (fault != "") renderer = new FaultyRenderer(renderer, world, fault);
+            using var session = new Session(options, renderer, world, Console.Error.WriteLine);
             while (session.Pump(250)) { }
             return session.ExitCode;
         }

@@ -250,14 +250,7 @@ class Runner:
         return _result(spec, problems, metrics)
 
     def _save(self, gate: str, wrong: dict[str, Any]) -> None:
-        import pygame as pg
-
-        folder = self.args.out_dir / gate
-        folder.mkdir(parents=True, exist_ok=True)
-        for name, rgb in wrong.items():
-            height, width, _ = rgb.shape
-            file = WRONG_PICTURE + "".join(c if c.isalnum() or c in "-+." else "_" for c in name) + ".png"
-            pg.image.save(pg.image.frombuffer(rgb.tobytes(), (width, height), "RGB"), str(folder / file))
+        save_wrong_pictures(self.args.out_dir / gate, wrong)
 
     def occlusion(self, spec: dict[str, Any], layout: str) -> dict[str, Any]:
         return self._pictures(spec, layout, check_occlusion)
@@ -402,6 +395,17 @@ class Runner:
             if spec["id"].endswith(f"_{layout}"):
                 return getattr(self, spec["id"][: -len(layout) - 1])(spec, layout)
         return getattr(self, spec["id"])(spec)
+
+
+def save_wrong_pictures(folder: Path, wrong: dict[str, Any]) -> None:
+    """Write the pictures that a check collected as PNG files."""
+    import pygame as pg
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, rgb in wrong.items():
+        height, width, _ = rgb.shape
+        file = WRONG_PICTURE + "".join(c if c.isalnum() or c in "-+." else "_" for c in name) + ".png"
+        pg.image.save(pg.image.frombuffer(rgb.tobytes(), (width, height), "RGB"), str(folder / file))
 
 
 def _require_shared_depth(session: Any, gate_name: str, session_args: dict[str, Any], *, used: bool = False) -> None:

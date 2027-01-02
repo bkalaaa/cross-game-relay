@@ -9,6 +9,10 @@ colour and depth in every frame. So do a comparison with the pictures of the CPU
 frames under a moving camera, and a soak of handles, memory and video memory. Sol needs its own extension for this
 (``-BuildGdext``). Without the plugin these gates do not run, and the result says so.
 
+Last come the round trip of Sol with Lune from its own file, and for each Unity pair the picture checks of
+``-VerifyPhase3`` and a walk through the doorway in both directions, also with Vespera's doorway in a side wall.
+They use the GPU transport if the player has the plugin, and else the CPU transport.
+
 Nothing in the reports identifies the computer's user.
 
 ``--rehearse MANIFEST`` runs the same steps on any system with another adapter in Vespera's place. That tests this
@@ -41,19 +45,31 @@ if str(REPO_ROOT) not in sys.path:
 
 from relay.console import allow_any_text
 from relay.session.handshake import join_variants
-from tools._phase3_checks import SIM_TIME_S, check_shared_depth, picture
+from tools._phase3_checks import (
+    PICTURE_VARIANTS, SIM_TIME_S, check_exit_clip, check_occlusion, check_seam, check_shared_depth, check_walk, picture,
+    reference_scenes,
+)
 from tools._verify_common import (
     git_label, git_state, open_window, parity_poses, percentile, present_step, quick_edit_off, require_peers_active,
     run_soak, soak_markdown,
 )
 from tools.analytic_depth import PILLAR_VARIANT
 from tools.relay_conformance import _print_table, asked_but_not_run, run_conformance
-from tools.verify_phase2_step2b_win32 import _default_gdext_dll
-from tools.verify_phase3_win32 import _require_shared_depth, player_at_doorway
+from tools.verify_phase2_step2b_win32 import _adapters_with_windows_gpu_args, _default_gdext_dll, _force_cpu_env
+from tools.verify_phase3_win32 import (
+    MAX_PROBLEMS_SHOWN, WRONG_PICTURE, _require_shared_depth, player_at_doorway, save_wrong_pictures,
+)
 
 PROJECT = REPO_ROOT / "adapters" / "unity"
 MANIFEST = PROJECT / "adapter.json"
 PAIRS = {"sol": ("sun", "Sol"), "lune": ("moon", "Lune")}
+SOL_LUNE, SIDE = "sol_lune", "side"
+GRAPHS = {
+    "sol": "pair_sol_vespera.json", "lune": "pair_lune_vespera.json", SOL_LUNE: "pair_sol_lune.json",
+    SIDE: "doorway_90.json",  # With Vespera in Sol's place.
+}
+# The pairs of the picture and walk gates.
+PICTURE_PAIRS = {"sol": "with Sol", "lune": "with Lune", SIDE: "with Lune, doorway in a side wall"}
 ROUND_TRIP = ["--protocol", "v1.0", "--occlusion", "--exit-clip"]
 SOFTWARE_RENDERERS = ("llvmpipe", "swiftshader", "basic render", "softpipe", "warp", "gdi generic")
 RUN_TIMEOUT_S = 600
@@ -122,6 +138,20 @@ def read_meta(out_dir: Path) -> dict[str, dict[str, Any]]:
     return found
 
 
+def outcome(problems: list[str], metrics: dict[str, dict[str, Any]], note: str) -> dict[str, Any]:
+    """The result of a gate that made several checks, with the first problems in its summary."""
+    shown = [f"FAILED {problem}" for problem in problems[:MAX_PROBLEMS_SHOWN]]
+    if len(problems) > len(shown):
+        shown.append(f"{len(problems) - len(shown)} more in report.json")
+    parts = [
+        f"{check}: " + ", ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in found.items())
+        for check, found in metrics.items()
+    ]
+    return {
+        "passed": not problems, "summary": "; ".join([*shown, note, *parts]), "metrics": metrics, "problems": problems,
+    }
+
+
 def frame_stats(path: Path, transport: str = "cpu") -> dict[str, Any]:
     """Percentiles in milliseconds over the measured rows of a bench_frames.csv made with the GPU compositor.
 
@@ -152,13 +182,17 @@ class Runner:
     def __init__(self, args: argparse.Namespace, manifest: Path, graphs: Path, relay: Any, gpu: bool) -> None:
         self.args, self.manifest, self.out = args, manifest, args.out_dir
         self.graphs, self.relay, self.gpu = graphs, relay, gpu
+        self.transport = "gpu" if gpu else "cpu"  # Of the gates that run with and without the plugin.
 
     def graph(self, pair: str) -> Path:
         """The pair's graph; a rehearsal needs a copy that names the other adapter."""
-        source = REPO_ROOT / "configs" / f"pair_{pair}_vespera.json"
-        if self.manifest == MANIFEST:
+        source = REPO_ROOT / "configs" / GRAPHS[pair]
+        if pair == SOL_LUNE or (pair != SIDE and self.manifest == MANIFEST):
             return source
-        graph = json.loads(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        graph = json.loads(text.replace('"sun"', '"vespera"') if pair == SIDE else text)
+        for world in graph["worlds"]:
+            world.pop("manifest_path", None)  # A copy lies elsewhere; the host finds its own worlds by name.
         next(w for w in graph["worlds"] if w["world_id"] == "vespera")["manifest_path"] = str(self.manifest)
         target = self.graphs / source.name
         target.write_text(json.dumps(graph), encoding="utf-8")
@@ -200,10 +234,11 @@ class Runner:
     def round_trip(self, pair: str) -> dict[str, Any]:
         lines = self.run_relay(pair, f"check_{pair}", "--check").splitlines()
         passed = next((line for line in lines if line.startswith("PASS")), "")
-        # Both must name Vespera, or the run passed without the feature.
+        # Both must name the second world, or the run passed without the feature.
         used = [line for line in lines if line.startswith(("Foreground occlusion", "Exit clipping"))]
-        if not passed or len(used) != 2 or not all("'vespera'" in line for line in used):
-            raise RuntimeError(f"occlusion or exit clipping was not used in vespera: {' / '.join(lines[-4:])}")
+        world = "moon" if pair == SOL_LUNE else "vespera"
+        if not passed or len(used) != 2 or not all(f"'{world}'" in line for line in used):
+            raise RuntimeError(f"occlusion or exit clipping was not used in {world}: {' / '.join(lines[-4:])}")
         return {"summary": "; ".join([passed, *used])}
 
     def frame_times(self, transport: str) -> dict[str, Any]:
@@ -233,17 +268,25 @@ class Runner:
     @contextlib.contextmanager
     def session(
         self, pair: str, folder: str, size: tuple[int, int] = SIZE, *, transport: str = "gpu", window: bool = False,
-        variant: str = "",
+        variant: str = "", gpu_args: bool = False,
     ) -> Iterator[Any]:
-        """A session with occlusion and exit clipping. On the GPU transport both worlds must share every frame."""
-        if pair == "sol" and sys.platform == "win32" and not _default_gdext_dll().is_file():
+        """A session with occlusion and exit clipping. On the GPU transport both worlds must share every frame.
+
+        ``gpu_args`` gives the worlds the arguments of their GPU path on the CPU transport too, as -VerifyPhase2 does.
+        """
+        needs_gdext = pair in ("sol", SOL_LUNE) and transport == "gpu"
+        if needs_gdext and sys.platform == "win32" and not _default_gdext_dll().is_file():
             raise RuntimeError(f"Sol cannot share textures. {BUILD_GDEXT}")
         graph = self.relay.load_pair(self.graph(pair))
         graph["scene_variant"] = join_variants(graph["scene_variant"], variant)
+        force_cpu = gpu_args and transport == "cpu"
+        if force_cpu:
+            graph["adapters"] = _adapters_with_windows_gpu_args(graph["adapters"])
         said = io.StringIO()
         try:
             with (
                 contextlib.redirect_stderr(said),
+                _force_cpu_env(force_cpu),
                 open_window(self.relay) if window else contextlib.nullcontext() as presenter,
             ):
                 session = self.relay.Session(
@@ -266,9 +309,11 @@ class Runner:
         except Exception as exc:
             # The reasons that the worlds gave are in the host's messages and in what Vespera wrote about its engine.
             notes = [line for line in said.getvalue().splitlines() if line.strip()][-4:]
-            vespera = read_meta(self.out / folder).get("vespera", {}).get("gpu_path", "unknown")
-            exc.args = (" / ".join([str(exc), *notes, f"GPU path of vespera: {vespera}"]),)
-            if pair == "sol":
+            if pair != SOL_LUNE:
+                vespera = read_meta(self.out / folder).get("vespera", {}).get("gpu_path", "unknown")
+                notes.append(f"GPU path of vespera: {vespera}")
+            exc.args = (" / ".join([str(exc), *notes]),)
+            if needs_gdext:
                 exc.args = (f"{exc}. If Sol did not share its textures: {BUILD_GDEXT}",)
             raise
         finally:
@@ -297,16 +342,20 @@ class Runner:
         passed = next(line for line in said.getvalue().splitlines() if line.startswith("PASS"))
         return {"summary": f"{passed}; frames with shared colour and depth {answers}"}
 
-    def parity(self) -> dict[str, Any]:
-        """The same views on both transports. Lune draws them with the same renderer on both, and so does Vespera."""
+    def parity(self, pair: str = "lune") -> dict[str, Any]:
+        """The same views on both transports. Lune draws them with the same renderer on both, and so does Vespera.
+
+        Sol would use another one on the CPU transport, so it gets the arguments of its GPU path there too.
+        """
         import pygame as pg
 
         from tests.diff_frames import compare_arrays
 
         shots: dict[str, dict[str, Any]] = {}
+        backends: dict[str, str] = {}
         for transport in ("cpu", "gpu"):
-            folder = f"parity_{transport}"
-            with self.session("lune", folder, transport=transport) as session:
+            folder = f"parity_{pair}_{transport}"
+            with self.session(pair, folder, transport=transport, gpu_args=pair == "sol") as session:
                 player = player_at_doorway(session)
                 poses = [*parity_poses(player), ("vespera_room", player(z=3.0, yaw=2.6, side=1))]
                 for _ in range(2):
@@ -316,6 +365,10 @@ class Runner:
                     shown = session.frame(pose, 1.0)
                     pg.image.save(shown, str(self.out / folder / f"{name}.png"))
                     shots[transport][name] = picture(shown)
+            if pair == "sol":
+                backends[transport] = read_meta(self.out / folder).get("sun", {}).get("rendering_method", "unknown")
+        if len(set(backends.values())) > 1 or "unknown" in backends.values():
+            raise RuntimeError(f"Sol did not use the same renderer on both transports: {backends}")
         diffs = {name: compare_arrays(want, shots["gpu"][name]) for name, want in shots["cpu"].items()}
         bad = [name for name, diff in diffs.items() if not diff["passed"]]
         return {
@@ -345,8 +398,36 @@ class Runner:
                 session, player_at_doorway(session), spec_id="gpu_soak", name="GPU soak", frames=self.args.soak_frames
             )
 
-    def gates(self) -> tuple[list[Gate], list[Gate]]:
-        """The gates of the CPU path, and those that need the plugin."""
+    def sol_lune(self) -> dict[str, Any]:
+        result = self.gpu_round_trip(SOL_LUNE) if self.gpu else self.round_trip(SOL_LUNE)
+        return {**result, "summary": f"{self.transport.upper()} transport; {result['summary']}"}
+
+    def _pictures(self, pair: str, folder: str, checks: dict[str, Callable[[Any, dict[str, Any]], Any]]) -> dict[str, Any]:
+        """Run checks that return (problems, metrics) in one session with both test variants."""
+        problems, metrics, wrong = [], {}, {}
+        with self.session(pair, folder, SIZE, transport=self.transport, variant=PICTURE_VARIANTS) as session:
+            for name, check in checks.items():
+                found, metrics[name] = check(session, wrong)
+                problems += [f"{name}: {problem}" for problem in found]
+        save_wrong_pictures(self.out / folder, wrong)
+        return outcome(problems, metrics, f"{self.transport.upper()} transport")
+
+    def pictures(self, pair: str) -> dict[str, Any]:
+        """Seen from both worlds: what hides the doorway, and what shows through it."""
+        return self._pictures(pair, f"pictures_{pair}", {
+            "occlusion": lambda session, wrong: check_occlusion(session, reference_scenes(session), wrong=wrong),
+            "exit clipping": lambda session, wrong: check_exit_clip(session, reference_scenes(session), wrong=wrong),
+        })
+
+    def walk(self, pair: str) -> dict[str, Any]:
+        """Through the doorway and back again, and no seam in it."""
+        return self._pictures(pair, f"walk_{pair}", {
+            "walk": lambda session, wrong: check_walk(session, wrong=wrong),
+            "seam": lambda session, _wrong: check_seam(session),
+        })
+
+    def gates(self) -> tuple[list[Gate], list[Gate], list[Gate]]:
+        """The gates of the CPU path, those that need the plugin, and those that use it if it is there."""
         cpu = [("Conformance, all checks", self.conformance)]
         gpu = []
         for pair, (_world, name) in PAIRS.items():
@@ -359,8 +440,15 @@ class Runner:
             ("GPU path: no late or torn frames, shared depth right", self.late_or_torn),
             (f"GPU path: {self.args.soak_frames} frames without leaks", self.soak),
             ("GPU path: Frame times with Sol", lambda: self.frame_times("gpu")),
+            ("GPU path: same pictures as the CPU path, with Sol", lambda: self.parity("sol")),
         ]
-        return cpu, gpu
+        either = [("Round trip of Sol with Lune, occlusion and exit clipping", self.sol_lune)]
+        for pair, name in PICTURE_PAIRS.items():
+            either += [
+                (f"Pictures {name}: occlusion and exit clipping", lambda pair=pair: self.pictures(pair)),
+                (f"Walk {name}: forwards, backwards and diagonally", lambda pair=pair: self.walk(pair)),
+            ]
+        return cpu, gpu, either
 
 
 def overall(report: dict[str, Any]) -> str:
@@ -387,7 +475,7 @@ def markdown(report: dict[str, Any]) -> str:
         f"- Colour space {unity.get('color_space', 'unknown')}, batch mode {unity.get('batch_mode', 'unknown')}, "
         f"threading {unity.get('graphics_jobs', 'unknown')}, readback {unity.get('readback', 'unknown')}",
         f"- GPU plugin: {'built in' if build.get('gpu_plugin') else 'not built in'}; GPU path {unity.get('gpu_path', 'unknown')}",
-        "- Transport: CPU (RGB8 and depth over TCP), except in the gates of the GPU path", "",
+        "- Transport: CPU (RGB8 and depth over TCP), except in the gates of the GPU path and where a gate names it", "",
         "| Gate | Result | Detail |", "| :--- | :--- | :--- |",
     ]
     for gate in report["gates"]:
@@ -453,7 +541,9 @@ def main(argv: list[str] | None = None) -> int:
     allow_any_text()
     args.out_dir = args.out_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    for old in args.out_dir.rglob("env_*.json"):  # So that no renderer of an earlier run is reported.
+    # So that nothing of an earlier run is taken for this one's. The pictures only in the folders of the gates.
+    wrong = [args.out_dir.glob(f"{gate}_*/{WRONG_PICTURE}*.png") for gate in ("pictures", "walk")]
+    for old in [path for found in (args.out_dir.rglob("env_*.json"), *wrong) for path in found]:
         old.unlink()
 
     report: dict[str, Any] = {
@@ -463,10 +553,11 @@ def main(argv: list[str] | None = None) -> int:
     has_plugin = bool(build.get("gpu_plugin"))
     with quick_edit_off(), tempfile.TemporaryDirectory() as graphs:
         runner = Runner(args, (args.rehearse or MANIFEST).resolve(), Path(graphs), load_relay(), has_plugin)
-        gates, gpu_gates = runner.gates()
+        gates, gpu_gates, either = runner.gates()
         skipped = [] if has_plugin else [name for name, _gate in gpu_gates]
         if has_plugin:
             gates += gpu_gates
+        gates += either
         try:
             for name, gate in gates:
                 start = time.perf_counter()
