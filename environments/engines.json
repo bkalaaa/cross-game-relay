@@ -50,7 +50,7 @@
       "platforms": ["windows"],
       "status": "active_local_only",
       "adapter_path": "adapters/unity",
-      "notes": "Third engine (LH Y-up) proving the universal adapter model. Built and checked locally with run-local-windows.bat -BuildUnity and -VerifyUnity; its CPU path passes on [HW: RTX 3060 Ti] (docs/phase4a-unity-report.md), its GPU path is built but not run on hardware. CI has no Unity: it skips the player and runs the adapter's C# under plain .NET (tests/test_phase4a_unity.py)."
+      "notes": "Third engine (LH Y-up) proving the universal adapter model. Built and checked locally with run-local-windows.bat -BuildUnity and -VerifyUnity; its CPU and GPU paths pass on [HW: RTX 3060 Ti] (docs/phase4a-unity-report.md). CI has no Unity: it skips the player and runs the adapter's C# under plain .NET (tests/test_phase4a_unity.py)."
     },
     {
       "id": "windows_dxgi_d3d12",

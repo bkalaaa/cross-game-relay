@@ -2,7 +2,7 @@
 
 A Unity world behind Relay's protocol v1.0: dusk over dark monoliths, a machine of turning rings and three shards to collect. The project holds only text; the scene, its meshes and materials are made by code.
 
-> **Status:** the CPU path is **verified on `[HW: RTX 3060 Ti]`** with Unity 6000.7.1f1, Direct3D 11 and batch mode, at commit `fdffaa0`: 16 conformance checks (all but `shared_depth`, which needs a GPU path) and round trips with Sol and Lune, with occlusion and exit clipping ([report](../../docs/phase4a-unity-report.md)). The GPU path is **built, but not run on hardware**, and never in Unity. Not tried: Linux, `-force-d3d12`, other versions of Unity, the small window instead of batch mode, and playing by hand. CI runs the parts that need no engine under plain .NET with a software renderer in Unity's place.
+> **Status:** the CPU path and the GPU path are **verified on `[HW: RTX 3060 Ti]`** with Unity 6000.7.1f1, Direct3D 11 and batch mode, at commit `bbfc33e`: all 17 conformance checks and round trips with Sol and Lune, with occlusion and exit clipping ([report](../../docs/phase4a-unity-report.md)). Not tried: Linux, `-force-d3d12`, other versions of Unity, the small window instead of batch mode, and playing by hand. CI runs the parts that need no engine under plain .NET with a software renderer in Unity's place.
 
 ## Build and check (Windows)
 
@@ -26,7 +26,7 @@ To play:
 .venv\Scripts\python.exe relay.py --godot .tools\windows\Godot_v4.8-stable_win64.exe --config configs\pair_sol_vespera.json
 ```
 
-or with `pair_lune_vespera.json`. Add `--transport gpu` for shared textures (**not tried on hardware yet**; Sol needs `-BuildGdext`). Relay puts the picture together on the GPU. If it says that it uses the CPU compositor instead, expect about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
+or with `pair_lune_vespera.json`. Add `--transport gpu` for shared textures (Sol needs `-BuildGdext`): with Sol a frame at `1920x1080` then takes `3.74` instead of `47.86 ms` (benchmark without VSync) `[HW: RTX 3060 Ti]`. Relay puts the picture together on the GPU. If it says that it uses the CPU compositor instead, expect about 24 frames per second (41 ms per frame, measured at `640x360` `[HW: RTX 3060 Ti]`).
 
 You can also open this folder in the Editor and press Play: without a host, a slowly turning camera shows the scene.
 
@@ -60,7 +60,7 @@ The player runs with `-batchmode`: no window, but a graphics device. **`-nograph
 
 Written for 6000.7. Nothing in it is known to be missing in 2022.3 or 6000.0, but nobody has tried. `-BuildUnity` accepts 2022.3 and newer.
 
-## The GPU path (built, not run on hardware)
+## The GPU path
 
 With `--transport gpu` Vespera writes its colour and its depth in metres into textures that the host shares, and reads nothing back. The reasons for the choices are in ADR-029 of the [roadmap](../../ROADMAP.md).
 
@@ -77,6 +77,6 @@ Every reason is in the player's output, in a line that begins with `[relay] GPU 
 | :--- | :--- |
 | `Session.cs`: rings, releases, fence values, teardown, refusals, failing copies | With the real host and Lune, and files in place of shared textures (`tests/unity_headless/FileGpuPath.cs`) `[SW]` |
 | The plugin | `native/test_interop_warp.cpp` on WARP, in the Windows workflow: `native\build_plugin.ps1 -BuildDir <folder> -WarpTest` `[SW]` |
-| Both in Unity, on a graphics card | `-VerifyUnity`, **not run yet** |
+| Both in Unity, on a graphics card | `-VerifyUnity`, passed at `bbfc33e` `[HW: RTX 3060 Ti]` |
 
-Open questions for the first run: whether the driver lets Direct3D 11 open the textures with the flags that Relay uses, and what waiting for the render thread costs.
+Not known: what waiting for the render thread costs on its own, and how other graphics cards and drivers behave.

@@ -10,7 +10,7 @@ Relay separates its testing environments into **Windows** and **Linux** so cross
 | **Systematic Portal Verification** | `tests/test_portal_verification_unit.py` + `tests/verify_portals_live.py` | Active (unit + live `Xvfb`) | Active (unit) | Uploads `linux-portal-verification` (`portal_verification_sheet.png` + `verification_report.json`) |
 | **Godot 4.8** | `Sol` (`sun/`) | Active (`Xvfb` + Mesa `llvmpipe`) | Active (Windows binary) | Runs on both OSes |
 | **Panda3D 1.10** | `Lune` (`moon.py`) | Active (offscreen GL) | Active (offscreen GL) | Runs on both OSes |
-| **Unity 6000.7** | `Vespera` (`adapters/unity/`) | Its C# without Unity | Its C# without Unity | CPU path verified locally on Windows `[HW: RTX 3060 Ti]`, [report](../docs/phase4a-unity-report.md); GPU path built, not run on hardware. CI never runs the player |
+| **Unity 6000.7** | `Vespera` (`adapters/unity/`) | Its C# without Unity | Its C# without Unity | CPU and GPU path verified locally on Windows `[HW: RTX 3060 Ti]`, [report](../docs/phase4a-unity-report.md). CI never runs the player |
 | **Every adapter with a manifest** | `tools/check_adapters.py` | Active (template, mock, Node.js test adapter, `Sol`, `Lune`) | Active (template, mock, Node.js test adapter) | Found by manifest; the reference worlds are left out on Windows CI, which has no OpenGL |
 | **Win32 / DXGI / D3D12** | `tests/windows/` | Excluded (Windows-only) | Active (`windows-only-engines`) | Runs only on Windows |
 | **Moddable PC Game / Windows-Only Engines** | Phase 5 (`adapters/windows_game/`) | Excluded (Windows-only) | Ready (`windows-only-engines`) | Runs only on Windows |

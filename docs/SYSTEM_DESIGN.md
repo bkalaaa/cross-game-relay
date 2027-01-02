@@ -46,7 +46,7 @@ flowchart LR
         direction TB
         GODOT["Godot 4 Adapter — Sol (Forward+ SubViewport + GDExtension | gl_compat CPU)"]
         PANDA["Panda3D 1.10 Adapter — Lune (pandagl + GL_EXT_memory_object / WGL_NV_DX_interop2)"]
-        UNITY["Unity Adapter — Vespera (adapters/unity/, RFloat CPU + D3D11.4 Plugin, not run on HW, LH->RH)"]
+        UNITY["Unity Adapter — Vespera (adapters/unity/, RFloat CPU + D3D11.4 Plugin, LH->RH)"]
         WINGAME["Windows-Only Moddable PC Game — Phase 5 (adapters/{name}/, Hook + Native OS Input Suppression)"]
     end
 
@@ -68,7 +68,7 @@ flowchart LR
 
     GODOT ==>|"1x VRAM Blit + Signal"| RING
     PANDA ==>|"1x VRAM Blit + Signal"| RING
-    UNITY ==>|"1x VRAM Copy + Signal (built, not run on HW)"| RING
+    UNITY ==>|"1x VRAM Copy + Signal"| RING
     WINGAME ==>|"1x VRAM Blit + Signal"| RING
 
     GODOT -.->|"CPU Fallback"| INLINE
@@ -165,7 +165,7 @@ stateDiagram-v2
 - **Non-stalling release:** `slot_release` is sent right after compositor command submission; the producer waits GPU-side on `F_read` (or `read_done[N]`), avoiding CPU stalls on the host.
 - **Producer copy contract (ADR-016):** Source and slot share one DXGI typeless family (Godot D3D12 targets are `R8G8B8A8_TYPELESS`) and the exact session resolution. Sol renders into a `SubViewport` independent of the OS window; the root viewport samples it in each rendered frame so it ends in the `SHADER_RESOURCE` layout (enhanced barriers) or the `PIXEL_SHADER_RESOURCE` state (legacy). The producer copy uses the same barrier model as Godot.
 - **Frame watchdog (ADR-017):** `frame_timeout_ms` (`2,000 ms`) is one budget for a peer's reply and fence. After it ends, the host reads the socket and samples the fence once more, so a peer that delivered is never sealed because the host was late. Dead producers are detected by EOF or process exit, not by the timeout.
-- **Housekeeping (ADR-018):** The host drives every frame, so an adapter runs its engine's own between-frames clean-up once per request, skipped frames included. The soak gate checks memory, VRAM and handles of every process. If only the handle limit is exceeded, a second block of frames tells one settled step from a leak. Its memory limit suits the current adapters and must be revisited for engines with a garbage-collected heap.
+- **Housekeeping (ADR-018):** The host drives every frame, so an adapter runs its engine's own between-frames clean-up once per request, skipped frames included. The soak gate checks memory, VRAM and handles of every process. If only the handle limit is exceeded, a second block of frames tells one settled step from a leak. Its memory limit suits the current adapters and must be revisited for engines with a garbage-collected heap (done for Unity: it stays, ADR-029).
 - **Render on request (ADR-022):** An adapter draws one engine frame per rendered request and none in between, so no world takes GPU time that nobody asked for. Sol switches Godot's render loop on for each request.
 - **Sealed peers:** A quarantined peer's exit is expected and never ends the session. GPU hardware gates are valid only while both peers stay `ACTIVE`.
 
@@ -389,7 +389,7 @@ sun/, moon.py, adapters.json      # Backward-compatible v0.1 reference worlds
 | `analyze_bench.py`, `validate_bench.py` | P1, P2 | Deterministic `--bench` (`hidden`/`partial`/`fullscreen`, `--uncapped`), CSV schema validation, p50/p95/p99 analysis | `bench_frames.csv`, `env_*.json`, mandatory `renderer_kind` tag |
 | `compositor/` + `relay/compositor/` (`cpu_rgb.py`, `gpu_compositor.py`, `present.py`, `barcode_probe.py`, `registry.py`) | P2, P3, P4B | CPU RGB8 oracle, OpenGL GPU compositor, direct GPU present through an OpenGL window (ADR-021), trait-based compositor selection, GPU compositor by default when playing (ADR-030) | Presented picture equals the surface output, 0 readbacks, same-backend pixel diff (`MAE <= 1.5/255`, `SSIM >= 0.995`), barcode 0 tearing/stale, 10k-frame soak |
 | `relay/portal/` (`transforms.py`, `geometry.py`, `theme.py`, `depth.py`, `oblique.py`) | P2 (`geometry`) / P3 | Camera pose and motion (one yaw/pitch → quaternion conversion, ADR-024), unified `PortalProjector`, rigid `SE(3)` `T_AtoB`, corrected Lengyel oblique clip, frustum-corner guard, planar `-z` depth linearization | Round-trip `< 1e-5`, backward crossing, 0 magenta leak, `<= 1 px` pillar occlusion |
-| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`), version rules (an adapter announces the minimum it needs and offers the rest as capabilities; the host confirms what it uses). `v1.0` is still a candidate: a third engine, Unity, has run with it over the CPU path, but not with its GPU messages *(ADR-025)* | Fuzz suite with fixed seeds, every live message against its schema, schema lock, `--protocol v0.1` shim |
+| `docs/protocol-v1.0.md`, `schemas/` | P2 (`v0.2`) → P4A (`v1.0`) | Length-prefixed JSON framing (`MAX_CONTROL_MSG=1 MiB`), `inline_planes[]` (`64 MiB`), `SharedSurfaceDesc`, capability traits, error codes (`1000–5999`), version rules (an adapter announces the minimum it needs and offers the rest as capabilities; the host confirms what it uses). `v1.0` is still a candidate: a third engine, Unity, has run with it over the CPU path and with its GPU messages *(ADR-025)* | Fuzz suite with fixed seeds, every live message against its schema, schema lock, `--protocol v0.1` shim |
 | `sdk/adapter_template/`, `tools/relay_conformance.py`, `tools/check_adapters.py` | P4A | Developer template + `adapter.json`, basis helpers, C interop header, automated conformance & RGB axis-marker validator (all checks described for adapter authors), adapter discovery for CI | Clean-dir conformance pass and round trip, zero-edit proof with an adapter made at test time, `adapter.json` trait match, LH-basis mock and a Node.js adapter in CI |
 | `configs/doorway_90.json`, `tools/_phase3_checks.py`, `tools/verify_phase3_win32.py` | P3 | Doorway in a side wall; picture and walk checks shared by the tests and the Phase 3 hardware runner | Outlines `<= 1 px`, 0 magenta, walks forwards, backwards and at `+35°` pitch at both doorways |
 | `sun/`, `moon.py` (`adapters.json`) & `adapters/<engine>/adapter.json` | P0 → P4B | Independent engine adapters (`Sol`, `Lune`, `Vespera`, future engines) supporting `--transport gpu` and `--transport cpu` | Pairwise matrix (`Sol↔Lune`, `Sol↔Vespera`, `Lune↔Vespera`) + Engine Capability Gap matrix |
