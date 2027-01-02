@@ -4,7 +4,7 @@ Everything an adapter needs to know to put its game or engine behind a Relay doo
 
 **MUST**, **MUST NOT**, **SHOULD** and **MAY** have their usual meaning (RFC 2119).
 
-**Status: release candidate.** Two reference worlds, the template and a left-handed test adapter speak it. So does a third real engine, Unity, on Windows, with its pictures sent through the CPU and with the GPU messages (section 9); it needed no change to the protocol. A test fails if a schema changes without a new version number (section 2). Until the protocol is declared final, a correction can need a new version sooner than usual.
+**Status: final.** Two reference worlds, the template and a left-handed test adapter speak it. So does a third real engine, Unity, on Windows, with its pictures sent through the CPU and with the GPU messages (section 9); it needed no change to the protocol. A test fails if a schema changes without a new version number (section 2). What an adapter can rely on in 1.0 does not change any more: corrections that keep right adapters right come with a patch version, optional additions with a minor version, and only a major version can break an adapter that is right.
 
 Contents: [1 Overview](#1-overview) · [2 Versions](#2-versions) · [3 Start](#3-start-of-the-adapter) · [4 Framing](#4-framing) · [5 Handshake](#5-handshake) · [6 Coordinates](#6-coordinates-and-camera) · [7 Frames](#7-frames) · [8 Pictures](#8-pictures) · [9 GPU](#9-shared-textures-on-the-gpu) · [10 Other messages](#10-other-messages-errors-and-timeouts) · [11 Manifest and graph](#11-manifest-and-portal-graph) · [12 Checks](#12-check-your-adapter) · [13 Notes for some engines](#13-notes-for-left-handed-d3d-engines-with-their-own-main-loop) · [14 Not in 1.0](#14-not-in-10)
 
@@ -155,10 +155,10 @@ MUST be the first message, complete within 5 s of the connection. The host serve
 | `oblique_clip` | `matrix`, `clip_plane`, `shader_discard` | `[]` | how you can clip (section 8). The host treats all alike. |
 | `origin` | `top_left`, `bottom_left` | `top_left` | which row of the picture comes first |
 | `colorspace` | `srgb_encoded_unorm` | the same | 8 bits per channel, encoded for display. Nothing else is accepted. |
-| `control_mode` | `host_locomotion`, `native_handoff` | `host_locomotion` | use `host_locomotion`; the other is reserved |
+| `control_mode` | `host_locomotion`, `native_handoff` | `host_locomotion` | use `host_locomotion`. The other is reserved: a host of 1.0 only repeats it in `selected_features`, and that confirms nothing. A later version that hands over control offers and confirms it with a new capability. |
 | `platforms` | `windows`, `linux` | all | where the adapter runs |
 | `native_control_handoff` | boolean | `false` | reserved. MUST be true exactly if `control_mode` is `native_handoff`. |
-| `rigid_body_transfer`, `audio_stream`, `multi_portal` | boolean | `false` | reserved |
+| `rigid_body_transfer`, `audio_stream`, `multi_portal` | boolean | `false` | reserved: leave it out or send `false` |
 | `max_resolution` | `[width, height]` | none | informative |
 
 ### `hello_ack` (host to adapter)

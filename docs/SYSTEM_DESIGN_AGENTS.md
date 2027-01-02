@@ -91,7 +91,7 @@ Given Relay Canonical position `p = (x, y, z)`, linear velocity `v = (vx, vy, vz
 | **`v0.1`** | Phase 0 | NDJSON (`\n`-delimited) + ASCII header `<id> <score> <byte_count>\n` + raw `RGB8` | `<port> <token>` in CLI `argv` | Legacy baseline; retained behind `--protocol v0.1` shim during P2 transition. |
 | **`v0.1+telemetry`** | Phase 1 | Opt-in via `"telemetry": true`; reply header accepts 3 tokens (legacy) or 7 tokens (`<id> <score> <bytes> <t_render_us> <t_readback_us> <t_convert_us> <t_ipc_send_us>\n`). Startup metadata written to `--out-dir/env_<id>.json`. | Same as `v0.1` | Phase 1 benchmark extension only. |
 | **`v0.2`** | Phase 2 | `uint32_le payload_len` + UTF-8 JSON body + optional `inline_planes[]` raw bytes | `RELAY_AUTH_TOKEN` env var (NEVER `argv`) | Active during Phases 2–3; adds `hello`/`hello_ack`, `surface_init`, `slot_release`. |
-| **`v1.0`** | Phase 4A | Same binary framing as `v0.2` (frozen) + formal JSON Schemas + semantic versioning (`MAJOR.MINOR.PATCH`) | `RELAY_AUTH_TOKEN` env var | **Candidate** *(ADR-025)*: a third engine, Unity, has run with it over the CPU path and with its GPU messages `[HW: RTX 3060 Ti]`. Only the user calls it final. Phase 5 adds `handoff_*` messages as `v1.1`. |
+| **`v1.0`** | Phase 4A | Same binary framing as `v0.2` (frozen) + formal JSON Schemas + semantic versioning (`MAJOR.MINOR.PATCH`) | `RELAY_AUTH_TOKEN` env var | **Final** *(ADR-025)*, by the user's decision, after a third engine, Unity, had run with it over the CPU path and with its GPU messages `[HW: RTX 3060 Ti]`. Agents MUST NOT change what an adapter for 1.0 relies on; optional additions need a minor version. Phase 5 adds `handoff_*` messages as `v1.1`. |
 
 **Authority:** [`docs/protocol-v1.0.md`](protocol-v1.0.md) is normative for adapters, and the JSON Schemas in `schemas/protocol-v1.0/` for the fields of every message, the manifest and the portal graph. This section holds the rules for agents who change the host. If they disagree, find out which is right and fix all of them.
 
@@ -169,7 +169,7 @@ Adapters declare **composable capability traits** — NOT hardcoded `engine_type
 }
 ```
 
-- **`control_mode`:** MUST be `"host_locomotion"` or `"native_handoff"` (Phase 5). Legacy boolean `native_control_handoff` is retained for compatibility and MUST equal `(control_mode == "native_handoff")`.
+- **`control_mode`:** MUST be `"host_locomotion"` or `"native_handoff"` (reserved; the 1.0 host repeats it without any handoff, so Phase 5 MUST offer and confirm handoff with a new capability). Legacy boolean `native_control_handoff` is retained for compatibility and MUST equal `(control_mode == "native_handoff")`.
 - **`depth_shared` *(ADR-027)*:** optional, default `false`. The adapter can write depth into a shared texture on `gpu_win32_nt`. The host confirms it in `selected_features` only if the session wants depth, `depth_plane` and `R32_SFLOAT` are offered too, that transport was selected, and the host could make the ring. `hello` MAY say `false` where the manifest says `true`, with the reason in `depth_shared_reason`.
 - **`platforms`:** Non-empty subset of `["windows", "linux"]` declaring which OSes the adapter builds/runs on.
 
